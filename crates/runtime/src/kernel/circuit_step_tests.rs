@@ -9,7 +9,7 @@ fn kernel() -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "EditorApp",
@@ -82,7 +82,7 @@ fn failing_os_kernel() -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     let routes = serde_json::json!({ "emit": { "success": "OPENED", "failure": "OPEN_FAILED" } });
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
@@ -140,7 +140,7 @@ fn nested_kernel() -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "NestedApp",

@@ -32,7 +32,7 @@ fn open(init_effects: Json, extra: Json) -> ClientDispatch {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Client,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector as Arc<dyn EffectDelegate>), ..KernelConfig::default() },
+        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector as Arc<dyn EffectDelegate>), ..KernelConfig::new(crate::support::SCHEDULER) },
     );
     kernel.register_schema(schema).unwrap();
     kernel.program_turn().dispatch_with_server_leg("App", "List", None, "INIT", Value::Null, None).unwrap()
@@ -110,7 +110,7 @@ fn open_with_cache(list_effects: Json) -> ClientDispatch {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Client,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector as Arc<dyn EffectDelegate>), ..KernelConfig::default() },
+        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector as Arc<dyn EffectDelegate>), ..KernelConfig::new(crate::support::SCHEDULER) },
     );
     kernel.register_schema(schema).unwrap();
     kernel.program_turn().dispatch_with_server_leg("App", "List", None, "INIT", Value::Null, None).unwrap()

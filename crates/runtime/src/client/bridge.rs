@@ -562,7 +562,7 @@ pub struct KernelBridge {
 
 impl KernelBridge {
     /// Register a resolved schema in a fresh server-environment kernel.
-    pub fn new(schema: orbital_core_base::schema::types::OrbitalSchema) -> Result<Self, crate::kernel::EntryError> {
+    pub fn new(schema: orbital_core_base::schema::types::OrbitalSchema, scheduler: crate::config::HostScheduler) -> Result<Self, crate::kernel::EntryError> {
         use {crate::entity_source::{EntitySource, InMemoryEntityCache}, crate::config::KernelConfig, crate::kernel::RuntimeKernel};
         use std::sync::Arc;
 
@@ -572,7 +572,7 @@ impl KernelBridge {
         let kernel = RuntimeKernel::new(
             orbital_core_base::effect_types::RuntimeEnvironment::Server,
             Arc::clone(&entities) as Arc<dyn EntitySource>,
-            KernelConfig { halves: crate::config::ProgramHalves::Whole, ..KernelConfig::default() },
+            KernelConfig { halves: crate::config::ProgramHalves::Whole, ..KernelConfig::new(scheduler) },
         );
         kernel
             .register_schema(schema.clone())
@@ -915,7 +915,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        KernelBridge::new(schema).unwrap()
+        KernelBridge::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     fn hosted(b: KernelBridge) -> KernelBridge {
@@ -956,7 +956,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        KernelBridge::new(schema).unwrap()
+        KernelBridge::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     fn server_only() -> serde_json::Value {

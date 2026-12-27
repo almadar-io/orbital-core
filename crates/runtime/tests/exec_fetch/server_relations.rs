@@ -81,7 +81,7 @@ fn drive(
 }
 
 fn failed_load(note_is_primary: bool) -> Vec<String> {
-    let server = EmbeddedServer::new(notes_schema(note_is_primary)).unwrap();
+    let server = EmbeddedServer::new(notes_schema(note_is_primary), crate::support::SCHEDULER).unwrap();
     let store = Store::from([("Note".to_string(), vec![note("c", "child", &[]), note("t", "top", &["c"])])]);
     let request = EventRequest { event: "LOAD".to_string(), target_trait: Some("NoteList".to_string()), ..Default::default() };
     let response = drive(&server, "NotesOrbital", request, &store);
@@ -108,7 +108,7 @@ fn control_a_fetch_without_include_leaves_ids() {
     value["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"] =
         json!([["fetch", "Note", { "emit": { "success": "NotesLoaded" } }]]);
     let schema: OrbitalSchema = from_json_value(&value).unwrap();
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     let store = Store::from([(
         "Note".to_string(),
         vec![note("c", "child", &[]), note("t", "top", &["c"])],
@@ -191,7 +191,7 @@ fn knob_form_schema() -> OrbitalSchema {
 
 #[test]
 fn a_form_whose_fields_come_from_a_knob_renders_each_field_with_its_declared_type() {
-    let server = EmbeddedServer::new(knob_form_schema()).unwrap();
+    let server = EmbeddedServer::new(knob_form_schema(), crate::support::SCHEDULER).unwrap();
     let request = EventRequest { event: "OPEN".to_string(), target_trait: Some("editor".to_string()), ..Default::default() };
     let response = drive(&server, "TaskOrbital", request, &staff());
     let render = serde_json::to_value(response.client_effects()[0].clone()).unwrap();
@@ -206,7 +206,7 @@ fn a_form_whose_fields_come_from_a_knob_renders_each_field_with_its_declared_typ
 fn control_a_form_field_the_entity_does_not_declare_stays_as_written() {
     let mut schema = serde_json::to_value(knob_form_schema()).unwrap();
     schema["orbitals"][1]["traits"][0]["config"]["formFields"]["default"] = json!(["title", "notAField"]);
-    let server = EmbeddedServer::new(from_json_value(&schema).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&schema).unwrap(), crate::support::SCHEDULER).unwrap();
     let request = EventRequest { event: "OPEN".to_string(), target_trait: Some("editor".to_string()), ..Default::default() };
     let response = drive(&server, "TaskOrbital", request, &staff());
     let render = serde_json::to_value(response.client_effects()[0].clone()).unwrap();

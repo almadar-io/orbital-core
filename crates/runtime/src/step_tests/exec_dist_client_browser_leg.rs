@@ -99,7 +99,7 @@ fn cascade_kernel() -> std::sync::Arc<RuntimeKernel> {
         KernelConfig {
             environment: RuntimeEnvironment::Client,
             delegate: Some(Arc::new(ServerLegCollector::new()) as Arc<dyn EffectDelegate>),
-            ..KernelConfig::default()
+            ..KernelConfig::new(crate::support::SCHEDULER)
         },
     );
     k.register_schema(schema).unwrap();

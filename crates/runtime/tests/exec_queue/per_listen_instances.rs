@@ -653,7 +653,7 @@ mod keyed_completion {
     const TAB: &str = "tab-a";
 
     fn mounted(program: Json) -> EmbeddedServer {
-        let server = EmbeddedServer::new(support_schema(program)).unwrap();
+        let server = EmbeddedServer::new(support_schema(program), crate::support::SCHEDULER).unwrap();
         crate::support::mount_session(&server, "CallerOrbital", TAB);
         server
     }
@@ -672,7 +672,7 @@ mod keyed_completion {
     }
 
     fn run(program: Json, event_payload: Json) -> (Vec<String>, Vec<String>) {
-        let server = EmbeddedServer::new(support_schema(program)).unwrap();
+        let server = EmbeddedServer::new(support_schema(program), crate::support::SCHEDULER).unwrap();
         let request = orbital_core_runtime::effects::response::EventRequest {
             event: "GO".to_string(),
             target_trait: Some("Caller".to_string()),
@@ -870,18 +870,7 @@ mod keyed_completion {
         let fired = server.tick_pass(now_ms + 10);
         let mut keys = Vec::new();
         for _ in fired.values().flatten() {
-            keys.extend(
-                done(server.start("SlotOrbital", tick_request()).unwrap())
-                    .emitted_events
-                    .iter()
-                    .filter(|e| e.event == "TICKED")
-                    .filter_map(|e| {
-                        e.payload
-                            .as_ref()
-                            .and_then(|p| p.get_path("key")).as_deref()
-                            .and_then(|k| k.as_str().map(str::to_string))
-                    }),
-            );
+            keys.extend(ticked_payloads(server, now_ms + 10).iter().filter_map(|p| p["key"].as_str().map(str::to_string)));
         }
         keys.sort();
         keys
@@ -892,18 +881,19 @@ mod keyed_completion {
         let fired = server.tick_pass(now_ms + 10);
         let mut emitted = Vec::new();
         for _ in fired.values().flatten() {
-            emitted.extend(ticked_payloads(server));
+            emitted.extend(ticked_payloads(server, now_ms + 10));
         }
         emitted
     }
 
-    /// What one posted `beat` emits as `TICKED`.
-    fn ticked_payloads(server: &EmbeddedServer) -> Vec<Json> {
-        done(server.start("SlotOrbital", tick_request()).unwrap())
-            .emitted_events
-            .iter()
-            .filter(|e| e.event == "TICKED")
-            .map(|e| serde_json::to_value(&e.payload).unwrap())
+    /// What one posted `beat` emits as `TICKED`: in its answer, or relayed from the row process that ran it.
+    fn ticked_payloads(server: &EmbeddedServer, now_ms: u64) -> Vec<Json> {
+        let answered = done(server.start("SlotOrbital", tick_request()).unwrap()).emitted_events.into_iter().map(|e| (e.event, e.payload));
+        let relayed = server.wake(now_ms).relayed.into_iter().map(|item| (item.event, item.payload));
+        answered
+            .chain(relayed)
+            .filter(|(event, _)| event == "TICKED")
+            .map(|(_, payload)| serde_json::to_value(&payload).unwrap())
             .collect()
     }
 
@@ -936,7 +926,7 @@ mod keyed_completion {
     #[test]
     fn a_keyed_tick_judges_applies_to_on_each_row_s_own_state_and_reads_that_row() {
         let server = one_busy_one_idle(json!(["busy"]));
-        let emitted = ticked_payloads(&server);
+        let emitted = ticked_payloads(&server, 0);
         assert_eq!(emitted.len(), 1, "only the busy row ticks: {emitted:?}");
         assert_eq!(emitted[0]["key"], json!("B"), "{emitted:?}");
         assert_eq!(emitted[0]["val"].as_f64(), Some(9.0), "reads B's own entity: {emitted:?}");
@@ -1247,8 +1237,8 @@ mod keyed_completion {
     }
 
     #[test]
-    fn a_keyed_row_belongs_to_the_session_that_made_it_and_goes_with_it() {
-        let server = EmbeddedServer::new(support_schema(schema(per_payload_key(), false))).unwrap();
+    fn a_keyed_row_outlives_the_session_that_made_it() {
+        let server = EmbeddedServer::new(support_schema(schema(per_payload_key(), false)), crate::support::SCHEDULER).unwrap();
         let stream = server.open_session_stream("tab-a");
         crate::support::mount_session(&server, "CallerOrbital", "tab-a");
         let go = orbital_core_runtime::effects::response::EventRequest {
@@ -1262,21 +1252,9 @@ mod keyed_completion {
             server.start("CallerOrbital", go).unwrap(),
             ServerProgress::Done(_)
         ));
-        assert!(
-            server
-                .kernel()
-                .frame_sessions()
-                .contains(&"tab-a".to_string()),
-            "the busy row's frame is the session's"
-        );
+        assert!(!server.kernel().frame_sessions().contains(&"tab-a".to_string()), "the row's frame is a session's");
         assert!(server.close_session_stream(stream));
-        assert!(
-            !server
-                .kernel()
-                .frame_sessions()
-                .contains(&"tab-a".to_string()),
-            "ending the session dropped its keyed row"
-        );
+        assert_eq!(super::state(server.kernel(), Some("A")).as_deref(), Some("busy"), "the session's end took the row");
     }
 
     fn done(progress: ServerProgress) -> orbital_core_runtime::effects::response::EventResponse {
@@ -1375,7 +1353,7 @@ mod keyed_completion {
         assert_eq!(slot_rows(&server), ["Z"]);
     }
 
-    /// The Slot rows left after a tab's `PerKey` row `Z` goes with its session, `Holder` of the program holding `Z` or not.
+    /// The Slot rows left after the session that made `PerKey` row `Z` ends, `Holder` of the program holding `Z` or not.
     fn rows_after_the_tab_ends(program_holds: bool) -> Vec<String> {
         let mut program = schema(per_payload_key(), false);
         program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"]
@@ -1388,7 +1366,7 @@ mod keyed_completion {
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "held" }],
                 "transitions": [{ "from": "idle", "to": "held", "event": "HOLD", "effects": [["set", "@entity.val", 9]] }] }
         }));
-        let server = EmbeddedServer::new(support_schema(program)).unwrap();
+        let server = EmbeddedServer::new(support_schema(program), crate::support::SCHEDULER).unwrap();
         let stream = server.open_session_stream(TAB);
         crate::support::mount_session(&server, "CallerOrbital", TAB);
         if program_holds {
@@ -1405,8 +1383,8 @@ mod keyed_completion {
     }
 
     #[test]
-    fn control_a_sessions_end_deletes_the_row_only_it_held() {
-        assert!(rows_after_the_tab_ends(false).is_empty());
+    fn a_sessions_end_keeps_the_shared_row_only_it_stepped() {
+        assert_eq!(rows_after_the_tab_ends(false), ["Z"]);
     }
 }
 
@@ -1648,7 +1626,7 @@ fn run_against_a_pausing_host(init: bool) -> Result<Vec<(String, Json)>, String>
     let k = RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(serde_json::from_value(host_keyed_program(init)).unwrap()).unwrap();
     let host_rows = InMemoryEntityCache::new();

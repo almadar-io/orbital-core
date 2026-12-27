@@ -28,7 +28,7 @@ fn a_server_fetch_mount_returns_the_client_listeners_render_and_state() {
     ]);
     let schema: OrbitalSchema = from_json_value(&raw).unwrap();
     let server = Arc::new(RecordingServer {
-        server: crate::client::bridge::KernelBridge::new(schema.clone()).unwrap(),
+        server: crate::client::bridge::KernelBridge::new(schema.clone(), crate::support::SCHEDULER).unwrap(),
         sent: Mutex::new(Vec::new()),
         fail: false,
     });
@@ -179,7 +179,7 @@ fn control_a_settled_mount_whose_seed_emits_straight_to_the_server_trait_posts_t
 #[test]
 fn g_orbital_core_146_a_native_client_mount_announces_to_its_client_listeners_and_posts_their_work_first() {
     let server = Arc::new(ScriptedBridge::new(vec![Ok(EventResponse::success("")), Ok(EventResponse::success(""))]));
-    let port = ClientPort::new(mount_announce_schema(), "test-client").unwrap();
+    let port = ClientPort::new(mount_announce_schema(), "test-client", crate::support::SCHEDULER).unwrap();
     port.kernel().embedded().remount(["Nav", "Data"].map(String::from).to_vec()).unwrap();
     port.post(ClientIn::Mount { route: Some("/docs/7".into()), crumb: Some("Seven".into()), seeds: mount_seeds(), payload: Some(Value::Null) });
     let outs = host_on(&port, server.as_ref());
@@ -197,7 +197,7 @@ fn g_orbital_core_146_a_native_client_mount_announces_to_its_client_listeners_an
 #[test]
 fn control_a_native_client_mount_naming_no_route_announces_nothing() {
     let server = Arc::new(ScriptedBridge::new(vec![Ok(EventResponse::success(""))]));
-    let port = ClientPort::new(mount_announce_schema(), "test-client").unwrap();
+    let port = ClientPort::new(mount_announce_schema(), "test-client", crate::support::SCHEDULER).unwrap();
     port.kernel().embedded().remount(["Nav", "Data"].map(String::from).to_vec()).unwrap();
     port.post(ClientIn::Mount { route: None, crumb: None, seeds: mount_seeds(), payload: Some(Value::Null) });
     let outs = host_on(&port, server.as_ref());
@@ -212,7 +212,7 @@ fn g_orbital_shell_rust_068_a_client_seeds_emit_to_a_server_trait_is_answered_at
     let (kernel, server, schema) = library_kernel(true);
     kernel.embedded().remount(["Library", "LibraryRows"].map(String::from).to_vec()).unwrap();
     kernel.mount(Some("/"), &library_seeds(), Value::Null).unwrap();
-    let web = crate::embed::EmbeddedKernel::new(schema, kernel.embedded.client_id()).unwrap();
+    let web = crate::embed::EmbeddedKernel::new(schema, kernel.embedded.client_id(), crate::support::SCHEDULER).unwrap();
     web.remount(vec!["Library".into(), "LibraryRows".into()]).unwrap();
     let planned = web.dispatch_route_mount(Some("/"), &library_seeds(), None, Value::Null).unwrap();
     let posted: Vec<Option<Vec<crate::effects::response::MountSeed>>> = server.sent.lock().iter().map(|r| r.mount.clone()).collect();

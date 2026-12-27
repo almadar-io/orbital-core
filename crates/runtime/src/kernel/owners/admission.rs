@@ -365,6 +365,8 @@ impl OwnerPool {
                     !proc.instances.iter().any(|held| *held.trait_name == *self.row_owner(trait_name) && held.row == **row)
                 })
             }
+            // A judgement waits on nothing and no turn waits on it: it writes only frames no parked turn can have read.
+            OwnerMessage::HostRun { kind: MessageKind::Judgement, .. } => true,
             // A held process runs only what its parked turn names: its rest, a call, an answering dispatch. The rest waits.
             OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. } | OwnerMessage::Completion(_) | OwnerMessage::DueTick { .. } | OwnerMessage::EndSession { .. } | OwnerMessage::Dispatch(_) | OwnerMessage::Pass(_) | OwnerMessage::HostRun { .. } | OwnerMessage::Answer { .. } => !asking && !hold,
         }
@@ -390,6 +392,9 @@ impl OwnerPool {
     /// messages wait for it, and its siblings on the kernel run meanwhile. `facts` is what the queued completions wait
     /// on, `None` with no host. While a recording is followed, a message that records an entry waits for `replayed` too.
     pub(super) fn runnable_at(&self, proc: &Proc, facts: Option<&CompletionFacts>, replayed: Option<&dyn Fn() -> bool>) -> Option<usize> {
+        if let Some(at) = proc.messages().position(OwnerMessage::judges) {
+            return Some(at);
+        }
         proc.messages().position(|message| {
             self.admits_under_hold(proc, message)
                 && match message {

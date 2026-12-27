@@ -526,7 +526,7 @@ impl crate::kernel::Turn<'_> {
             .filter(|t| {
                 // A viewer's turn does not read the program's state: a program-wide trait with an arm for the event is
                 // sent it, and its owner judges the state.
-                if viewer.is_some() && self.kernel().program_wide(t) {
+                if viewer.is_some() && self.kernel().program_side(t, eid) {
                     return self.kernel().trait_declares(t, event_name);
                 }
                 self.current_state_of(t, Some(eid)).is_some_and(|state| self.kernel().trait_handles(t, &state, event_name))
@@ -739,7 +739,7 @@ impl crate::kernel::Turn<'_> {
         self.kernel().require_payload([(trait_name, event_name)], &mut payload)?;
         self.kernel().require_sent(delivery)?;
         // EXEC-DIST-9: every delivery into a program-wide trait steps its one instance; placement grants no authority.
-        let delivered_in = self.kernel().program_wide(trait_name);
+        let delivered_in = self.kernel().program_side(trait_name, entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON));
         let mut run = self.run_of_dispatch(trait_name, entity_id, event_name, payload, delivery, log);
         run.continues_program_step |= program_step || (self.program_step() && self.thread_session().is_none());
         run.delivered_in = delivered_in;
@@ -929,7 +929,7 @@ impl crate::kernel::Turn<'_> {
                     let slot = parked.parked_on_owner_call().filter(|_| waits).map(Arc::clone);
                     if let Some(slot) = slot {
                         // A turn that may not park here hands its await up: only a host's thread outside any turn waits.
-                        if crate::kernel::scheduler::here::in_turn() {
+                        if crate::kernel::scheduler::in_turn() {
                             break Progress::Await { continuation: parked, requests: Vec::new() };
                         }
                         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -950,7 +950,7 @@ impl crate::kernel::Turn<'_> {
                     let waits = RuntimeKernel::child_waits(&parked);
                     if !RuntimeKernel::parked_reply_ready(&parked) {
                         let parks = self.parks_here();
-                        if !parks && crate::kernel::scheduler::here::in_turn() {
+                        if !parks && crate::kernel::scheduler::in_turn() {
                             break Progress::Await { continuation: parked, requests: Vec::new() };
                         }
                         let session = if parks {
@@ -982,7 +982,7 @@ impl crate::kernel::Turn<'_> {
                     if let Some(call) = call {
                         if outermost {
                             let parks = !call.ready() && self.parks_here();
-                            if !parks && !call.ready() && crate::kernel::scheduler::here::in_turn() {
+                            if !parks && !call.ready() && crate::kernel::scheduler::in_turn() {
                                 break Progress::Await { continuation: parked, requests: Vec::new() };
                             }
                             // The session keeps its turn while it waits (owner 2026-11-30, Q1).
@@ -1097,7 +1097,7 @@ impl crate::kernel::Turn<'_> {
         tracing::debug!(target: "almadar:runtime:request-row", trait_name, event = %event_name, entity_id = ?entity_id, delivered = delivery.is_some(), "request:dispatch");
         // A request naming the row its input's own `per` listen names is that listen's delivery too (EXEC-DIST-9).
         let names_its_listen_row = |row: &str| {
-            self.kernel().program_wide(trait_name) && self.listen_row_of_request(trait_name, &event_name, &payload).as_deref() == Some(row)
+            self.kernel().program_side(trait_name, row) && self.listen_row_of_request(trait_name, &event_name, &payload).as_deref() == Some(row)
         };
         if entity_id.is_none_or(|row| row == crate::process_result::RUNTIME_SINGLETON || (delivery.is_none() && names_its_listen_row(row))) {
             let items = match delivery {
@@ -1145,7 +1145,7 @@ impl crate::kernel::Turn<'_> {
     pub(crate) fn start_judged_tick(&self, trait_name: &str, entity_id: &str, tick_name: &str) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.contain_dispatch(move || {
             self.admit_entry()?;
-            self.kernel().ensure_trait_loaded(trait_name)?;
+            self.load_trait(trait_name)?;
             let mut plan = RuntimeKernel::tick_plan(trait_name, Some(entity_id), tick_name, false);
             if let Some(tick) = plan.tick.as_mut() {
                 tick.judged = true;
@@ -1176,7 +1176,7 @@ impl crate::kernel::Turn<'_> {
             return self.start_armed_events(trait_name, tick_name, firing);
         }
         let _op = if self.thread_op().is_none() { self.kernel().root_op().map(|op| self.enter_op(op)) } else { None };
-        self.kernel().ensure_trait_loaded(trait_name)?;
+        self.load_trait(trait_name)?;
         let defs = self.program().trait_definitions.clone();
         let declared = defs.get(trait_name).ok_or_else(|| {
             DispatchError::Kernel(KernelError::TraitNotFound(trait_name.to_string()))
@@ -1251,6 +1251,12 @@ impl crate::kernel::Turn<'_> {
     /// The armed events (`clock/submit` `arm`) of `tick_name` that are due, each delivered as an ordinary dispatch of its
     /// event to `trait_name` in the session that armed it; they left the table as they were taken, so each fires once.
     fn start_armed_events(&self, trait_name: &str, tick_name: &str, firing: bool) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        let events = self.take_armed_events(trait_name, tick_name)?;
+        self.run_armed_events(trait_name, events, firing)
+    }
+
+    /// Take the due armed events of `tick_name` off the table: the one take both a server's run and a browser's firing use.
+    pub(in crate::kernel) fn take_armed_events(&self, trait_name: &str, tick_name: &str) -> Result<Vec<(Option<Arc<str>>, String)>, DispatchError> {
         let (events, failed) = self.kernel().take_due_events(trait_name, tick_name, self.kernel().clock_now());
         for message in &failed {
             self.kernel().note_take_failed(trait_name, tick_name, message);
@@ -1258,7 +1264,7 @@ impl crate::kernel::Turn<'_> {
         if events.is_empty() && !failed.is_empty() {
             return Err(DispatchError::Kernel(KernelError::Internal(failed.join("; "))));
         }
-        self.run_armed_events(trait_name, events, firing)
+        Ok(events)
     }
 
     /// Deliver armed events already taken off the table ([`RuntimeKernel::take_due_ticks`]), each in the session that armed it.
@@ -1268,7 +1274,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     pub(super) fn run_armed_events(&self, trait_name: &str, events: Vec<(Option<Arc<str>>, String)>, firing: bool) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.kernel().ensure_trait_loaded(trait_name)?;
+        self.load_trait(trait_name)?;
         let mail = self.thread_session().is_none() && self.kernel().tick_sessions(trait_name).is_some();
         let mut runs: Vec<DispatchRun> = Vec::new();
         for (session, event) in events {
@@ -1316,7 +1322,7 @@ impl crate::kernel::Turn<'_> {
         if self.thread_session().is_some_and(|session| self.kernel().session_ended(&session)) {
             return Ok(Progress::Done(Vec::new()));
         }
-        self.kernel().ensure_trait_loaded(trait_name)?;
+        self.load_trait(trait_name)?;
         if self.kernel().is_armed_tick(tick_name) {
             return self.run_mailed_armed(trait_name, rows);
         }
@@ -1383,7 +1389,7 @@ impl crate::kernel::Turn<'_> {
         frame: Option<super::guest_hosting::IsolatedFrame>,
     ) -> Result<DispatchContinuation, DispatchError> {
         self.admit_entry()?;
-        self.kernel().ensure_trait_loaded(trait_name)?;
+        self.load_trait(trait_name)?;
         let restore = match frame {
             Some(frame) => self.frame_isolated_step(trait_name, row, frame, false).map_err(|fault| DispatchError::Kernel(fault.into_kernel()))?,
             None => None,
@@ -1413,7 +1419,7 @@ impl crate::kernel::Turn<'_> {
         contained: super::Contained,
     ) -> Result<DispatchContinuation, DispatchError> {
         self.admit_entry()?;
-        self.kernel().ensure_trait_loaded(trait_name)?;
+        self.load_trait(trait_name)?;
         let plan = match tick {
             Some(tick) => {
                 let mut plan = self.kernel().step_tick_plan(trait_name, row, tick);
@@ -1786,7 +1792,7 @@ mod dispatch_context_tests {
         .unwrap();
         let config = crate::config::KernelConfig {
             service_handler: Some(Arc::new(HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
-            ..Default::default()
+            ..crate::support::config()
         };
         let store = Arc::new(InMemoryEntityCache::new()) as Store;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -1876,7 +1882,7 @@ mod dispatch_context_tests {
                 "ticks": [{ "name": "pulse", "interval": 100, "runsInBackground": true, "effects": [["set", "@entity.n", 1]] }] }] }] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Store;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
         kernel.register_schema(schema).unwrap();
         (kernel, store)
     }
@@ -1932,7 +1938,7 @@ mod dispatch_context_tests {
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
                 "ticks": [{ "name": "pulse", "interval": 100, "runsInBackground": true, "effects": [["call-service", "svc", "work", {}], ["set", "@entity.n", 1]] }] }] }] }))
         .unwrap();
-        let config = crate::config::KernelConfig { service_handler: Some(Arc::new(HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..Default::default() };
+        let config = crate::config::KernelConfig { service_handler: Some(Arc::new(HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..crate::support::config() };
         let store = Arc::new(InMemoryEntityCache::new()) as Store;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(schema).unwrap();
@@ -2068,7 +2074,7 @@ mod dispatch_context_tests {
         .unwrap();
         let config = crate::config::KernelConfig {
             service_handler: Some(Arc::new(HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
-            ..Default::default()
+            ..crate::support::config()
         };
         let store = Arc::new(InMemoryEntityCache::new()) as Store;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -2205,7 +2211,7 @@ mod dispatch_peak_tests {
         ] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
         kernel.register_schema(schema).unwrap();
         (kernel, store)
     }
@@ -2295,7 +2301,7 @@ mod awaiting_sidecar_tests {
                       { "from": "idle", "to": "seeded", "event": "SET" }] } }
             ] }] }))
         .unwrap();
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         kernel.register_schema(schema).unwrap();
         kernel.program_turn().mount_traits(["Body"]);
         kernel.program_turn().dispatch("Seeder", None, "INIT", Value::Null).unwrap();

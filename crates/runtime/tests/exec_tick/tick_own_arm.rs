@@ -50,7 +50,7 @@ fn run(server: &EmbeddedServer, request: EventRequest) -> EventResponse {
 
 /// The program with the session `tab` mounted: what `INIT` sets is that session's, so its ticks name it too.
 fn mounted(guard: Json) -> EmbeddedServer {
-    let server = EmbeddedServer::new(schema(guard)).unwrap();
+    let server = EmbeddedServer::new(schema(guard), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Boot", "tab");
     server
 }

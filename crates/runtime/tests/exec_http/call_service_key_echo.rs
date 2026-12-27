@@ -24,7 +24,7 @@ fn schema(options: Json) -> OrbitalSchema {
 }
 
 fn run(options: Json, answer: IoAnswer) -> EventResponse {
-    let server = EmbeddedServer::new(schema(options)).unwrap();
+    let server = EmbeddedServer::new(schema(options), crate::support::SCHEDULER).unwrap();
     let request = EventRequest {
         event: "ASK".to_string(),
         target_trait: Some("Helper".to_string()),

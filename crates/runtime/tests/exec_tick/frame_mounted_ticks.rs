@@ -23,7 +23,7 @@ fn kernel() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c").unwrap()
+    EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).unwrap()
 }
 
 fn fired(k: &EmbeddedKernel, now_ms: u64) -> Vec<String> {
@@ -94,7 +94,7 @@ fn gated(interval: serde_json::Value, states: serde_json::Value) -> EmbeddedKern
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c").unwrap()
+    EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).unwrap()
 }
 
 fn go(k: &EmbeddedKernel, trait_name: &str) {
@@ -184,7 +184,7 @@ fn paged() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c").unwrap()
+    EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).unwrap()
 }
 
 fn seeded(entered: &orbital_core_runtime::embed::wire::Entered) -> Vec<&str> {
@@ -213,7 +213,7 @@ fn two_orbitals() -> EmbeddedKernel {
         ]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c").unwrap()
+    EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).unwrap()
 }
 
 #[test]
@@ -365,7 +365,7 @@ fn placed() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["Awaited", "Server", "Background", "Browser", "ServerBackground", "AwaitedBackground"])
+    mounted(EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).unwrap(), &["Awaited", "Server", "Background", "Browser", "ServerBackground", "AwaitedBackground"])
 }
 
 #[test]
@@ -407,7 +407,7 @@ fn deadline(dispatch: &str) -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    let k = mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["Delay"]);
+    let k = mounted(EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).unwrap(), &["Delay"]);
     k.dispatch("Delay", None, "START", orbital_core_base::value::Value::Null).unwrap();
     k
 }
@@ -442,7 +442,7 @@ fn deadline_only() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["W"])
+    mounted(EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).unwrap(), &["W"])
 }
 
 #[test]
@@ -481,7 +481,7 @@ fn page_deadline(after_ms: u64) -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    let k = mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["W"]);
+    let k = mounted(EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).unwrap(), &["W"]);
     k.dispatch("W", None, "ARM", orbital_core_base::value::Value::Null).unwrap();
     k
 }
@@ -528,7 +528,7 @@ fn server_armed() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["W"])
+    mounted(EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).unwrap(), &["W"])
 }
 
 fn wait_from_server() -> orbital_core_runtime::effects::response::EventResponse {
@@ -580,7 +580,7 @@ fn clock_armed() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["W"])
+    mounted(EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).unwrap(), &["W"])
 }
 
 fn arm_work(k: &EmbeddedKernel, at: f64) {
@@ -622,7 +622,7 @@ fn bound_twin() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["A", "B"])
+    mounted(EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).unwrap(), &["A", "B"])
 }
 
 #[test]
@@ -780,7 +780,7 @@ fn overdue(effects: serde_json::Value) -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    let k = mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["Delay"]);
+    let k = mounted(EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).unwrap(), &["Delay"]);
     k.dispatch("Delay", None, "START", orbital_core_base::value::Value::Null).unwrap();
     k
 }
@@ -821,7 +821,7 @@ fn beat_frame(n: serde_json::Value) -> (Vec<String>, String, usize, bool) {
         }]
     }))
     .unwrap();
-    let k = mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["T", "L"]);
+    let k = mounted(EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).unwrap(), &["T", "L"]);
     let frame = k.frame(0).unwrap().expect("a fired tick answers a frame");
     let fired = frame.fired.values().map(Vec::len).sum();
     let counted = serde_json::to_string(&frame.response.frames).unwrap().contains("\"count\":1");

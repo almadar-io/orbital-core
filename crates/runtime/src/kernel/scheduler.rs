@@ -5,13 +5,44 @@
 //! queues' next entries, watches its own queue briefly, then sleeps; who is woken for queued work is the idle rule
 //! (`idle`). A message holds its thread, and so its slot, for as long as it runs: kernel code never blocks in a turn.
 //!
-//! [`here`] runs the mailboxes of a pool no scheduler thread serves on the calling thread, [`threads`] on the scheduler
+//! [`driven`] runs the mailboxes of a pool no scheduler thread serves on the calling thread, [`threads`] on the scheduler
 //! threads, and both choose among ready mailboxes by [`pick::pick`], the one pick rule.
 
 use crate::kernel::schedule::{PassedPoint, PointStep, RecordedEntry};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(crate) mod here;
+// The scheduler's bookkeeping about the thread, no state of any process.
+std::thread_local! {
+    /// How many turns this thread is inside.
+    static IN_TURN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BUDGET: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+    static PARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as running a turn, of the driven lane or a scheduler thread, until dropped.
+#[must_use = "the thread is in a turn only while the mark is held"]
+pub(crate) struct TurnMark(());
+
+impl TurnMark {
+    pub(crate) fn enter() -> Self {
+        IN_TURN.with(|turns| turns.set(turns.get() + 1));
+        TurnMark(())
+    }
+}
+
+impl Drop for TurnMark {
+    fn drop(&mut self) {
+        IN_TURN.with(|turns| turns.set(turns.get() - 1));
+    }
+}
+
+/// Whether the calling thread is running a turn.
+pub(crate) fn in_turn() -> bool {
+    IN_TURN.with(|turns| turns.get() > 0)
+}
+
+pub(crate) mod driven;
+mod slot;
 mod host_drive;
 mod host_hook;
 pub(crate) use host_hook::HostHook;
@@ -54,11 +85,6 @@ pub const UNITS_PER_TURN: usize = 64;
 /// about five times, so eight covers one request's chain of resumes, while a ping-pong of two owners delays the rest of
 /// the queue by at most eight short turns.
 pub(crate) const RUN_NEXT_STREAK: usize = 8;
-
-std::thread_local! {
-    static BUDGET: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
-    static PARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
 
 /// The units this thread's turn may still run before its cascade yields, and whether it yielded: armed by a scheduler
 /// turn that can resume a yielded cascade, off inside a unit and while a host answers, restored when dropped. A turn

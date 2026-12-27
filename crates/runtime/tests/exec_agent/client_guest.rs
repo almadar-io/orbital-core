@@ -51,7 +51,7 @@ fn opener() -> Arc<RuntimeKernel> {
             }]
         }]
     });
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(from_json_value::<OrbitalSchema>(&program).unwrap()).unwrap();
     kernel
 }
@@ -119,7 +119,7 @@ fn a_client_role_guest_plans_the_legs_the_embedded_kernel_plans_for_the_client_l
             let program = &case["program"];
             let kernel = opened(program, json!({ "role": "client", "clientId": "client","topology": word, "mount": false }));
             let halves = orbital_core_runtime::config::ProgramHalves::Split;
-            let embedded = EmbeddedKernel::with_halves(from_json_value::<OrbitalSchema>(program).unwrap(), "client", None, halves).unwrap();
+            let embedded = EmbeddedKernel::with_halves(from_json_value::<OrbitalSchema>(program).unwrap(), "client", None, halves, crate::support::SCHEDULER).unwrap();
             for (at, step) in steps.iter().enumerate() {
                 let (guest, native) = if let Some(mount) = step.get("mount") {
                     let seeds: Vec<MountSeed> = mount

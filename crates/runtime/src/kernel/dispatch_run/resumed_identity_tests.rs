@@ -153,7 +153,7 @@ fn drive_schema(schema: orbital_core_base::schema::types::OrbitalSchema, deferre
 fn drive_page(schema: orbital_core_base::schema::types::OrbitalSchema, deferred_store: bool, framed: bool, viewer: &str, signed_in: bool, ask_key: &str, mounted: Option<&[&str]>) -> Seen {
     let config = KernelConfig {
         substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
-        ..Default::default()
+        ..crate::support::config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -414,7 +414,7 @@ fn run_deadline(in_completion: bool, ask_key: &str) -> Fired {
 fn drive_deadline(in_completion: bool, ask_key: &str) -> Fired {
     let config = KernelConfig {
         substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
-        ..Default::default()
+        ..crate::support::config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -527,7 +527,7 @@ fn run_reply(held: bool, viewer: &str) -> String {
 fn drive_reply(held: bool, viewer: &str) -> String {
     let config = KernelConfig {
         substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
-        ..Default::default()
+        ..crate::support::config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -615,7 +615,7 @@ fn run_busy(first: &str, second: &str) -> String {
 fn drive_busy(first: &str, second: &str) -> String {
     let config = KernelConfig {
         substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
-        ..Default::default()
+        ..crate::support::config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -740,7 +740,7 @@ fn run_chained(away: Away, viewer: &str) -> Chained {
 fn drive_chained(away: Away, viewer: &str) -> Chained {
     let config = KernelConfig {
         substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
-        ..Default::default()
+        ..crate::support::config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);

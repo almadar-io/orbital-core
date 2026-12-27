@@ -44,7 +44,7 @@ fn schema() -> OrbitalSchema {
 }
 
 fn kernel() -> EmbeddedKernel {
-    EmbeddedKernel::new(schema(), "c1").unwrap()
+    EmbeddedKernel::new(schema(), "c1", crate::support::SCHEDULER).unwrap()
 }
 
 fn seed(t: &str) -> MountSeed {
@@ -336,7 +336,7 @@ fn shared_schema() -> OrbitalSchema {
 
 #[test]
 fn a_stateful_leg_keeps_the_shared_frame_rows_and_drops_the_rest() {
-    let k = EmbeddedKernel::new(shared_schema(), "c1").unwrap();
+    let k = EmbeddedKernel::new(shared_schema(), "c1", crate::support::SCHEDULER).unwrap();
     let leg: orbital_core_runtime::effects::response::EventRequest = from_json_value(&json!({
         "event": "INIT",
         "targetTrait": "Thread",
@@ -356,7 +356,7 @@ fn a_stateful_leg_keeps_the_shared_frame_rows_and_drops_the_rest() {
 // EXEC-DIST-11 (G-CROSS-412): the host folds only the fields the browser holds of a carried row, so the leg sends no more.
 #[test]
 fn a_stateful_leg_carries_of_a_shared_row_only_the_fields_the_browser_holds() {
-    let k = EmbeddedKernel::new(shared_schema(), "c1").unwrap();
+    let k = EmbeddedKernel::new(shared_schema(), "c1", crate::support::SCHEDULER).unwrap();
     let leg: orbital_core_runtime::effects::response::EventRequest = from_json_value(&json!({
         "event": "INIT",
         "targetTrait": "Thread",
@@ -369,7 +369,7 @@ fn a_stateful_leg_carries_of_a_shared_row_only_the_fields_the_browser_holds() {
 
 #[test]
 fn control_a_stateful_leg_without_a_row_the_browser_holds_a_field_of_carries_none() {
-    let k = EmbeddedKernel::new(shared_schema(), "c1").unwrap();
+    let k = EmbeddedKernel::new(shared_schema(), "c1", crate::support::SCHEDULER).unwrap();
     let leg: orbital_core_runtime::effects::response::EventRequest = from_json_value(&json!({
         "event": "INIT",
         "targetTrait": "Thread",
@@ -382,7 +382,7 @@ fn control_a_stateful_leg_without_a_row_the_browser_holds_a_field_of_carries_non
 
 #[test]
 fn control_a_stateful_leg_with_no_shared_frame_carries_no_rows() {
-    let k = EmbeddedKernel::new(shared_schema(), "c1").unwrap();
+    let k = EmbeddedKernel::new(shared_schema(), "c1", crate::support::SCHEDULER).unwrap();
     let leg: orbital_core_runtime::effects::response::EventRequest =
         from_json_value(&json!({
             "event": "SAVE", "targetTrait": "Editor",
@@ -397,7 +397,7 @@ fn control_a_stateful_leg_with_no_shared_frame_carries_no_rows() {
 
 #[test]
 fn a_server_traits_dispatch_posts_one_leg_and_no_stateful_leg_for_the_browser_never_ran_it() {
-    let k = EmbeddedKernel::new(shared_schema(), "c1").unwrap();
+    let k = EmbeddedKernel::new(shared_schema(), "c1", crate::support::SCHEDULER).unwrap();
     let wire = k
         .dispatch(
             "Room",
@@ -416,7 +416,7 @@ fn a_server_traits_dispatch_posts_one_leg_and_no_stateful_leg_for_the_browser_ne
 
 #[test]
 fn control_a_server_traits_leg_over_a_non_shared_entity_carries_no_rows() {
-    let k = EmbeddedKernel::new(shared_schema(), "c1").unwrap();
+    let k = EmbeddedKernel::new(shared_schema(), "c1", crate::support::SCHEDULER).unwrap();
     let wire = k.dispatch("Editor", None, "TOUCH", Value::Null).unwrap();
     assert!(wire.stateful_leg.is_none());
     let leg = serde_json::to_value(&wire.server_legs[0].leg).unwrap();
@@ -459,7 +459,7 @@ fn mounted_composer() -> (EmbeddedKernel, Option<u64>) {
 }
 
 fn mounted(schema: OrbitalSchema) -> (EmbeddedKernel, Option<u64>) {
-    let k = EmbeddedKernel::new(schema, "c1").unwrap();
+    let k = EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap();
     let mount = k
         .dispatch_mount(&[seed("Thread"), seed("Composer")], None, Value::Null)
         .unwrap();
@@ -518,7 +518,7 @@ fn a_remount_leg_carries_the_shared_frame_the_client_holds() {
 
 #[test]
 fn control_a_first_mount_leg_of_a_server_seed_carries_no_frame_the_host_holds_it() {
-    let k = EmbeddedKernel::new(composer_schema(), "c1").unwrap();
+    let k = EmbeddedKernel::new(composer_schema(), "c1", crate::support::SCHEDULER).unwrap();
     let fresh = k.dispatch_mount(&[seed("Thread")], None, Value::Null).unwrap();
     let carried = fresh.stateful_legs[0].leg.entity_by_trait.clone();
     assert!(carried.as_ref().is_none_or(|rows| !rows.contains_key("Thread")), "{carried:?}");
@@ -541,7 +541,7 @@ fn a_reseed_leg_carries_the_state_and_frame_the_client_holds_for_each_seed() {
 
 #[test]
 fn control_a_reseed_leg_leaves_out_a_trait_the_client_holds_no_frame_for() {
-    let k = EmbeddedKernel::new(composer_schema(), "c1").unwrap();
+    let k = EmbeddedKernel::new(composer_schema(), "c1", crate::support::SCHEDULER).unwrap();
     let leg = k.reseed_leg(&[seed("Thread")], None);
     assert!(leg.entity_by_trait.as_ref().is_none_or(|rows| !rows.contains_key("Thread")), "{:?}", leg.entity_by_trait);
 }
@@ -577,7 +577,7 @@ fn held_ask_schema() -> OrbitalSchema {
 }
 
 fn mounted_seeds(stateful: bool) -> Vec<String> {
-    let k = EmbeddedKernel::new(held_ask_schema(), "c1").unwrap();
+    let k = EmbeddedKernel::new(held_ask_schema(), "c1", crate::support::SCHEDULER).unwrap();
     k.mount(vec![
         "Picker".to_string(),
         "Asker".to_string(),
@@ -651,7 +651,7 @@ fn client_cascade_schema(server_c: bool) -> OrbitalSchema {
 }
 
 fn client_cascade_mount(server_c: bool, order: &[&str]) -> orbital_core_runtime::embed::wire::MountWire {
-    let k = EmbeddedKernel::new(client_cascade_schema(server_c), "c1").unwrap();
+    let k = EmbeddedKernel::new(client_cascade_schema(server_c), "c1", crate::support::SCHEDULER).unwrap();
     k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
     k.dispatch_mount(&seeds, None, Value::Null).unwrap()
@@ -696,7 +696,7 @@ fn with_client_traits(schema: OrbitalSchema, names: &[&str]) -> OrbitalSchema {
 }
 
 fn mount_of(schema: OrbitalSchema, order: &[&str]) -> orbital_core_runtime::embed::wire::MountWire {
-    let k = EmbeddedKernel::new(schema, "c1").unwrap();
+    let k = EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap();
     k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
     k.dispatch_mount(&seeds, None, Value::Null).unwrap()
@@ -770,7 +770,7 @@ fn client_retry_schema(server: bool) -> OrbitalSchema {
 }
 
 fn client_retry_mount(server: bool, order: &[&str]) -> orbital_core_runtime::embed::wire::MountWire {
-    let k = EmbeddedKernel::new(client_retry_schema(server), "c1").unwrap();
+    let k = EmbeddedKernel::new(client_retry_schema(server), "c1", crate::support::SCHEDULER).unwrap();
     k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
     k.dispatch_mount(&seeds, None, Value::Null).unwrap()
@@ -806,7 +806,7 @@ fn host_answered_attempt() -> EventResponse {
 
 #[test]
 fn the_fold_of_the_hosts_attempt_posts_the_server_trait_the_client_step_asks() {
-    let k = EmbeddedKernel::new(client_retry_schema(true), "c1").unwrap();
+    let k = EmbeddedKernel::new(client_retry_schema(true), "c1", crate::support::SCHEDULER).unwrap();
     k.mount(vec!["Board".to_string()]).unwrap();
     k.dispatch_mount(&[seed("Board")], None, Value::Null).unwrap();
     let applied = k.apply_server_response(&host_answered_attempt(), &HashSet::new()).unwrap();
@@ -819,7 +819,7 @@ fn the_fold_of_the_hosts_attempt_posts_the_server_trait_the_client_step_asks() {
 
 #[test]
 fn control_an_answer_with_no_emit_posts_no_leg_to_gh() {
-    let k = EmbeddedKernel::new(client_retry_schema(true), "c1").unwrap();
+    let k = EmbeddedKernel::new(client_retry_schema(true), "c1", crate::support::SCHEDULER).unwrap();
     k.mount(vec!["Board".to_string()]).unwrap();
     k.dispatch_mount(&[seed("Board")], None, Value::Null).unwrap();
     let applied = k.apply_server_response(&EventResponse { success: true, ..Default::default() }, &HashSet::new()).unwrap();
@@ -880,7 +880,7 @@ fn a_mount_cascade_that_reaches_the_server_trait_through_a_server_relay_posts_th
     orders.push(vec!["Board"]);
     let mut silent = Vec::new();
     for order in &orders {
-        let k = EmbeddedKernel::new(client_retry_two_hop_schema(true), "c1").unwrap();
+        let k = EmbeddedKernel::new(client_retry_two_hop_schema(true), "c1", crate::support::SCHEDULER).unwrap();
         k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
         let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
         let mount = k.dispatch_mount(&seeds, None, Value::Null).unwrap();
@@ -963,7 +963,7 @@ fn a_client_init_that_reaches_a_server_hop_before_an_os_ask_posts_the_hop_as_the
 #[test]
 fn control_a_client_init_whose_server_traits_are_all_seeded_posts_their_lifecycle_legs() {
     for order in permutations(&["Find", "Match", "Sources"]) {
-        let k = EmbeddedKernel::new(client_to_pure_server_hop_schema(true), "c1").unwrap();
+        let k = EmbeddedKernel::new(client_to_pure_server_hop_schema(true), "c1", crate::support::SCHEDULER).unwrap();
         k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
         let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
         let mount = k.dispatch_mount(&seeds, None, Value::Null).unwrap();
@@ -992,7 +992,7 @@ fn control_a_client_init_whose_server_hop_chain_does_pure_work_posts_the_hop() {
 fn a_mount_group_answer_folds_when_every_flight_the_batch_opened_is_in_a_group() {
     let mut stuck = Vec::new();
     for order in permutations(&["Find", "Match", "Sources"]) {
-        let k = EmbeddedKernel::new(client_to_pure_server_hop_schema(true), "c1").unwrap();
+        let k = EmbeddedKernel::new(client_to_pure_server_hop_schema(true), "c1", crate::support::SCHEDULER).unwrap();
         k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
         let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
         let mount = k.dispatch_mount(&seeds, None, Value::Null).unwrap();
@@ -1067,7 +1067,7 @@ fn browser_chain_schema(page: serde_json::Value, direct: bool) -> OrbitalSchema 
 }
 
 fn browser_chain_mount(page: serde_json::Value, direct: bool, order: &[&str]) -> orbital_core_runtime::embed::wire::MountWire {
-    let k = EmbeddedKernel::new(browser_chain_schema(page, direct), "c1").unwrap();
+    let k = EmbeddedKernel::new(browser_chain_schema(page, direct), "c1", crate::support::SCHEDULER).unwrap();
     k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
     k.dispatch_mount(&seeds, None, Value::Null).unwrap()
@@ -1177,7 +1177,7 @@ fn announce_mount(route: Option<&str>) -> orbital_core_runtime::embed::wire::Mou
 }
 
 fn announce_mount_of(route: Option<&str>, order: &[&str]) -> orbital_core_runtime::embed::wire::MountWire {
-    let k = EmbeddedKernel::new(mount_announce_schema(), "c1").unwrap();
+    let k = EmbeddedKernel::new(mount_announce_schema(), "c1", crate::support::SCHEDULER).unwrap();
     k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
     k.dispatch_route_mount_crumbed(route, Some("Seven"), &seeds, None, Value::Null).unwrap()
@@ -1257,7 +1257,7 @@ fn client_only_route_schema(with_seeder: bool) -> OrbitalSchema {
 }
 
 fn landing_mount(route: &str, order: &[&str], with_seeder: bool) -> orbital_core_runtime::embed::wire::MountWire {
-    let k = EmbeddedKernel::new(client_only_route_schema(with_seeder), "c1").unwrap();
+    let k = EmbeddedKernel::new(client_only_route_schema(with_seeder), "c1", crate::support::SCHEDULER).unwrap();
     k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
     k.dispatch_route_mount_crumbed(Some(route), None, &seeds, None, Value::Null).unwrap()
@@ -1273,7 +1273,7 @@ fn g_std_268_a_route_mounting_only_client_traits_posts_a_route_only_leg_the_serv
         assert_eq!(posted.leg.route.as_deref(), Some("/landing"));
         assert_eq!(posted.orbital, "Home");
     }
-    let server = orbital_core_runtime::embed::EmbeddedServer::new(client_only_route_schema(true)).unwrap();
+    let server = orbital_core_runtime::embed::EmbeddedServer::new(client_only_route_schema(true), crate::support::SCHEDULER).unwrap();
     let progress = server.start("Home", mount.legs[0].leg.clone()).unwrap();
     let response = match progress {
         orbital_core_runtime::embed::ServerProgress::Done(response) => response,
@@ -1295,7 +1295,7 @@ fn g_cross_937_a_route_only_leg_read_through_the_http_dispatch_options_is_announ
         _ => wire.get(key).cloned(),
     };
     let request = orbital_core_runtime::effects::response::EventRequest::from_dispatch(json!({}), read).expect("the route-only leg is an event request");
-    let server = orbital_core_runtime::embed::EmbeddedServer::new(client_only_route_schema(true)).unwrap();
+    let server = orbital_core_runtime::embed::EmbeddedServer::new(client_only_route_schema(true), crate::support::SCHEDULER).unwrap();
     let response = match server.start("Home", request).unwrap() {
         orbital_core_runtime::embed::ServerProgress::Done(response) => response,
         other => panic!("the announcement did not finish: {}", matches!(other, orbital_core_runtime::embed::ServerProgress::Queued { .. })),
@@ -1319,7 +1319,7 @@ fn control_a_route_with_a_server_trait_posts_exactly_one_ordinary_leg() {
 #[test]
 fn control_a_route_only_leg_opens_no_session() {
     let mount = landing_mount("/landing", &["Shell"], true);
-    let server = orbital_core_runtime::embed::EmbeddedServer::new(client_only_route_schema(true)).unwrap();
+    let server = orbital_core_runtime::embed::EmbeddedServer::new(client_only_route_schema(true), crate::support::SCHEDULER).unwrap();
     let before = server.kernel().frame_sessions();
     server.start("Home", mount.legs[0].leg.clone()).unwrap();
     assert_eq!(server.kernel().frame_sessions(), before, "the route-only leg admitted no session");
@@ -1357,7 +1357,7 @@ fn board_schema(watcher_listens: serde_json::Value) -> OrbitalSchema {
 }
 
 fn wall_mount(watcher_listens: serde_json::Value) -> orbital_core_runtime::embed::wire::MountWire {
-    let k = EmbeddedKernel::new(board_schema(watcher_listens), "c1").unwrap();
+    let k = EmbeddedKernel::new(board_schema(watcher_listens), "c1", crate::support::SCHEDULER).unwrap();
     k.mount(vec!["Watcher".to_string()]).unwrap();
     k.dispatch_route_mount(Some("/wall"), &[seed("Watcher")], None, Value::Null).unwrap()
 }
@@ -1371,7 +1371,7 @@ fn a_split_page_with_no_server_trait_still_records_its_mount_and_hears_a_server_
     assert_eq!(mount.legs[0].leg.mount.as_ref().map(Vec::len), Some(0));
     assert_eq!(mount.legs[0].leg.route.as_deref(), Some("/wall"));
 
-    let server = orbital_core_runtime::embed::EmbeddedServer::new(board_schema(listens)).unwrap();
+    let server = orbital_core_runtime::embed::EmbeddedServer::new(board_schema(listens), crate::support::SCHEDULER).unwrap();
     server.start("Board", mount.legs[0].leg.clone()).unwrap();
     let item = json!({ "event": "SAVED", "payload": {}, "source": { "orbital": "Board", "trait": "Feed" } }).to_string();
     assert!(server.live_item_for_client(&item, Some("c1")).unwrap().is_some(), "the client mounted a listener of Feed");
@@ -1410,7 +1410,7 @@ fn focus_schema(display_effects: serde_json::Value) -> OrbitalSchema {
 }
 
 fn focus_mount(display_effects: serde_json::Value) -> orbital_core_runtime::embed::wire::MountWire {
-    let k = EmbeddedKernel::new(focus_schema(display_effects), "c1").unwrap();
+    let k = EmbeddedKernel::new(focus_schema(display_effects), "c1", crate::support::SCHEDULER).unwrap();
     k.dispatch_mount(
         &[seed("Display"), seed("Data")],
         None,
@@ -1452,7 +1452,7 @@ fn host_kernel() -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> 
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
         {
-            let mut c = orbital_core_runtime::config::KernelConfig::default();
+            let mut c = crate::support::config();
             c.environment = orbital_core_base::effect_types::RuntimeEnvironment::Server;
             c
         },
@@ -1531,7 +1531,7 @@ fn route_query_schema(route_q: bool) -> OrbitalSchema {
 /// What the host is handed for a mount of `order`: the seeds of every posted leg, and whether a posted leg targets
 /// Responder carrying ASK's payload.
 fn route_query_posted(route_q: bool, order: &[&str], stateful: bool) -> (Vec<String>, bool) {
-    let k = EmbeddedKernel::new(route_query_schema(route_q), "c1").unwrap();
+    let k = EmbeddedKernel::new(route_query_schema(route_q), "c1", crate::support::SCHEDULER).unwrap();
     k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
     let mount = k.dispatch_mount(&seeds, None, Value::Null).unwrap();
@@ -1595,7 +1595,7 @@ fn route_param_init_schema() -> OrbitalSchema {
 
 #[test]
 fn g_orb_668_a_browser_kernel_route_mount_runs_init_with_the_routes_params() {
-    let k = EmbeddedKernel::new(route_param_init_schema(), "c1").unwrap();
+    let k = EmbeddedKernel::new(route_param_init_schema(), "c1", crate::support::SCHEDULER).unwrap();
     k.mount(vec!["ItemForm".to_string()]).unwrap();
     let mount = k.dispatch_route_mount_crumbed(Some("/forms/7"), None, &[seed("ItemForm")], None, Value::Null).unwrap();
     assert!(mount.failed.is_none(), "{:?}", mount.failed);
@@ -1630,7 +1630,7 @@ fn a_stateful_reseed_leg_carries_only_the_fields_the_browser_holds() {
 /// every reconnect with 413 and the page never came back.
 #[test]
 fn a_reconnect_mounts_and_carries_nothing_of_a_browser_run_trait() {
-    let k = EmbeddedKernel::new(focus_schema(json!([["set", "@entity.focus", "@payload.person"]])), "c1").unwrap();
+    let k = EmbeddedKernel::new(focus_schema(json!([["set", "@entity.focus", "@payload.person"]])), "c1", crate::support::SCHEDULER).unwrap();
     k.dispatch_mount(&[seed("Display"), seed("Data")], None, from_json_value(&json!({ "person": "Ana" })).unwrap()).unwrap();
     for stateful in [true, false] {
         let leg = k.reseed_leg_for(&[seed("Display"), seed("Data")], None, stateful);
@@ -1837,7 +1837,7 @@ fn shelved(stated: bool) -> (EmbeddedKernel, orbital_core_runtime::embed::wire::
         }]
     }))
     .unwrap();
-    let page = EmbeddedKernel::with_halves(program, "tab", None, orbital_core_runtime::config::ProgramHalves::Split).unwrap();
+    let page = EmbeddedKernel::with_halves(program, "tab", None, orbital_core_runtime::config::ProgramHalves::Split, crate::support::SCHEDULER).unwrap();
     if stated {
         page.state_browser_store();
     }

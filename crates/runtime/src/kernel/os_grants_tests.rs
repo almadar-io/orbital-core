@@ -13,7 +13,7 @@ fn kernel() -> Arc<RuntimeKernel> {
     RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     )
 }
 

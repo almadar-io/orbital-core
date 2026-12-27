@@ -54,7 +54,7 @@ fn hear() -> EventRequest {
 #[test]
 fn the_first_request_naming_a_lazy_orbital_loads_it() {
     let files = Arc::new(Files(AtomicUsize::new(0)));
-    let server = EmbeddedServer::with_lazy_source(importer(), Some(files.clone())).unwrap();
+    let server = EmbeddedServer::with_halves(importer(), orbital_core_runtime::config::ProgramHalves::Whole, orbital_core_runtime::config::HostScheduler::CallingThread, Some(files.clone())).unwrap();
     match server.start("Late", hear()).unwrap() {
         ServerProgress::Done(response) => {
             assert!(response.success, "{response:?}");
@@ -71,7 +71,7 @@ fn the_first_request_naming_a_lazy_orbital_loads_it() {
 #[test]
 fn control_a_name_no_lazy_page_declares_is_not_found_and_reads_nothing() {
     let files = Arc::new(Files(AtomicUsize::new(0)));
-    let server = EmbeddedServer::with_lazy_source(importer(), Some(files.clone())).unwrap();
+    let server = EmbeddedServer::with_halves(importer(), orbital_core_runtime::config::ProgramHalves::Whole, orbital_core_runtime::config::HostScheduler::CallingThread, Some(files.clone())).unwrap();
     let error = server.start("Nowhere", hear()).err().expect("not found");
     assert!(error.message.contains("Orbital not found: Nowhere"), "{error}");
     assert_eq!(files.0.load(Ordering::SeqCst), 0);
@@ -79,7 +79,7 @@ fn control_a_name_no_lazy_page_declares_is_not_found_and_reads_nothing() {
 
 #[test]
 fn control_a_server_with_no_lazy_source_does_not_know_the_orbital() {
-    let server = EmbeddedServer::new(importer()).unwrap();
+    let server = EmbeddedServer::new(importer(), crate::support::SCHEDULER).unwrap();
     let error = server.start("Late", hear()).err().expect("not found");
     assert!(error.message.contains("Orbital not found: Late"), "{error}");
 }

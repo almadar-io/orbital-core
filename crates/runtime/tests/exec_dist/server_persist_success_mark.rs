@@ -33,7 +33,7 @@ fn schema() -> OrbitalSchema {
 }
 
 fn save(create: IoAnswer) -> EventResponse {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let request = EventRequest {
         event: "SAVE".to_string(),
         target_trait: Some("Notes".to_string()),

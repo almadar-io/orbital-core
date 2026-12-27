@@ -76,7 +76,7 @@ fn reference(total_mode: Option<&str>) -> RowSetRef {
 }
 
 fn server() -> EmbeddedServer {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.kernel().set_query_capabilities("Ticket", QueryCapabilities::full());
     server
 }
@@ -169,7 +169,7 @@ fn total_none_resolves_with_one_read_and_no_recount() {
 
 #[test]
 fn a_host_without_a_query_push_down_is_listed_and_the_result_is_the_same() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let store = store();
     let (page, log) = resolve(&server, &store, &reference(None), "u1");
     assert_eq!(ids(&page), vec!["t2", "t5"]);
@@ -283,7 +283,7 @@ fn held_server() -> (EmbeddedServer, InMemoryEntityCache) {
                    { "name": "member", "type": "relation", "relation": { "entity": "TestPrincipal", "cardinality": "one" } }],
         "access_waivers": { "read": "test fixture", "create": "test fixture", "update": "test fixture", "delete": "test fixture" }
     }]);
-    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
     identity::enable(server.kernel(), &[]);
     let store = InMemoryEntityCache::new();
     for (id, channel) in [("t1", "c1"), ("t2", "c2")] {
@@ -373,7 +373,7 @@ fn leaving_server() -> (EmbeddedServer, std::sync::Arc<InMemoryEntityCache>) {
         arm("CLOSE", json!([close]))
     ]);
     let store = std::sync::Arc::new(InMemoryEntityCache::new());
-    let server = EmbeddedServer::with_source(from_json_value(&program).unwrap(), store.clone() as std::sync::Arc<dyn EntitySource>).unwrap();
+    let server = EmbeddedServer::with_source(from_json_value(&program).unwrap(), store.clone() as std::sync::Arc<dyn EntitySource>, orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
     server.kernel().set_write_capabilities("Ticket", orbital_core_runtime::row_query::WriteCapabilities::full());
     server.kernel().set_write_capabilities("ChannelMember", orbital_core_runtime::row_query::WriteCapabilities::full());
     identity::enable(server.kernel(), &[]);
@@ -438,7 +438,7 @@ fn doc_server(effect: Json) -> (EmbeddedServer, InMemoryEntityCache) {
             "states": [{ "name": "idle", "isInitial": true }],
             "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [effect] }] } }]
     }] });
-    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     (server, InMemoryEntityCache::new())
 }
@@ -466,7 +466,7 @@ fn a_create_whose_last_operand_is_data_with_a_where_key_is_refused_at_load() {
             "states": [{ "name": "idle", "isInitial": true }],
             "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [effect] }] } }]
     }] });
-    let refusal = EmbeddedServer::new(from_json_value(&program).unwrap()).err().expect("refused at load");
+    let refusal = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).err().expect("refused at load");
     assert!(format!("{refusal:?}").contains("ORB_LOAD_EFFECT_UNPARSEABLE"), "{refusal:?}");
 }
 

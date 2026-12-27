@@ -256,11 +256,11 @@ pub(super) fn drive_with(
             Progress::Done(outcomes) => return Ok(outcomes),
             Progress::Await { continuation, requests } => {
                 // Resuming a run still parked on kernel work would only spin, and a turn may not wait for it.
-                if requests.is_empty() && crate::kernel::scheduler::here::in_turn() && !crate::kernel::RuntimeKernel::parked_reply_ready(&continuation) {
+                if requests.is_empty() && crate::kernel::scheduler::in_turn() && !crate::kernel::RuntimeKernel::parked_reply_ready(&continuation) {
                     return Err(DispatchError::Kernel(crate::kernel::scheduler::serve::self_wait("a dispatch driven inside a turn and parked on a reply")));
                 }
                 // This driver has no mailbox to park in: refused before the ask is made, or it runs while reported failed.
-                if crate::kernel::scheduler::here::in_turn() && requests.iter().any(|p| !p.request.answers_without_io()) {
+                if crate::kernel::scheduler::in_turn() && requests.iter().any(|p| !p.request.answers_without_io()) {
                     return Err(DispatchError::Kernel(crate::kernel::scheduler::serve::self_wait("a dispatch driven inside a turn with an ask it would wait on")));
                 }
                 let by = spare.take().unwrap_or_else(|| kernel.turn(Arc::clone(&kernel.answer_context)));
@@ -757,7 +757,7 @@ mod answer_now_tests {
         let kernel = crate::kernel::RuntimeKernel::new(
             orbital_core_base::effect_types::RuntimeEnvironment::Server,
             Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            Default::default(),
+            crate::support::config(),
         );
         kernel.register_schema(schema).unwrap();
         kernel
@@ -788,7 +788,7 @@ mod answer_now_tests {
             let kernel = typed_kernel();
             let driven = Arc::clone(&kernel);
             let ran: Result<(usize, String), crate::kernel::KernelError> = {
-                let _turn = crate::kernel::scheduler::here::TurnMark::enter();
+                let _turn = crate::kernel::scheduler::TurnMark::enter();
                 let reached = AtomicUsize::new(0);
                 let progress = Progress::Await {
                     continuation: driven.program_turn().idle_continuation(),

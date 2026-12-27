@@ -869,7 +869,7 @@ fn host_kernel() -> std::sync::Arc<RuntimeKernel> {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(HostAnswered),
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     k.register_schema(schema()).unwrap();
     k
@@ -1549,7 +1549,7 @@ fn note_writers(traits: &[(String, String, Json)]) -> std::sync::Arc<RuntimeKern
         }]
     }))
     .unwrap();
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(HostAnswered), KernelConfig::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(HostAnswered), KernelConfig::new(crate::support::SCHEDULER));
     k.register_schema(schema).unwrap();
     k.set_write_capabilities("Note", WriteCapabilities { commit_rows: Some(true), ..WriteCapabilities::full() });
     k
@@ -1860,7 +1860,7 @@ fn a_batch_on_a_store_without_atomic_writes_restores_what_it_applied() {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         store.clone(),
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     k.register_schema(schema).unwrap();
     let out = crate::support::door::run(&k.program_turn(), "Tickets", None, "GO", Value::Null).unwrap();

@@ -58,7 +58,7 @@ fn mount() -> EventRequest {
 }
 
 fn run(schema: OrbitalSchema) -> EventResponse {
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     let mut progress = server.start("PageOrbital", mount()).unwrap();
     loop {
         match progress {

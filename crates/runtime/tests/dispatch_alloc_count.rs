@@ -109,7 +109,7 @@ fn count<R>(f: impl FnOnce() -> R) -> (usize, R) {
 #[test]
 fn search_dispatch_allocation_count_is_pinned() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let k = EmbeddedKernel::new(schema(), "alloc").unwrap();
+    let k = EmbeddedKernel::new(schema(), "alloc", crate::support::SCHEDULER).unwrap();
     k.dispatch("Finder", None, "INIT", Value::Null).unwrap();
     let payload = || from_json_value::<Value>(&json!({ "q": "kernel" })).unwrap();
     for _ in 0..3 {
@@ -170,7 +170,7 @@ fn fetch_dispatch_allocation_count_is_pinned() {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         cache.clone() as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(fetch_schema()).unwrap();
     // Seed after registering: the cache keys its store by the bound collection.
@@ -266,7 +266,7 @@ fn engine_pair(workload: &str, kernel: impl Fn() -> (Arc<RuntimeKernel>, Arc<dyn
 /// The fetch workload of [`fetch_dispatch_allocation_count_is_pinned`]: `PINNED_FETCH`'s kernel, seeded alike.
 fn fetch_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, crate::support::config());
     k.register_schema(fetch_schema()).unwrap();
     for i in 0..50 {
         let row = from_json_value::<Value>(&json!({
@@ -314,7 +314,7 @@ fn the_resumable_engine_costs_no_more_than_straight_through_did() {
 /// kernel's own memory so it makes no ask.
 fn cascade_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let cache = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone(), { let mut c = KernelConfig::default(); c.runtime_rows_in_kernel = true; c });
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone(), { let mut c = KernelConfig::new(crate::support::SCHEDULER); c.runtime_rows_in_kernel = true; c });
     k.register_schema(counter_schema()).unwrap();
     (k, cache)
 }
@@ -424,7 +424,7 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
         let k = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(HostAnswered) as Arc<dyn EntitySource>,
-            Default::default(),
+            crate::support::config(),
         );
         k.register_schema(replay_schema()).unwrap();
         let listed = Mutex::new(Some(rows_answer(REPLAY_ROWS)));
@@ -538,7 +538,7 @@ fn retained_by_loop(blob: &str, steps: usize) -> isize {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(scanner_schema(blob)).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
@@ -602,7 +602,7 @@ fn retained_by_counter(steps: usize) -> isize {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(counter_schema()).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
@@ -635,7 +635,7 @@ fn allocated_by_loop(blob: &str, steps: usize) -> usize {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(scanner_schema(blob)).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
@@ -697,7 +697,7 @@ fn control_a_large_field_read_each_step_is_still_paid_for() {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(rewriter_schema(&"x".repeat(BLOB))).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": 10 })).unwrap();
@@ -716,7 +716,7 @@ fn control_a_large_field_rewritten_each_step_is_still_a_new_frame() {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(scanner_schema(&"x".repeat(1024))).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": 5 })).unwrap();
@@ -757,7 +757,7 @@ fn retained_by_rewrites(blob: &str, steps: usize) -> isize {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(rewriter_schema(blob)).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
@@ -819,7 +819,7 @@ fn allocated_by_reads(big: &serde_json::Value, through_let: bool) -> usize {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(reader_schema(big, through_let)).unwrap();
     let turn = k.program_turn();
@@ -889,7 +889,7 @@ fn allocated_by_part_reads(list: &serde_json::Value, big: &serde_json::Value, re
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(part_reader_schema(list, big, read.clone())).unwrap();
     let turn = k.program_turn();
@@ -968,7 +968,7 @@ fn a_reduce_binds_its_accumulator_without_copying_it() {
         let k = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            Default::default(),
+            crate::support::config(),
         );
         k.register_schema(schema(big)).unwrap();
         let turn = k.program_turn();
@@ -1018,7 +1018,7 @@ fn allocated_by_map(list: &serde_json::Value, read: &serde_json::Value) -> usize
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(mapper_schema(list, read.clone(), "number")).unwrap();
     let turn = k.program_turn();
@@ -1075,7 +1075,7 @@ fn control_a_callback_sees_its_declared_parameters_under_any_name() {
         let k = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            Default::default(),
+            crate::support::config(),
         );
         let out_type = match body[2][0].as_str() {
             Some("str/concat") => "string",
@@ -1130,7 +1130,7 @@ fn fanout_peak_ratio(listeners: usize) -> f64 {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         cache as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(fanout_schema(listeners)).unwrap();
     let rows: Vec<serde_json::Value> = (0..2000).map(|i| json!({ "label": "x".repeat(64), "n": i })).collect();
@@ -1159,7 +1159,7 @@ fn a_fan_out_does_not_copy_the_payload_once_per_listener() {
 
 fn fanout_allocs(listeners: usize, rows: usize) -> usize {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, Default::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, crate::support::config());
     k.register_schema(fanout_schema(listeners)).unwrap();
     let rows: Vec<serde_json::Value> = (0..rows).map(|i| json!({ "label": "x", "n": i })).collect();
     let payload = from_json_value::<Value>(&json!({ "rows": rows })).unwrap();
@@ -1229,7 +1229,7 @@ fn a_dispatch_retains_only_the_rows_it_persists() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let fixture: serde_json::Value = from_json_str(include_str!("fixtures/parity/audit-provenance.json")).unwrap();
     let cache = Arc::new(InMemoryEntityCache::new());
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::clone(&cache) as Arc<dyn EntitySource>, Default::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::clone(&cache) as Arc<dyn EntitySource>, crate::support::config());
     k.register_schema(from_json_value(&fixture["schema"]).unwrap()).unwrap();
     support::identity::enable(&k, &[]);
     support::identity::sign_in(&k.program_turn(), "u-1", json!({}));
@@ -1272,7 +1272,7 @@ const PINNED_RETAINED_PER_SESSION: isize = 182;
 fn an_ended_session_retains_only_its_tombstone() {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let server = EmbeddedServer::new(session_schema()).unwrap();
+    let server = EmbeddedServer::new(session_schema(), crate::support::SCHEDULER).unwrap();
     let body = "x".repeat(1024);
     let cycle = |i: usize| {
         let client = format!("tab-{i:05}");
@@ -1330,7 +1330,7 @@ fn guest_stage() -> orbital_core_runtime::embed::EmbeddedKernel {
         }]
     }))
     .unwrap();
-    orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap()
+    orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap()
 }
 
 /// What folding a server answer that emits a large program to a client trait (the viewer's GUEST_CLIENT) peaks at,
@@ -1454,7 +1454,7 @@ fn projection_allocations(fillers: usize) -> usize {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        { let mut c = KernelConfig::default(); c.environment = RuntimeEnvironment::Server; c },
+        { let mut c = KernelConfig::new(crate::support::SCHEDULER); c.environment = RuntimeEnvironment::Server; c },
     );
     k.register_schema(projection_schema(fillers, false)).unwrap();
     let turn = k.program_turn();
@@ -1483,7 +1483,7 @@ fn control_an_emit_a_render_pattern_names_still_reaches_the_browser() {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        { let mut c = KernelConfig::default(); c.environment = RuntimeEnvironment::Server; c },
+        { let mut c = KernelConfig::new(crate::support::SCHEDULER); c.environment = RuntimeEnvironment::Server; c },
     );
     k.register_schema(projection_schema(2, true)).unwrap();
     let turn = k.program_turn();
@@ -1499,14 +1499,14 @@ fn fork_cost_of_a_program() {
     let path = std::env::var("ORB_MEASURE_PROGRAM").expect("ORB_MEASURE_PROGRAM names a resolved program");
     let schema: OrbitalSchema = orbital_core_base::json_value::program_from_json(&std::fs::read(path).unwrap()).unwrap();
     let source = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone(), KernelConfig::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone(), KernelConfig::new(crate::support::SCHEDULER));
     k.register_schema(schema).unwrap();
     let mut forks = Vec::new();
     alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
     let started = std::time::Instant::now();
     for _ in 0..20 {
-        forks.push(k.fork_session(source.clone(), KernelConfig::default()).unwrap());
+        forks.push(k.fork_session(source.clone(), KernelConfig::new(crate::support::SCHEDULER)).unwrap());
     }
     let took = started.elapsed();
     let held = alloc_meter::totals().live - before;
@@ -1514,7 +1514,7 @@ fn fork_cost_of_a_program() {
     let mut bare = Vec::new();
     let before = alloc_meter::totals().live;
     for _ in 0..20 {
-        bare.push(RuntimeKernel::new(RuntimeEnvironment::Server, source.clone(), KernelConfig::default()));
+        bare.push(RuntimeKernel::new(RuntimeEnvironment::Server, source.clone(), KernelConfig::new(crate::support::SCHEDULER)));
     }
     println!("BARE_KERNEL {:.1} KB held", (alloc_meter::totals().live - before) as f64 / 20.0 / 1024.0);
 }
@@ -1522,11 +1522,11 @@ fn fork_cost_of_a_program() {
 /// The memory a fork of a program with `traits` filler traits holds.
 fn fork_holds(traits: usize) -> isize {
     let source = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone(), KernelConfig::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone(), KernelConfig::new(crate::support::SCHEDULER));
     k.register_schema(projection_schema(traits, true)).unwrap();
     alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
-    let fork = k.fork_session(source, KernelConfig::default()).unwrap();
+    let fork = k.fork_session(source, KernelConfig::new(crate::support::SCHEDULER)).unwrap();
     let held = alloc_meter::totals().live - before;
     drop(fork);
     held
@@ -1551,7 +1551,7 @@ fn page_kernel() -> Arc<RuntimeKernel> {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(
         from_json_value(&json!({
@@ -1723,7 +1723,7 @@ fn ticking_kernel(n: usize) -> orbital_core_runtime::embed::EmbeddedKernel {
         }]
     }))
     .unwrap();
-    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "prof").unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "prof", crate::support::SCHEDULER).unwrap();
     k.remount((0..n).map(|i| format!("FrameTicker{i}")).collect()).unwrap();
     for i in 0..n {
         k.dispatch(&format!("FrameTicker{i}"), None, "INIT", Value::Null).unwrap();
@@ -1983,7 +1983,7 @@ fn g_orbital_core_376_scans_of_a_program_allocate_nothing_per_node_it_holds() {
         orbital_core_base::os_grants::resolve_config_env(&mut schema, &Default::default()).expect("no env value");
     });
     let register = growth(|schema| {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         kernel.register_schema(schema.clone()).expect("registered");
         let surface = kernel.program_surface().expect("surface");
         assert!(!surface.traits[0].paints_guest_views);
@@ -2025,7 +2025,7 @@ fn program_sharing_one_trait(holders: usize, shared: bool) -> OrbitalSchema {
 /// This thread's allocations registering `holders` orbitals, all holding one shared body or each its own copy.
 fn register_holders(holders: usize, shared: bool) -> usize {
     let schema = program_sharing_one_trait(holders, shared);
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
     alloc_meter::set_metering(true);
     let before = alloc_meter::thread_counts();
     kernel.register_schema(schema).expect("registered");
@@ -2143,7 +2143,7 @@ fn endpoint_mounted_walks_no_page_once_registered() {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::for_environment(RuntimeEnvironment::Server),
+        KernelConfig::for_environment(RuntimeEnvironment::Server, crate::support::SCHEDULER),
     );
     let mut program = serde_json::to_value(schema()).unwrap();
     program["orbitals"][0]["pages"] = json!([{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Finder" }] }]);
@@ -2182,7 +2182,7 @@ fn small_change_beside(rows: usize) -> usize {
                 "pages": [{ "name": "Home", "path": "/", "access": "public", "traits": [{ "ref": "Desk" }] }]
             }]
         }))
-        .unwrap(),
+        .unwrap(), crate::support::SCHEDULER
     )
     .unwrap();
     let mount = EventRequest { client_id: Some("ana".to_string()), mount: Some(Vec::new()), frames_protocol: 2, ..Default::default() };

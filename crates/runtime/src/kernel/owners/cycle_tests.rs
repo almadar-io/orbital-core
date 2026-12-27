@@ -588,7 +588,7 @@ fn control_a_guest_dispatch_serving_another_store_call_is_queued() {
 fn route_post_from_frame(sender: &'static str, same_instance: bool) -> String {
     bounded(move || {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
         kernel.serve_here();
         kernel.answer_calls_by_host();
         kernel.register_schema(from_json_value(&rows_program()).expect("the program parses")).expect("the program registers");
@@ -1173,7 +1173,7 @@ fn heard_after_the_drivers_turn(panics: bool) -> Option<crate::kernel::call::Dow
                 assert!(!trips.swap(false, std::sync::atomic::Ordering::SeqCst), "an injected driver turn panic");
                 orbital_core_base::time_util::now_millis_f64()
             })),
-            ..Default::default()
+            ..crate::support::config()
         };
         let kernel = super::store_call_tests::served_configured(true, reading_program(), config);
         let pool = Arc::clone(kernel.owner_pool());

@@ -126,7 +126,7 @@ fn control_a_step_started_on_the_page_reads_a_later_clock_each_time() {
 /// Native twin: the native client folds a peer's emit through `apply_peer_emit`.
 #[test]
 fn a_step_a_peer_emit_starts_on_the_native_client_reads_the_host_clock() {
-    let kernel = EmbeddedKernel::new(program(), "c1").unwrap();
+    let kernel = EmbeddedKernel::new(program(), "c1", crate::support::SCHEDULER).unwrap();
     let instant = |field: &str| read(kernel.kernel().program_turn().snapshot_trait("Stamp", None).entity, field);
     kernel.dispatch("Stamp", None, "CLICK", Value::Null).unwrap();
     let before = instant("clicked");

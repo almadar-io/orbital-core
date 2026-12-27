@@ -87,7 +87,7 @@ fn schema() -> OrbitalSchema {
 }
 
 fn kernel(cache: &Arc<InMemoryEntityCache>, with_identity: bool) -> std::sync::Arc<RuntimeKernel> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, crate::support::config());
     kernel.register_schema(schema()).unwrap();
     if with_identity {
         identity::enable(&kernel, &[]);
@@ -243,7 +243,7 @@ fn control_a_program_with_no_identity_entity_keeps_todays_writes() {
 }
 
 fn served(event: &str, data: serde_json::Value) -> (InMemoryEntityCache, Vec<IoRequest>) {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     identity::enable(server.kernel(), &[]);
     let store = InMemoryEntityCache::new();
     let request = EventRequest {

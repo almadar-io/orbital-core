@@ -416,7 +416,7 @@ fn store_outlives_dropped_program(make_pool: bool) -> bool {
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config()));
     kernel.register_schema(http_program()).unwrap();
     let runner: Arc<dyn orbital_core_runtime::kernel::owners::OwnerRunner> = Arc::new(NoRunner);
     kernel.serve_owners(Arc::downgrade(&runner));

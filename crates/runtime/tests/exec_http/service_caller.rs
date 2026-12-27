@@ -53,7 +53,7 @@ fn kernel(handler: Arc<Recording>) -> std::sync::Arc<RuntimeKernel> {
         }]
     }))
     .unwrap();
-    let mut config = KernelConfig::default();
+    let mut config = KernelConfig::new(crate::support::SCHEDULER);
     config.service_handler = Some(handler as Arc<dyn ServiceHandler>);
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,

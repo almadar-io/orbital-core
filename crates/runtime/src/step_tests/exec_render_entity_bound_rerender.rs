@@ -92,7 +92,7 @@ fn client_kernel(persistence: &str, shared: bool) -> (Arc<RuntimeKernel>, Arc<In
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Client,
         cache.clone() as Arc<dyn EntitySource>,
-        KernelConfig::for_environment(RuntimeEnvironment::Client),
+        KernelConfig::for_environment(RuntimeEnvironment::Client, crate::support::SCHEDULER),
     );
     k.register_schema(schema(persistence, shared)).unwrap();
     (k, cache)
@@ -349,7 +349,7 @@ fn control_a_server_role_kernel_never_repaints() {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         cache as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(schema("runtime", true)).unwrap();
     crate::support::door::run(&k.program_turn(), "Hud", None, "INIT", Value::Null).unwrap();
@@ -384,7 +384,7 @@ fn guest_like_kernel(runs_client_traits: bool) -> Arc<RuntimeKernel> {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     k.register_schema(schema).unwrap();
     k.set_runs_client_traits(runs_client_traits);

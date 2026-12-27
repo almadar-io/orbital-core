@@ -53,7 +53,7 @@ fn with_messages_of(dispatch: Option<&str>) -> OrbitalSchema {
 }
 
 fn server() -> EmbeddedServer {
-    EmbeddedServer::new(with_messages()).unwrap()
+    EmbeddedServer::new(with_messages(), crate::support::SCHEDULER).unwrap()
 }
 
 fn init(server: &EmbeddedServer, locale: Option<&str>) -> Result<EventResponse, ServerRefusal> {
@@ -116,7 +116,7 @@ fn edge_a_locale_the_program_does_not_declare_is_refused() {
 fn control_a_program_declaring_no_locales_admits_any_locale() {
     let mut program = with_messages();
     program.locales = None;
-    let bare = EmbeddedServer::new(program).unwrap();
+    let bare = EmbeddedServer::new(program, crate::support::SCHEDULER).unwrap();
     assert!(init(&bare, Some("fr")).unwrap().success);
 }
 
@@ -129,7 +129,7 @@ fn painted_children(response: &EventResponse) -> Vec<serde_json::Value> {
 
 #[test]
 fn control_a_program_without_messages_paints_null_not_the_key() {
-    let bare = EmbeddedServer::new(schema()).unwrap();
+    let bare = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let response = init(&bare, Some("ar")).unwrap();
     let children = painted_children(&response);
     assert_eq!(children[0]["content"], serde_json::Value::Null, "{children:?}");
@@ -147,7 +147,7 @@ fn client_init(kernel: &orbital_core_runtime::embed::EmbeddedKernel) -> EventRes
 
 #[test]
 fn the_client_role_paints_the_programs_messages_in_the_page_locale() {
-    let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(with_messages_of(Some("client")), "c1").unwrap();
+    let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(with_messages_of(Some("client")), "c1", crate::support::SCHEDULER).unwrap();
     kernel.set_viewer_locale(Some("ar".into())).unwrap();
     let page = serde_json::to_string(&client_init(&kernel).client_effects()).unwrap();
     assert!(page.contains("مرحبا"), "{page}");
@@ -156,7 +156,7 @@ fn the_client_role_paints_the_programs_messages_in_the_page_locale() {
 
 #[test]
 fn control_a_client_role_on_a_program_without_messages_paints_null_not_the_key() {
-    let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(schema_of(Some("client")), "c1").unwrap();
+    let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(schema_of(Some("client")), "c1", crate::support::SCHEDULER).unwrap();
     let response = client_init(&kernel);
     let children = painted_children(&response);
     assert_eq!(children[0]["content"], serde_json::Value::Null, "{children:?}");

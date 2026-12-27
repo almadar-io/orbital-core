@@ -51,7 +51,7 @@ fn guest_program() -> OrbitalSchema {
 /// `program` on a kernel whose host runs its owners.
 fn served(program: OrbitalSchema) -> (Arc<RuntimeKernel>, Arc<KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
     kernel.register_schema(program).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -100,7 +100,7 @@ fn steps(outcomes: &DispatchOutcomes) -> Vec<(String, String, String)> {
 }
 
 fn unserved(keys: &[&str]) -> Vec<Vec<(String, String, String)>> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
     kernel.register_schema(guest_program()).unwrap();
     keys.iter().map(|key| steps(&crate::support::door::run(&kernel.program_turn(), "Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": key })).unwrap()).unwrap())).collect()
 }
@@ -171,7 +171,7 @@ fn stepping_opener_of(program: OrbitalSchema, hosting: Option<Arc<dyn GuestHosti
                     { "from": "idle", "to": "idle", "event": "TOLD", "effects": [["set", "@entity.told", "@payload.value"]] }] } }] }]
     }))
     .unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
     kernel.register_schema(opener).unwrap();
     if let Some(hosting) = hosting {
         kernel.set_guest_hosting(hosting);
@@ -817,7 +817,7 @@ fn a_calling_thread_turn_parks_on_later_guest_work() {
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] }] } }] }]
     }))
     .unwrap();
-    let opener_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    let opener_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
     opener_kernel.register_schema(opener).unwrap();
     opener_kernel.set_guest_hosting(Arc::new(MountLaterHosting(Arc::clone(&host))));
     let payload: Value = from_json_value(&json!({ "program": serde_json::to_value(walking_program()).unwrap() })).unwrap();
@@ -959,7 +959,7 @@ fn acting_opener() -> OrbitalSchema {
 
 /// [`acting_opener`] on a kernel with no scheduler thread.
 fn calling_opener() -> Arc<RuntimeKernel> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
     kernel.register_schema(acting_opener()).unwrap();
     kernel
 }
@@ -1196,7 +1196,7 @@ fn a_guest_session_end_from_a_dispatch_parks_and_answers() {
 #[test]
 fn a_later_guest_work_met_by_a_blocking_driver_is_answered_without_a_channel() {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let opener = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+    let opener = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
     opener.register_schema(acting_opener()).unwrap();
     let guest = opened_guest(&opener);
     let kernel = Arc::clone(&opener);
@@ -1215,7 +1215,7 @@ fn a_flight_host_is_never_handed_later_guest_work() {
     let entity = bounded("OPEN and TELL on an embedded server", move || {
         // The kernel answers the opener's own rows, so every ask the host is handed is a failure.
         let rows = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let server = EmbeddedServer::with_source(acting_opener(), rows).unwrap();
+        let server = EmbeddedServer::with_source(acting_opener(), rows, orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
         // A named session: a request naming none keeps nothing for the next one.
         crate::support::mount_session(&server, "Main", "tab");
         for (event, payload) in [("OPEN", open_payload()), ("TELL", Value::Null)] {
@@ -1263,7 +1263,7 @@ fn control_a_client_role_guest_dispatch_answers_as_the_in_place_form_does() {
     act(&opener, "TELL_CLIENT", Value::Null);
     let answer = opener_entity(&opener)["answer"].clone();
     let (legs, walker) = bounded("the in-place dispatch", || {
-        let embedded = EmbeddedKernel::new(walking_program(), "client").unwrap();
+        let embedded = EmbeddedKernel::new(walking_program(), "client", crate::support::SCHEDULER).unwrap();
         let wire = embedded.dispatch("Walker", None, "WALK", Value::Null).unwrap();
         let legs = HostTopology::CarriesCircuitState.dispatch_legs(&wire).legs.len();
         (legs, embedded.get_state("Walker", None))

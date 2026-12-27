@@ -249,7 +249,7 @@ impl crate::kernel::Turn<'_> {
         );
         let asker = self.thread_session()?;
         if self.kernel().effect_executor.environment().is_client()
-            || !self.kernel().program_wide(trait_name)
+            || !self.kernel().program_side_trait(trait_name)
             || orbital_core_base::events::is_bus_excluded_event(event)
         {
             return None;
@@ -878,7 +878,7 @@ mod session_end_tests {
 
     fn kernel() -> Arc<RuntimeKernel> {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
+        RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config())
     }
 
     fn defer_in_thread_session(kernel: &crate::kernel::Turn<'_>, key: &str) {
@@ -1210,7 +1210,7 @@ mod session_end_tests {
     }
 
     #[test]
-    fn a_keyed_row_is_gone_unless_this_sessions_record_or_the_rows_own_holds_it() {
+    fn a_keyed_row_is_one_instance_every_session_reads() {
         let kernel = rows_kernel();
         assert!(kernel.program_turn().keyed_row_gone("C", "r1"), "control: nothing holds it");
         made(&kernel.program_turn(), "C", "r1");
@@ -1218,12 +1218,12 @@ mod session_end_tests {
         assert_eq!(kernel.records.state_in(ProcessRef::Row("C", "r1"), "C", "r1").map(|state| state.current_state), Some("idle".to_string()));
         {
             let turn = kernel.host_turn(Some("ana"));
-            assert!(turn.keyed_row_gone("C", "r2"), "control: ana holds no r2");
+            assert!(turn.keyed_row_gone("C", "r2"), "control: nothing holds r2");
             made(&turn, "C", "r2");
-            assert!(!turn.keyed_row_gone("C", "r2"), "ana's record holds it");
+
         }
-        let turn = kernel.host_turn(Some("ben"));
-        assert!(turn.keyed_row_gone("C", "r2"), "another session's instance keeps the row alive for ben");
+        assert!(kernel.records.state_in(ProcessRef::Row("C", "r2"), "C", "r2").is_some(), "ana's row is in the row's record");
+        assert!(!kernel.host_turn(Some("ben")).keyed_row_gone("C", "r2"), "ben reads the same row");
     }
 
     #[test]

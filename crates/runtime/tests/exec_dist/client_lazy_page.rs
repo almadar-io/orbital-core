@@ -43,7 +43,7 @@ fn server() -> EmbeddedServer {
             orbital("QuickstartPage", "QuickstartDoc", "QuickstartWriter"),
             orbital("IntroductionPage", "IntroductionDoc", "IntroductionWriter"),
         ],
-    ))
+    ), crate::support::SCHEDULER)
     .unwrap();
     crate::support::mount_session(&server, "Home", "tab");
     server
@@ -68,7 +68,7 @@ fn a_lazy_page_loaded_into_the_programs_kernel_folds_the_frames_of_the_page_left
     let server = server();
     let left = send(&server, "QuickstartPage", "QuickstartWriter");
     let opened = send(&server, "IntroductionPage", "IntroductionWriter");
-    let client = EmbeddedKernel::new(site(), "tab").unwrap();
+    let client = EmbeddedKernel::new(site(), "tab", crate::support::SCHEDULER).unwrap();
     client.register_lazy(quickstart()).unwrap();
     client.apply_server_response(&left, &HashSet::new()).unwrap();
     client.register_lazy(introduction()).unwrap();
@@ -84,7 +84,7 @@ fn control_a_kernel_built_from_one_lazy_page_refuses_the_frame_of_the_page_left(
     let server = server();
     let session = send(&server, "QuickstartPage", "QuickstartWriter");
     assert!(session.frames.as_ref().is_some_and(|d| d.is_snapshot()), "a fresh kernel's first fold is the session's snapshot");
-    let client = EmbeddedKernel::new(introduction(), "tab").unwrap();
+    let client = EmbeddedKernel::new(introduction(), "tab", crate::support::SCHEDULER).unwrap();
     let refused = client
         .apply_server_response(&session, &HashSet::new())
         .expect_err("a fresh kernel per page does not declare the page left");
@@ -92,7 +92,7 @@ fn control_a_kernel_built_from_one_lazy_page_refuses_the_frame_of_the_page_left(
 }
 
 fn program_kernel() -> EmbeddedKernel {
-    let client = EmbeddedKernel::new(site(), "tab").unwrap();
+    let client = EmbeddedKernel::new(site(), "tab", crate::support::SCHEDULER).unwrap();
     client.register_lazy(quickstart()).unwrap();
     client.register_lazy(introduction()).unwrap();
     client
@@ -123,7 +123,7 @@ fn edge_loading_the_same_lazy_page_twice_registers_it_once() {
         page["traits"][0]["dispatch"] = json!("client");
         program("Quickstart", vec![page])
     };
-    let client = EmbeddedKernel::new(site(), "tab").unwrap();
+    let client = EmbeddedKernel::new(site(), "tab", crate::support::SCHEDULER).unwrap();
     client.register_lazy(client_page()).unwrap();
     client.register_lazy(client_page()).unwrap();
     assert_eq!(client.owning_orbital("QuickstartWriter").unwrap(), "QuickstartPage");

@@ -1,7 +1,7 @@
 //! Render bookkeeping: a state's render effects, recording paints, and repainting stale traits.
 
 use super::*;
-use crate::render_store::Judged;
+use crate::render_store::{Judged, RenderWrite};
 
 impl RuntimeKernel {
     /// Get render-ui effects for a state to show UI when no transition happens.
@@ -49,13 +49,21 @@ impl crate::kernel::Turn<'_> {
                     if let Some(source) = sources.next() {
                         source.1 = content.clone();
                     }
-                    kept.set_map_memo(self.kernel().renders.map_memo(trait_name, &held_under, &slot));
+                    kept.set_map_memo(self.render_memo(trait_name, &held_under, &slot));
                 }
                 return Self::named_render_failure(trait_name, event_name, entity_id, ctx, resolve_effect_result(result, &kept));
             }
             sources.next();
         }
         Self::named_render_failure(trait_name, event_name, entity_id, ctx, resolve_effect_result(result, ctx))
+    }
+
+    /// The memo a slot resolves under: the slot's own in the process that owns its renders, else one nothing keeps.
+    pub(super) fn render_memo(&self, trait_name: &str, held_under: &str, slot: &str) -> orbital_core_eval::evaluator::map_memo::SharedMapMemo {
+        match crate::render_store::owner_of(held_under) {
+            Some(owner) if !self.owns_renders(&owner) => self.kernel().renders.unkept_memo(trait_name, slot),
+            owner => self.kernel().renders.map_memo(owner.as_ref(), trait_name, held_under, slot),
+        }
     }
 
     fn named_render_failure(trait_name: &str, event_name: &str, entity_id: &str, ctx: &BindingContext, result: EffectResult) -> EffectResult {
@@ -101,7 +109,45 @@ impl crate::kernel::Turn<'_> {
             .zip(resolved)
             .map(|((_, source, scope), (slot, content))| (slot, source, content, scope))
             .collect();
-        self.with_render_viewer(|viewer| self.kernel().renders.record(viewer, trait_name, entity_id, renders, ctx, drawing.map(super::drawing::Drawing::viewer_id)));
+        self.with_render_viewer(|viewer| {
+            if self.owns_renders(viewer) {
+                self.kernel().renders.record(viewer, trait_name, entity_id, renders, ctx, drawing.map(super::drawing::Drawing::viewer_id));
+                return;
+            }
+            if renders.is_empty() {
+                return;
+            }
+            let write = RenderWrite::Paint {
+                trait_name: trait_name.to_string(),
+                entity_id: entity_id.to_string(),
+                renders,
+                flushed: Box::new(crate::render_store::kept_context(ctx)),
+                judged_for: drawing.map(super::drawing::Drawing::viewer_id).cloned(),
+                made: self.kernel().renders.made_to_send(),
+            };
+            self.send_render_write(viewer, write);
+        });
+    }
+
+    /// Make `write` in `owner`'s renders: now when this turn's process owns them, with the reply when this is a called
+    /// unit's run (so the caller has it before it goes on), else by message.
+    pub(super) fn send_render_write(&self, owner: &orbital_core_base::session_key::SessionKey, write: RenderWrite) {
+        if self.owns_renders(owner) {
+            self.kernel().renders.apply(owner, write);
+            return;
+        }
+        if let Some(out) = self.scratch().called.get() {
+            out.lock().writes.push((owner.clone(), write));
+            return;
+        }
+        self.post_render_write(owner, move |turn, owner| turn.kernel().renders.apply(owner, write));
+    }
+
+    /// The render writes a called unit's reply carried: this caller's, or on their way to their owner.
+    pub(super) fn send_render_writes(&self, writes: Vec<(orbital_core_base::session_key::SessionKey, RenderWrite)>) {
+        for (owner, write) in writes {
+            self.send_render_write(&owner, write);
+        }
     }
 
     /// Repaint every mounted trait whose last `render-ui` reads an entity that has changed since
@@ -275,7 +321,7 @@ mod session_render_tests {
             "pages": [{ "name": "HomePage", "path": "/", "traits": [{ "ref": "Page" }] }] }] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
         kernel.register_schema(schema).unwrap();
         kernel
     }
@@ -367,7 +413,7 @@ mod session_render_tests {
             ] }] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
         kernel.register_schema(schema).unwrap();
         kernel
     }
@@ -400,7 +446,7 @@ mod session_render_tests {
             "pages": [{ "name": "HomePage", "path": "/", "traits": [{ "ref": "Page" }] }] }] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
         kernel.register_schema(schema).unwrap();
         let id = crate::process_result::store_row_id(crate::process_result::RUNTIME_SINGLETON);
         kernel.entity_source().write("View", id, &from_json_value(&json!({ "id": id, "n": 1 })).unwrap()).unwrap();

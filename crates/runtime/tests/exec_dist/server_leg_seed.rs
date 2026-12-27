@@ -66,7 +66,7 @@ fn row(json: Json) -> Value {
 
 /// Run `request`; the persistence host records every create it is asked for.
 fn run(request: EventRequest) -> (EventResponse, Vec<Value>) {
-    drive(&EmbeddedServer::new(schema()).unwrap(), request)
+    drive(&EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap(), request)
 }
 
 fn drive(server: &EmbeddedServer, request: EventRequest) -> (EventResponse, Vec<Value>) {
@@ -200,13 +200,13 @@ fn an_empty_declared_list_is_an_inert_rejection() {
 }
 
 fn stateful() -> EmbeddedServer {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.set_stateful(true);
     server
 }
 
 fn stateful_with_client_composer() -> EmbeddedServer {
-    let server = EmbeddedServer::new(schema_with_composer("client")).unwrap();
+    let server = EmbeddedServer::new(schema_with_composer("client"), crate::support::SCHEDULER).unwrap();
     server.set_stateful(true);
     server
 }
@@ -266,7 +266,7 @@ fn control_a_stateless_host_takes_the_clients_copy_on_any_request() {
         traits: Some(vec![carried("Wizard", "second")]),
         ..Default::default()
     };
-    let (response, _) = drive(&EmbeddedServer::new(schema()).unwrap(), request);
+    let (response, _) = drive(&EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap(), request);
     assert!(response.rejections.as_ref().is_none_or(|r| r.iter().all(|r| r.code != TransitionRejectionCode::ClientCircuitStateRefused)));
 }
 
@@ -308,7 +308,7 @@ fn carried_rows_schema() -> OrbitalSchema {
 }
 
 fn seeded_rows_server() -> EmbeddedServer {
-    let server = EmbeddedServer::new(carried_rows_schema()).unwrap();
+    let server = EmbeddedServer::new(carried_rows_schema(), crate::support::SCHEDULER).unwrap();
     server
         .seed_rows("Card", &[row(json!({ "id": "singleton", "label": "seeded", "createdAt": "2026-01-01T00:00:00.000Z" }))])
         .unwrap();
@@ -445,7 +445,7 @@ fn in_tab(request: EventRequest) -> EventRequest {
 
 #[test]
 fn a_fork_starts_every_trait_at_its_initial_state_whatever_its_template_ran() {
-    let template = with_tab(EmbeddedServer::new(schema()).unwrap(), "ChatOrbital");
+    let template = with_tab(EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap(), "ChatOrbital");
     let (first, _) = drive(&template, in_tab(next_other()));
     assert_eq!(first.states.get("Other").map(String::as_str), Some("done"));
     let (forked, _) = drive(&with_tab(template.fork_session().unwrap(), "ChatOrbital"), in_tab(next_other()));
@@ -455,7 +455,7 @@ fn a_fork_starts_every_trait_at_its_initial_state_whatever_its_template_ran() {
 
 #[test]
 fn control_a_fork_running_leaves_its_template_where_it_was() {
-    let template = with_tab(EmbeddedServer::new(schema()).unwrap(), "ChatOrbital");
+    let template = with_tab(EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap(), "ChatOrbital");
     drive(&template, in_tab(next_other()));
     drive(&with_tab(template.fork_session().unwrap(), "ChatOrbital"), in_tab(next_other()));
     let (again, _) = drive(&template, in_tab(next_other()));
@@ -464,14 +464,14 @@ fn control_a_fork_running_leaves_its_template_where_it_was() {
 
 #[test]
 fn a_fork_delivers_the_programs_listens() {
-    let fork = EmbeddedServer::new(schema()).unwrap().fork_session().unwrap();
+    let fork = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap().fork_session().unwrap();
     let (_, created) = drive(&fork, send(Some(json!({ "content": "typed" }))));
     assert_eq!(created.len(), 1);
 }
 
 #[test]
 fn edge_two_forks_of_one_template_hold_separate_sessions() {
-    let template = EmbeddedServer::new(schema()).unwrap();
+    let template = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let fork = || with_tab(template.fork_session().unwrap(), "ChatOrbital");
     let (a, b) = (fork(), fork());
     drive(&a, in_tab(next_other()));
@@ -492,10 +492,10 @@ fn a_fork_holds_none_of_its_templates_runtime_rows() {
 #[test]
 fn a_fork_answers_exactly_as_a_freshly_registered_server() {
     let request = || ping(json!({ "id": "row-1", "label": "hello" }));
-    let template = EmbeddedServer::new(carried_rows_schema()).unwrap();
+    let template = EmbeddedServer::new(carried_rows_schema(), crate::support::SCHEDULER).unwrap();
     drive_rows(&template, "CardOrbital", request());
     let forked = drive_rows(&template.fork_session().unwrap(), "CardOrbital", request());
-    let fresh = drive_rows(&EmbeddedServer::new(carried_rows_schema()).unwrap(), "CardOrbital", request());
+    let fresh = drive_rows(&EmbeddedServer::new(carried_rows_schema(), crate::support::SCHEDULER).unwrap(), "CardOrbital", request());
     let folded = |response: &EventResponse| {
         let mut frames = std::collections::BTreeMap::new();
         response.frames.as_ref().expect("sealed").fold_into(&mut frames);
@@ -549,7 +549,7 @@ fn holder_mount() -> EventRequest {
 
 #[test]
 fn a_mount_seed_returns_the_whole_row() {
-    let server = EmbeddedServer::new(holder_schema()).unwrap();
+    let server = EmbeddedServer::new(holder_schema(), crate::support::SCHEDULER).unwrap();
     let mounted = drive_rows(&server, "HolderOrbital", holder_mount());
     let holder = entity_of(&mounted, "Holder");
     assert_eq!(holder["items"].as_array().map(Vec::len), Some(20), "{holder}");
@@ -558,7 +558,7 @@ fn a_mount_seed_returns_the_whole_row() {
 
 #[test]
 fn control_a_dispatch_after_the_mount_returns_only_what_it_wrote() {
-    let server = EmbeddedServer::new(holder_schema()).unwrap();
+    let server = EmbeddedServer::new(holder_schema(), crate::support::SCHEDULER).unwrap();
     drive_rows(&server, "HolderOrbital", holder_mount());
     let bump = EventRequest { event: "BUMP".to_string(), target_trait: Some("Holder".to_string()), ..Default::default() };
     let holder = entity_of(&drive_rows(&server, "HolderOrbital", bump), "Holder");
@@ -603,7 +603,7 @@ fn seen_after(server: &EmbeddedServer, request: EventRequest) -> Json {
 
 #[test]
 fn a_viewers_server_frame_is_not_overwritten_by_another_viewers_session() {
-    let template = EmbeddedServer::new(topic_schema()).unwrap();
+    let template = EmbeddedServer::new(topic_schema(), crate::support::SCHEDULER).unwrap();
     let fork = || with_tab(template.fork_session().unwrap(), "TopicOrbital");
     let (a, b) = (fork(), fork());
     drive_rows(&a, "TopicOrbital", in_tab(topic_request("SET_TOPIC", Some("app"), None)));
@@ -614,7 +614,7 @@ fn a_viewers_server_frame_is_not_overwritten_by_another_viewers_session() {
 
 #[test]
 fn control_one_viewer_reads_back_its_own_last_write() {
-    let server = with_tab(EmbeddedServer::new(topic_schema()).unwrap().fork_session().unwrap(), "TopicOrbital");
+    let server = with_tab(EmbeddedServer::new(topic_schema(), crate::support::SCHEDULER).unwrap().fork_session().unwrap(), "TopicOrbital");
     drive_rows(&server, "TopicOrbital", in_tab(topic_request("SET_TOPIC", Some("app"), None)));
     drive_rows(&server, "TopicOrbital", in_tab(topic_request("SET_TOPIC", Some("cli"), None)));
     assert_eq!(seen_after(&server, in_tab(topic_request("READ_BACK", None, None))), json!("cli"));
@@ -622,7 +622,7 @@ fn control_one_viewer_reads_back_its_own_last_write() {
 
 #[test]
 fn a_stateless_request_reads_back_the_frame_its_client_carries_not_another_viewers() {
-    let template = EmbeddedServer::new(topic_schema()).unwrap();
+    let template = EmbeddedServer::new(topic_schema(), crate::support::SCHEDULER).unwrap();
     drive_rows(&template.fork_session().unwrap(), "TopicOrbital", topic_request("SET_TOPIC", Some("cli"), None));
     let fresh = template.fork_session().unwrap();
     assert_eq!(seen_after(&fresh, topic_request("READ_BACK", None, Some("app"))), json!("app"));
@@ -689,7 +689,7 @@ fn shown_after_a_leg(server: &EmbeddedServer, carried_row: Json) -> Json {
 
 #[test]
 fn a_stateful_leg_keeps_the_fields_the_browser_never_held() {
-    let server = EmbeddedServer::new(browser_held_schema()).unwrap();
+    let server = EmbeddedServer::new(browser_held_schema(), crate::support::SCHEDULER).unwrap();
     server.set_stateful(true);
     let shown = shown_after_a_leg(&server, json!({ "shown": "s1", "kept": "" }));
     assert_eq!(shown["kept"], "server-only", "the browser's default for a field it was never sent does not reset the host's");
@@ -697,7 +697,7 @@ fn a_stateful_leg_keeps_the_fields_the_browser_never_held() {
 
 #[test]
 fn control_a_stateful_leg_still_folds_a_field_the_browser_reads() {
-    let server = EmbeddedServer::new(browser_held_schema()).unwrap();
+    let server = EmbeddedServer::new(browser_held_schema(), crate::support::SCHEDULER).unwrap();
     server.set_stateful(true);
     let shown = shown_after_a_leg(&server, json!({ "shown": "s2", "kept": "" }));
     assert_eq!(shown["shown"], "s2", "the browser's copy of a field it reads is the leg's");
@@ -705,14 +705,14 @@ fn control_a_stateful_leg_still_folds_a_field_the_browser_reads() {
 
 #[test]
 fn control_a_stateless_leg_takes_the_whole_carried_row() {
-    let server = EmbeddedServer::new(browser_held_schema()).unwrap();
+    let server = EmbeddedServer::new(browser_held_schema(), crate::support::SCHEDULER).unwrap();
     let shown = shown_after_a_leg(&server, json!({ "shown": "s1", "kept": "from-browser" }));
     assert_eq!(shown["kept"], "from-browser", "a stateless host's browser carries all of the state");
 }
 
 #[test]
 fn a_stateful_leg_folds_a_field_a_client_trait_step_wrote() {
-    let server = EmbeddedServer::new(browser_held_schema_with("client")).unwrap();
+    let server = EmbeddedServer::new(browser_held_schema_with("client"), crate::support::SCHEDULER).unwrap();
     server.set_stateful(true);
     let shown = shown_after_a_leg(&server, json!({ "shown": "s1", "kept": "", "draft": "typed" }));
     assert_eq!(shown["draft"], "typed", "a field the browser wrote is the browser's, so the leg takes it");

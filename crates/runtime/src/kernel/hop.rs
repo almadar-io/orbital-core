@@ -633,7 +633,7 @@ mod tests {
     use orbital_core_base::effect_types::RuntimeEnvironment;
 
     fn kernel() -> Arc<RuntimeKernel> {
-        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default())
+        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config())
     }
 
     fn subscribe(kernel: &RuntimeKernel, capacity: usize) -> HopSubscription {

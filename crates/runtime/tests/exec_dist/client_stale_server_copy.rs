@@ -115,10 +115,10 @@ enum Held {
 /// The page mounts as the web host mounts it (its stateful legs posted and their answers folded), the host's completion
 /// moves `Workflow` to `awaitingApproval`, then the user presses Approve.
 fn approve(copy: Held) -> (Vec<(String, Option<String>)>, Option<String>) {
-    let host = EmbeddedServer::new(bench()).unwrap();
+    let host = EmbeddedServer::new(bench(), crate::support::SCHEDULER).unwrap();
     host.set_stateful(true);
     crate::support::mount_session(&host, "Bench", "tab");
-    let client = EmbeddedKernel::new(bench(), "tab").unwrap();
+    let client = EmbeddedKernel::new(bench(), "tab", crate::support::SCHEDULER).unwrap();
     if copy != Held::None {
         let traits = ["Page", "Gate", "Workflow"];
         client.mount(traits.iter().map(|t| t.to_string()).collect()).unwrap();
@@ -209,10 +209,10 @@ fn setup(page_dispatch: Option<&str>) -> OrbitalSchema {
 
 /// The button, then one stats reading, each posted as the browser posts it; the host's `Fit` after the reading.
 fn measure(page_dispatch: Option<&str>) -> (Vec<(String, Option<String>)>, Option<String>) {
-    let host = EmbeddedServer::new(setup(page_dispatch)).unwrap();
+    let host = EmbeddedServer::new(setup(page_dispatch), crate::support::SCHEDULER).unwrap();
     host.set_stateful(true);
     crate::support::mount_session(&host, "Setup", "tab");
-    let client = EmbeddedKernel::new(setup(page_dispatch), "tab").unwrap();
+    let client = EmbeddedKernel::new(setup(page_dispatch), "tab", crate::support::SCHEDULER).unwrap();
     let checked = client.dispatch("Page", None, "CHECK", Value::Null).unwrap();
     assert_eq!(client.get_state("Fit", None), "idle", "the browser steps no server trait: Fit moves only on the host");
     post(&host, &client, &checked);

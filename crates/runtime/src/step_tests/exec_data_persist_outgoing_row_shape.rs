@@ -59,7 +59,7 @@ fn schema() -> OrbitalSchema {
 }
 
 fn kernel(cache: &Arc<InMemoryEntityCache>) -> std::sync::Arc<RuntimeKernel> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, crate::support::config());
     kernel.register_schema(schema()).unwrap();
     kernel
 }
@@ -169,7 +169,7 @@ fn a_program_session_write_is_checked_the_same() {
 }
 
 fn served(row: serde_json::Value) -> (InMemoryEntityCache, Vec<IoRequest>) {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let store = InMemoryEntityCache::new();
     let request = EventRequest {
         event: "SEND".to_string(),
@@ -240,7 +240,7 @@ fn shapeless_kernel(cache: &Arc<InMemoryEntityCache>) -> std::sync::Arc<RuntimeK
     }))
     .unwrap();
     // Report: Enforce refuses this shapeless program at load; the subject is the run-time path it reaches under Report.
-    let config = orbital_core_runtime::config::KernelConfig { load_check: orbital_core_runtime::config::LoadCheck::Report, ..Default::default() };
+    let config = orbital_core_runtime::config::KernelConfig { load_check: orbital_core_runtime::config::LoadCheck::Report, ..crate::support::config() };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, config);
     kernel.register_schema(schema).unwrap();
     kernel
@@ -299,7 +299,7 @@ fn relation_kernel() -> (Arc<InMemoryEntityCache>, Arc<RuntimeKernel>) {
         }));
     }
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, crate::support::config());
     kernel.register_schema(from_json_value(&program).unwrap()).unwrap();
     (cache, kernel)
 }

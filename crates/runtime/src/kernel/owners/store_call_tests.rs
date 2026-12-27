@@ -4,6 +4,7 @@
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_base::json_value::from_json_value;
     use crate::kernel::store_park::StoreCall;
+    use crate::render_store::RenderWrite;
     use serde_json::json;
 
     /// Every store driver has run the mail it was sent.
@@ -56,13 +57,17 @@
 
     /// A served kernel whose owners' mailboxes run on the scheduler threads, or, `calling_thread`, on the calling thread.
     pub(super) fn served_on(calling_thread: bool, program: serde_json::Value) -> Arc<RuntimeKernel> {
-        served_configured(calling_thread, program, Default::default())
+        served_configured(calling_thread, program, crate::support::config())
     }
 
     /// [`served_on`] for a kernel made with `config`.
     pub(super) fn served_configured(calling_thread: bool, program: serde_json::Value, config: crate::config::KernelConfig) -> Arc<RuntimeKernel> {
+        served_over(Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, calling_thread, program, config)
+    }
+
+    /// [`served_configured`] over a store the test holds.
+    fn served_over(store: Arc<dyn EntitySource>, calling_thread: bool, program: serde_json::Value, config: crate::config::KernelConfig) -> Arc<RuntimeKernel> {
         let schema = from_json_value(&program).unwrap();
-        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(crate::os_host::OsHandles::default());
@@ -239,7 +244,7 @@
 
     fn bare_shared() -> Arc<RuntimeKernel> {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
+        RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config())
     }
 
     #[test]
@@ -594,11 +599,11 @@
         let second: super::super::scheduler::Ready = Arc::new(Named("second", 1, ran.clone()));
         let call: super::super::scheduler::Ready = Arc::new(Named("call", 0, ran.clone()));
         let third: super::super::scheduler::Ready = Arc::new(Named("third", 1, ran.clone()));
-        let queue = Arc::new(super::super::scheduler::here::HereQueue::default());
+        let queue = Arc::new(super::super::scheduler::driven::DrivenLane::default());
         queue.offer(outer);
         queue.settle();
         assert_eq!(*ran.lock().unwrap(), ["first"], "an offer runs when a thread waits and drains");
-        struct Burst(Arc<super::super::scheduler::here::HereQueue>, Vec<super::super::scheduler::Ready>);
+        struct Burst(Arc<super::super::scheduler::driven::DrivenLane>, Vec<super::super::scheduler::Ready>);
         impl Runnable for Burst {
             fn turn(&self) -> TurnEnd {
                 for run in &self.1 {
@@ -821,6 +826,257 @@
     fn continue_posted(kernel: &Arc<RuntimeKernel>, then: impl FnOnce() + Send + 'static) {
         let replied = super::super::viewer_dispatch::ViewerReply::answered(Ok(Default::default()));
         replied.then_posted(Arc::clone(kernel), None, Box::new(move |_| then()));
+    }
+
+    fn painting() -> Arc<RuntimeKernel> {
+        served_on(true, json!({ "name": "paints", "typeContractVersion": 1, "orbitals": [{
+            "name": "Rows",
+            "entity": { "name": "Ask", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Driver", "linkedEntity": "Ask",
+                "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [] } }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Driver" }] }] }] }))
+    }
+
+    /// What `owner` holds of renders inside the message of `process` that ran `write`, and after its mail has run.
+    fn held_during_and_after(kernel: &Arc<RuntimeKernel>, process: ProcessId, owner: orbital_core_base::session_key::SessionKey, write: impl FnOnce(&crate::kernel::Turn<'_>) + Send + 'static) -> (usize, usize) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let read = owner.clone();
+        kernel.post_process_run(process, Box::new(move |turn| {
+            write(turn);
+            tx.send(turn.kernel().renders.held_for(&read)).expect("the test still listens");
+        }));
+        kernel.settle_host_work();
+        let during = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the message ran");
+        (during, kernel.renders.held_for(&owner))
+    }
+
+    fn ana() -> orbital_core_base::session_key::SessionKey {
+        orbital_core_base::session_key::SessionKey::viewer("ana").expect("a viewer id")
+    }
+
+    fn drawn() -> Value {
+        from_json_value(&json!({ "type": "stack" })).unwrap()
+    }
+
+    fn host_side(turn: &crate::kernel::Turn<'_>, owner: &orbital_core_base::session_key::SessionKey) {
+        let at = turn.kernel().renders.made_to_send().at;
+        turn.send_render_write(owner, RenderWrite::Host { trait_name: "Page".into(), slot: "side".into(), content: Some(drawn()), at });
+    }
+
+    fn paint_main(made: crate::render_store::Made) -> RenderWrite {
+        RenderWrite::Paint {
+            trait_name: "Page".into(),
+            entity_id: "r1".into(),
+            renders: vec![("main".to_string(), drawn(), drawn(), None)],
+            flushed: Box::default(),
+            judged_for: None,
+            made,
+        }
+    }
+
+    fn record_main(turn: &crate::kernel::Turn<'_>) {
+        let content = drawn();
+        let mut resolved = [crate::kernel::EffectResult::executed(crate::kernel::Effect::RenderUi { slot: "main".to_string(), content: content.clone() })];
+        turn.record_renders("Page", "r1", vec![("main".to_string(), content, None)], &mut resolved, &Default::default(), None);
+    }
+
+    fn row() -> ProcessId {
+        ProcessId::row("Page", "r1")
+    }
+
+    fn program() -> orbital_core_base::session_key::SessionKey {
+        orbital_core_base::session_key::SessionKey::Program
+    }
+
+    #[test]
+    fn a_row_process_hands_a_host_paint_to_the_session_that_owns_it() {
+        let held = held_during_and_after(&painting(), row(), ana(), |turn| host_side(turn, &ana()));
+        assert_eq!(held, (0, 1));
+    }
+
+    #[test]
+    fn control_a_session_process_makes_its_own_host_paint_at_once() {
+        let held = held_during_and_after(&painting(), ProcessId::viewer("ana"), ana(), |turn| host_side(turn, &ana()));
+        assert_eq!(held, (1, 1));
+    }
+
+    #[test]
+    fn a_row_process_does_not_drop_the_programs_renders_itself() {
+        let kernel = painting();
+        kernel.renders.host_painted(&program(), "Page", "side", Some(&drawn()));
+        let held = held_during_and_after(&kernel, row(), program(), |turn| turn.forget_renders(["Page"]));
+        assert_eq!(held, (1, 0));
+    }
+
+    #[test]
+    fn control_the_program_drops_its_own_renders_at_once() {
+        let kernel = painting();
+        kernel.renders.host_painted(&program(), "Page", "side", Some(&drawn()));
+        let held = held_during_and_after(&kernel, ProcessId::Program, program(), |turn| turn.forget_renders(["Page"]));
+        assert_eq!(held, (0, 0));
+    }
+
+    #[test]
+    fn a_rows_step_hands_its_render_to_the_program_that_owns_it() {
+        assert_eq!(held_during_and_after(&painting(), row(), program(), record_main), (0, 1));
+    }
+
+    #[test]
+    fn control_the_programs_step_records_its_render_at_once() {
+        assert_eq!(held_during_and_after(&painting(), ProcessId::Program, program(), record_main), (1, 1));
+    }
+
+    #[test]
+    fn a_rows_render_keeps_no_memo_in_the_owners_record() {
+        let held = held_during_and_after(&painting(), row(), program(), |turn| drop(turn.render_memo("Page", "r1", "main")));
+        assert_eq!(held, (0, 0));
+    }
+
+    #[test]
+    fn control_the_owners_render_keeps_its_memo() {
+        let held = held_during_and_after(&painting(), ProcessId::Program, program(), |turn| drop(turn.render_memo("Page", "r1", "main")));
+        assert_eq!(held, (1, 1));
+    }
+
+    #[test]
+    fn a_called_units_render_waits_for_its_reply_and_is_not_mailed() {
+        let out: Arc<orbital_core_base::sync::Mutex<crate::kernel::dispatch_run::CalledOut>> = Arc::default();
+        let stash = Arc::clone(&out);
+        let held = held_during_and_after(&painting(), row(), program(), move |turn| {
+            assert!(turn.scratch().called.set(stash).is_ok());
+            record_main(turn);
+        });
+        assert_eq!(held, (0, 0));
+        assert_eq!(out.lock().writes.len(), 1);
+    }
+
+    #[test]
+    fn a_caller_that_owns_the_renders_holds_a_replys_render_before_it_goes_on() {
+        let kernel = painting();
+        let made = kernel.renders.made_to_send();
+        let held = held_during_and_after(&kernel, ProcessId::Program, program(), move |turn| turn.send_render_writes(vec![(program(), paint_main(made))]));
+        assert_eq!(held, (1, 1));
+    }
+
+    /// What the program holds after a paint of `main` arrives that was made before `drop_it`, or after it.
+    fn held_after_drop(made_before: bool, drop_it: impl FnOnce(&RuntimeKernel)) -> usize {
+        let kernel = painting();
+        kernel.renders.host_painted(&program(), "Other", "side", Some(&drawn()));
+        let early = kernel.renders.made_to_send();
+        drop_it(&kernel);
+        let made = if made_before { early } else { kernel.renders.made_to_send() };
+        let before = kernel.renders.held_for(&program());
+        kernel.renders.apply(&program(), paint_main(made));
+        kernel.renders.held_for(&program()) - before
+    }
+
+    #[test]
+    fn a_paint_made_before_its_trait_was_forgotten_is_dropped() {
+        assert_eq!(held_after_drop(true, |kernel| kernel.renders.forget_traits(&program(), ["Page"])), 0);
+    }
+
+    #[test]
+    fn control_a_paint_made_after_its_trait_was_forgotten_is_kept() {
+        assert_eq!(held_after_drop(false, |kernel| kernel.renders.forget_traits(&program(), ["Page"])), 1);
+    }
+
+    #[test]
+    fn a_paint_made_before_the_renders_were_cleared_is_dropped() {
+        let kernel = painting();
+        kernel.renders.host_painted(&program(), "Other", "side", Some(&drawn()));
+        let early = kernel.renders.made_to_send();
+        kernel.renders.clear(&program());
+        kernel.renders.apply(&program(), paint_main(early));
+        assert_eq!(kernel.renders.held_for(&program()), 0);
+    }
+
+    #[test]
+    fn a_paint_older_than_the_host_paint_of_its_slot_is_dropped() {
+        assert_eq!(held_after_drop(true, |kernel| kernel.renders.host_painted(&program(), "Page", "main", Some(&drawn()))), 0);
+    }
+
+    #[test]
+    fn an_older_paint_of_a_slot_does_not_replace_a_newer_one() {
+        let kernel = painting();
+        let (older, newer) = (kernel.renders.made_to_send(), kernel.renders.made_to_send());
+        let null = |made| RenderWrite::Paint { trait_name: "Page".into(), entity_id: "r1".into(), renders: vec![("main".to_string(), Value::Null, Value::Null, None)], flushed: Box::default(), judged_for: None, made };
+        kernel.renders.apply(&program(), null(newer));
+        kernel.renders.apply(&program(), paint_main(older));
+        assert_eq!(kernel.renders.held_for(&program()), 0, "the slot the newer paint cleared came back");
+    }
+
+    /// The instances told of a row write after a paint arrives that was made before `write`.
+    fn told_of_write(write: bool) -> usize {
+        let kernel = painting();
+        let made = kernel.renders.made_to_send();
+        if write {
+            kernel.renders.mark_rows_changed(&std::collections::BTreeSet::from(["Ask".to_string()]));
+        }
+        kernel.renders.apply(&program(), paint_main(made));
+        kernel.renders.take_rows_written(&program(), |held| Some(held.to_string())).len()
+    }
+
+    #[test]
+    fn a_row_write_between_a_paint_and_its_record_is_still_told() {
+        assert_eq!(told_of_write(true), 1);
+    }
+
+    #[test]
+    fn control_a_paint_with_no_write_since_is_told_nothing() {
+        assert_eq!(told_of_write(false), 0);
+    }
+
+    /// What the program holds after a paint of `main` and then `drop_it`, sent with a number taken before the paint or
+    /// after it.
+    fn held_after_late_drop(sent_before: bool, drop_it: fn(u64) -> RenderWrite) -> usize {
+        let kernel = painting();
+        let early = kernel.renders.made_to_send().at;
+        kernel.renders.apply(&program(), paint_main(kernel.renders.made_to_send()));
+        let at = if sent_before { early } else { kernel.renders.made_to_send().at };
+        kernel.renders.apply(&program(), drop_it(at));
+        kernel.renders.held_for(&program())
+    }
+
+    fn forget_page(at: u64) -> RenderWrite {
+        RenderWrite::Forget { traits: vec!["Page".into()], at }
+    }
+
+    fn clear_all(at: u64) -> RenderWrite {
+        RenderWrite::Clear { at }
+    }
+
+    #[test]
+    fn a_forget_sent_before_a_paint_leaves_it() {
+        assert_eq!(held_after_late_drop(true, forget_page), 1);
+    }
+
+    #[test]
+    fn control_a_forget_sent_after_a_paint_removes_it() {
+        assert_eq!(held_after_late_drop(false, forget_page), 0);
+    }
+
+    #[test]
+    fn a_clear_sent_before_a_paint_leaves_it() {
+        assert_eq!(held_after_late_drop(true, clear_all), 1);
+    }
+
+    #[test]
+    fn control_a_clear_sent_after_a_paint_removes_it() {
+        assert_eq!(held_after_late_drop(false, clear_all), 0);
+    }
+
+    #[test]
+    fn a_called_run_that_fails_still_carries_its_render_writes() {
+        let mut out = crate::kernel::dispatch_run::CalledOut::default();
+        out.writes.push((program(), clear_all(1)));
+        assert!(out.answer(Some(crate::kernel::KernelError::Internal("failed".into()))).is_ok());
+        assert!(out.writes.is_empty());
+    }
+
+    #[test]
+    fn control_a_called_run_that_fails_with_no_render_write_answers_its_error() {
+        let mut out = crate::kernel::dispatch_run::CalledOut::default();
+        assert!(out.answer(Some(crate::kernel::KernelError::Internal("failed".into()))).is_err());
     }
 
     #[test]
@@ -1330,12 +1586,12 @@
         let one = crate::process_result::RUNTIME_SINGLETON;
         let ana = ProcessId::viewer("ana");
         assert_instance_records(&declared(), &[
-            // The ruling (key decides: one Row per key, shared) lands with step 6; today this answers Program.
-            ("Routed", "k1", Some("ana"), ProcessId::Program),
-            ("Routed", "k1", None, ProcessId::Program),
+            // EXEC-DIST-9 (owner 2026-12-27): a route page's `per` row is one process per key, shared by sessions.
+            ("Routed", "k1", Some("ana"), ProcessId::row("Routed", "k1")),
+            ("Routed", "k1", None, ProcessId::row("Routed", "k1")),
             ("Routed", one, Some("ana"), ProcessId::Program),
             // A route page and an endpoint page: not endpoint only, so as the route one.
-            ("Both", "k1", Some("ana"), ProcessId::Program),
+            ("Both", "k1", Some("ana"), ProcessId::row("Both", "k1")),
             ("Poll", one, Some("ana"), ana),
             ("Poll", one, None, ProcessId::Program),
             ("Hook", "k1", Some("ana"), ProcessId::row("Hook", "k1")),
@@ -1494,7 +1750,7 @@
 
     #[test]
     fn an_abandoned_flight_of_a_tick_pass_leaves_the_tick_able_to_fire() {
-        let config = crate::config::KernelConfig { service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..Default::default() };
+        let config = crate::config::KernelConfig { service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..crate::support::config() };
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), config);
         kernel.serve_here();
         kernel.answer_calls_by_host();
@@ -1884,7 +2140,7 @@
     fn deferring(program: serde_json::Value) -> Deferring {
         let schema = from_json_value(&program).unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(crate::os_host::OsHandles::default());
         let native = Arc::new(crate::native_host::NativeHost::new(
@@ -2229,9 +2485,6 @@
     }
 
     impl OwnerRunner for Waits {
-        fn threads(&self) -> bool {
-            true
-        }
         fn scope(&self, _: crate::kernel::process_drive::AskScopeOf<'_>) -> Box<dyn crate::kernel::process_drive::AskScope> {
             unreachable!("no dispatch runs")
         }
@@ -2431,6 +2684,207 @@
         until("the two named mailboxes ran their mail", || queue_len(&pool, &ana) == 0 && queue_len(&pool, &bo) == 0);
         empty_mailbox(&pool, &cy);
     }
+
+    /// `Line`, a keyed row of a route page with a timer, fed by `Desk`; its `$MOUNT .. per` line states the row a page
+    /// has open. `Gauge` is a boot trait.
+    fn watched_rows() -> Arc<RuntimeKernel> {
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        for id in ["k1", "k2", "k9"] {
+            store.create("Job", &from_json_value(&json!({ "id": id })).unwrap()).unwrap();
+        }
+        let kernel = served_over(store, true, json!({ "name": "watched", "typeContractVersion": 1, "orbitals": [{
+            "name": "Work",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Desk", "linkedEntity": "Job",
+                  "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key" }]] }] } },
+                { "name": "Line", "linkedEntity": "Job",
+                  "emits": [{ "event": "BEATEN", "scope": "external", "payloadSchema": [] }],
+                  "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } },
+                      { "event": "$MOUNT", "triggers": "OPEN", "key": "@payload.id",
+                        "guard": ["and", ["array/includes", "@payload.traits", "@payload.listener"], ["!=", "@payload.id", "k9"]] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "one" }, { "name": "two" }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "OPEN" },
+                      { "from": "one", "to": "one", "event": "OPEN" },
+                      { "from": "two", "to": "two", "event": "OPEN" },
+                      { "from": "idle", "to": "one", "event": "WORK" },
+                      { "from": "one", "to": "two", "event": "WORK" },
+                      { "from": "two", "to": "two", "event": "BEAT", "effects": [["emit", "BEATEN", {}]] }] },
+                  "ticks": [{ "name": "beat", "interval": 3600000, "runsInBackground": true, "appliesTo": ["two"], "effects": [["emit", "BEATEN", {}]] }] },
+                { "name": "Gauge", "linkedEntity": "Job",
+                  "emits": [{ "event": "COUNTED", "scope": "external", "payloadSchema": [] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "NOTE", "effects": [["emit", "COUNTED", {}]] }] } },
+                { "name": "Local", "linkedEntity": "Job", "dispatch": "client",
+                  "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "WORK" }] } }],
+            "pages": [{ "name": "Front", "path": "/line/:id", "traits": [{ "ref": "Desk" }, { "ref": "Line" }, { "ref": "Local" }] },
+                { "name": "Away", "path": "/away", "traits": [{ "ref": "Desk" }] },
+                { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Gauge" }] }] }] }), crate::support::config());
+        kernel.collect_published_live();
+        kernel
+    }
+
+    /// `session`'s page mount of `route`.
+    fn visit(kernel: &RuntimeKernel, session: &str, route: &str) {
+        kernel.mount_client(session, "Work", ["Line"]);
+        let turn = kernel.host_turn(Some(session));
+        let seeds = turn.route_mounts(route);
+        turn.dispatch_route_mount(Some(route), &seeds, None, orbital_core_base::value::Value::Null).unwrap();
+        kernel.settle_host_work();
+    }
+
+    fn press(kernel: &RuntimeKernel, session: &str, key: &str) {
+        kernel.host_turn(Some(session)).dispatch("Desk", None, "GO", from_json_value(&json!({ "key": key })).unwrap()).unwrap();
+    }
+
+    /// `session`'s page shows row `key`, and two presses leave it in `two`, where its timer runs.
+    fn open_row(kernel: &RuntimeKernel, session: &str, key: &str) {
+        visit(kernel, session, &format!("/line/{key}"));
+        press(kernel, session, key);
+        press(kernel, session, key);
+    }
+
+    fn beat(kernel: &RuntimeKernel) -> Vec<crate::effects::LiveBroadcastItem> {
+        kernel.settle_host_work();
+        kernel.take_published_live();
+        assert_eq!(kernel.send_due_tick("Line", "beat"), crate::kernel::owners::DueTickSent::Sent);
+        kernel.settle_host_work();
+        kernel.take_published_live()
+    }
+
+    fn sent(items: &[crate::effects::LiveBroadcastItem]) -> Vec<(bool, Option<String>)> {
+        let mut sent: Vec<_> = items.iter().map(|item| (item.dispatch.is_some(), item.origin_client_id.clone())).collect();
+        sent.sort();
+        sent
+    }
+
+    #[test]
+    fn a_keyed_trait_a_route_page_places_in_the_browser_is_no_row_process() {
+        assert!(!watched_rows().a_scheduled_row("Local", "k1"));
+    }
+
+    #[test]
+    fn control_a_keyed_server_trait_of_the_same_page_is_a_row_process() {
+        assert!(watched_rows().a_scheduled_row("Line", "k1"));
+    }
+
+    #[test]
+    fn a_row_timer_reaches_the_one_with_the_row_open_and_not_the_other() {
+        let kernel = watched_rows();
+        open_row(&kernel, "ana", "k1");
+        kernel.mount_client("bo", "Work", ["Line"]);
+        let items = beat(&kernel);
+        assert_eq!(sent(&items), [(true, Some("ana".to_string()))], "{items:?}");
+        let response = &items[0].dispatch.as_ref().expect("a dispatch").response;
+        assert!(response.emitted_events.iter().any(|emitted| emitted.event == "BEATEN"), "{response:?}");
+    }
+
+    #[test]
+    fn a_late_arrival_is_listed_by_its_own_mount() {
+        let kernel = watched_rows();
+        open_row(&kernel, "ana", "k1");
+        visit(&kernel, "bo", "/line/k1");
+        assert_eq!(sent(&beat(&kernel)), [(true, Some("ana".to_string())), (true, Some("bo".to_string()))]);
+    }
+
+    #[test]
+    fn a_press_without_a_page_mount_opens_no_row() {
+        let kernel = watched_rows();
+        kernel.mount_client("ana", "Work", ["Line"]);
+        press(&kernel, "ana", "k1");
+        press(&kernel, "ana", "k1");
+        assert!(sent(&beat(&kernel)).is_empty());
+    }
+
+    #[test]
+    fn a_cascade_onto_another_row_does_not_move_the_open_one() {
+        let kernel = watched_rows();
+        open_row(&kernel, "ana", "k1");
+        press(&kernel, "ana", "k2");
+        assert_eq!(kernel.watchers_of("Line", "k1").len(), 1);
+        assert!(kernel.watchers_of("Line", "k2").is_empty());
+    }
+
+    #[test]
+    fn a_mount_its_when_refuses_opens_no_row() {
+        let kernel = watched_rows();
+        visit(&kernel, "ana", "/line/k9");
+        assert!(kernel.watchers_of("Line", "k9").is_empty());
+    }
+
+    #[test]
+    fn control_a_mount_its_when_lets_through_opens_the_row() {
+        let kernel = watched_rows();
+        visit(&kernel, "ana", "/line/k1");
+        assert_eq!(kernel.watchers_of("Line", "k1").len(), 1);
+    }
+
+    #[test]
+    fn each_viewer_is_painted_with_their_own_row_only() {
+        let kernel = watched_rows();
+        open_row(&kernel, "ana", "k1");
+        open_row(&kernel, "bo", "k2");
+        let items = beat(&kernel);
+        assert_eq!(sent(&items), [(true, Some("ana".to_string())), (true, Some("bo".to_string()))], "{items:?}");
+        for item in &items {
+            let own = if item.origin_client_id.as_deref() == Some("ana") { "k1" } else { "k2" };
+            let response = &item.dispatch.as_ref().expect("a dispatch").response;
+            let keys: Vec<_> = response.emitted_events.iter().filter_map(|emitted| emitted.source.as_ref()?.instance_key.as_deref()).collect();
+            assert_eq!(keys, [own], "{response:?}");
+        }
+    }
+
+    #[test]
+    fn a_boot_emit_reaches_everyone_once_beside_the_watchers_paint() {
+        let kernel = watched_rows();
+        open_row(&kernel, "ana", "k1");
+        kernel.settle_host_work();
+        kernel.take_published_live();
+        let row = kernel.detached_turn().dispatch("Line", Some("k1"), "BEAT", from_json_value(&json!({})).unwrap()).unwrap();
+        let boot = kernel.detached_turn().dispatch("Gauge", None, "NOTE", from_json_value(&json!({})).unwrap()).unwrap();
+        kernel.settle_host_work();
+        let payload = from_json_value(&json!({})).unwrap();
+        let ran = crate::kernel::HostRan { orbital: None, trait_name: "Line", event: "BEAT", payload: &payload, entity_id: Some("k1") };
+        // The row's process tells its watcher as the step commits; the composed answer carries the program-wide emit only.
+        let mut items = kernel.take_published_live();
+        let outcomes: Vec<_> = row.into_iter().chain(boot).collect();
+        items.extend(kernel.completion_publish(&ran, &outcomes, None));
+        assert_eq!(sent(&items), [(false, None), (true, Some("ana".to_string()))], "{items:?}");
+        let dispatch = items.iter().find_map(|item| item.dispatch.as_ref()).expect("a dispatch");
+        assert!(dispatch.response.emitted_events.iter().all(|emitted| emitted.event != "COUNTED"), "{dispatch:?}");
+    }
+
+    #[test]
+    fn a_row_is_open_until_the_page_leaves_or_the_session_ends() {
+        let kernel = watched_rows();
+        visit(&kernel, "ana", "/line/k1");
+        visit(&kernel, "ana", "/line/k2");
+        assert!(kernel.watchers_of("Line", "k1").is_empty());
+        assert_eq!(kernel.watchers_of("Line", "k2").len(), 1);
+        visit(&kernel, "ana", "/away");
+        assert!(kernel.watchers_of("Line", "k2").is_empty());
+        visit(&kernel, "ana", "/line/k1");
+        kernel.unmount_client("ana", "Work", ["Line"]);
+        kernel.mount_client("ana", "Work", ["Line"]);
+        assert!(kernel.watchers_of("Line", "k1").is_empty());
+        visit(&kernel, "ana", "/line/k1");
+        kernel.release_client("ana");
+        kernel.mount_client("ana", "Work", ["Line"]);
+        assert!(kernel.watchers_of("Line", "k1").is_empty());
+    }
+
+    #[test]
+    fn the_mount_announcement_carries_the_route_params() {
+        let kernel = watched_rows();
+        let (_, payload) = kernel.program_turn().route_mount_announcement("/line/k1", None).unwrap().expect("a page");
+        let orbital_core_base::value::Value::Object(fields) = payload else { panic!("an object") };
+        assert_eq!(fields.get("id").and_then(|id| id.as_str()), Some("k1"));
+        assert_eq!(fields.get("page").and_then(|page| page.as_str()), Some("Front"));
+    }
+
 
     // EXEC-QUEUE-14: a released delivery is mailed to the process whose record holds the instance, whoever's turn released it.
     #[test]

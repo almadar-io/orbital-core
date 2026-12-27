@@ -39,6 +39,7 @@ impl crate::kernel::Turn<'_> {
         if client.is_some() && self.kernel().a_browser_takes(completing, response) {
             self.seal_frames(response, writes);
         }
+        self.withhold_hidden(response, outcomes, None);
     }
 }
 
@@ -470,7 +471,7 @@ impl RuntimeKernel {
         Some(response)
     }
 
-    fn a_browser_takes(&self, completing: &str, response: &EventResponse) -> bool {
+    pub(super) fn a_browser_takes(&self, completing: &str, response: &EventResponse) -> bool {
         self.browser_runs(completing) || response.transitions.iter().flatten().any(|hop| self.browser_runs(&hop.trait_name))
     }
 
@@ -1543,7 +1544,7 @@ impl crate::kernel::Turn<'_> {
                 if let orbital_core_base::client_effect::ClientEffect::RenderUi { slot, config } =
                     &painted.effect
                 {
-                    self.with_render_viewer(|viewer| self.kernel().renders.host_painted(viewer, &painted.trait_name, slot, config.as_ref()));
+                    self.keep_host_paint(&painted.trait_name, slot, config.as_ref());
                 }
             }
         }
@@ -1899,6 +1900,10 @@ impl crate::kernel::Turn<'_> {
             {
                 continue;
             }
+            // A row that is a process of its own is never written from one client's copy.
+            if self.kernel().a_scheduled_row(&carried.r#trait, eid) {
+                continue;
+            }
             let now_ms = self.entry_ms();
             let _ = self.create_instance_then(&carried.r#trait, eid, now_ms, |state| state.transition_to(&carried.from, now_ms));
         }
@@ -1927,6 +1932,9 @@ impl crate::kernel::Turn<'_> {
                 .get(&entity_type)
                 .is_some_and(|d| d.shared && d.persistence != Some(Persistence::Runtime));
             if persisted_shared && carried_id.is_some() {
+                continue;
+            }
+            if self.kernel().a_scheduled_row(trait_name, eid) {
                 continue;
             }
             let slot = self.kernel().frame_slot(trait_name, &entity_type, eid);
@@ -2072,7 +2080,7 @@ mod intake_twin_tests {
         let kernel = RuntimeKernel::new(
             environment,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            crate::config::KernelConfig { environment, ..Default::default() },
+            crate::config::KernelConfig { environment, ..crate::support::config() },
         );
         kernel.register_schema(schema).unwrap();
         kernel
@@ -2136,7 +2144,7 @@ mod intake_twin_tests {
         let kernel = RuntimeKernel::new(
             environment,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            crate::config::KernelConfig { environment, ..Default::default() },
+            crate::config::KernelConfig { environment, ..crate::support::config() },
         );
         kernel.register_schema(schema).unwrap();
         kernel
@@ -2164,7 +2172,7 @@ mod intake_twin_tests {
         let kernel = RuntimeKernel::new(
             environment,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            crate::config::KernelConfig { environment, ..Default::default() },
+            crate::config::KernelConfig { environment, ..crate::support::config() },
         );
         kernel.register_schema(schema).unwrap();
         let slots = |from: &str| kernel.awaiting_trait("Face", "GO", from.to_string()).renders.into_iter().map(|r| r.slot).collect::<Vec<_>>();

@@ -120,7 +120,7 @@ fn dedup_sorted(mut v: Vec<String>) -> Vec<String> {
 /// A fresh in-process kernel for `schema`, its session unbound (the anonymous viewer). It holds only the rows the
 /// program writes itself.
 pub fn probe_kernel(schema: &OrbitalSchema) -> Result<Arc<dyn ServerBridge>, String> {
-    Ok(Arc::new(KernelBridge::new(schema.clone()).map_err(|e| format!("kernel bridge: {e}"))?))
+    Ok(Arc::new(KernelBridge::new(schema.clone(), crate::config::HostScheduler::CallingThread).map_err(|e| format!("kernel bridge: {e}"))?))
 }
 
 /// Probe `schema` through the in-process kernel, restricted to `traits` when given.
@@ -155,7 +155,7 @@ where
         .map(|names| names.iter().map(String::as_str).collect());
     let build_app = |idx: usize| -> Result<ClientCore, String> {
         let bridge = make_bridge(&schema, idx)?;
-        let mut app = ClientCore::new(schema.clone(), Some(bridge));
+        let mut app = ClientCore::new(schema.clone(), Some(bridge), crate::config::HostScheduler::CallingThread);
         app.set_orbital(idx);
         app.init_all_traits_blocking();
         Ok(app)
@@ -452,7 +452,7 @@ where
             let user = orbital_core_base::json_value::from_json_value(&serde_json::Value::Object(user.clone())).map_err(|e| format!("the step's identity: {e}"))?;
             bridge.hold_replay_identity(user)?;
         }
-        let mut app = ClientCore::new(schema.clone(), Some(bridge));
+        let mut app = ClientCore::new(schema.clone(), Some(bridge), crate::config::HostScheduler::CallingThread);
         app.set_orbital(idx);
         if let (Some(locale), Some(kernel)) = (locale, app.kernel()) {
             kernel.set_viewer_locale(Some(locale.to_string())).map_err(|e| format!("the viewer locale {locale}: {e}"))?;
@@ -1388,7 +1388,7 @@ mod tests {
         let schema = effects_program(serde_json::json!([
             ["render-ui", "main", { "type": "stack" }]
         ]));
-        let mut app = ClientCore::new(schema, None);
+        let mut app = ClientCore::new(schema, None, crate::config::HostScheduler::CallingThread);
         let response: crate::effects::response::EventResponse = from_json_value(&(serde_json::json!({
             "success": true,
             "rejections": [{ "code": "repaint-failed", "trait": "NotesView", "slot": "main", "error": "boom" }]

@@ -118,7 +118,7 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
-        let server = EmbeddedServer::new(schema()).unwrap();
+        let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
         // A session is set up by a mount before any other request (G-CROSS-706).
         for client in ["tab-a", "tab-b"] {
             let mount = EventRequest { event: "$MOUNT".to_string(), client_id: Some(client.to_string()), mount: Some(Vec::new()), ..Default::default() };
@@ -162,7 +162,7 @@ fn two_sessions_hold_their_own_locale() {
 #[test]
 fn the_frame_delta_carries_a_changed_locale_and_the_client_mirrors_it() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     assert_eq!(client.kernel().program_turn().session_locale(), None);
     let set = rig.respond("SET", "tab-a", json!({ "code": "sl" }));
     let carried = set.frames.as_ref().and_then(|d| d.locale.clone()).expect("the delta that bound the locale carries it");
@@ -187,7 +187,7 @@ fn a_restore_binds_only_a_session_that_has_no_locale_yet() {
 #[test]
 fn a_client_dispatch_after_the_mirror_reads_the_bound_locale() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     let before = client.dispatch("Picker", None, "READ", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(serde_json::to_string(&before).unwrap().contains(r#""seen":"en""#), "control: an unbound client reads the first declared locale");
     client.apply_server_response(&rig.respond("SET", "tab-a", json!({ "code": "sl" })), &HashSet::new()).unwrap();
@@ -198,7 +198,7 @@ fn a_client_dispatch_after_the_mirror_reads_the_bound_locale() {
 #[test]
 fn a_locale_bound_after_a_trait_painted_repaints_it_in_that_locale() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     let painted = client.dispatch("Shower", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(serde_json::to_string(&painted).unwrap().contains("Hello"), "control: painted before any binding, in the first declared locale");
     let read = client.apply_server_response(&rig.respond("READ", "tab-a", json!({})), &HashSet::new()).unwrap();
@@ -210,7 +210,7 @@ fn a_locale_bound_after_a_trait_painted_repaints_it_in_that_locale() {
 #[test]
 fn a_kept_locale_seeded_before_the_first_paint_paints_it_and_the_server_frame_replaces_it() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     assert!(!client.seed_cached_locale("de"), "control: an undeclared kept locale is refused");
     assert!(client.seed_cached_locale("sl"));
     let painted = client.dispatch("Shower", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
@@ -223,7 +223,7 @@ fn a_kept_locale_seeded_before_the_first_paint_paints_it_and_the_server_frame_re
 #[test]
 fn a_locale_the_client_binds_itself_repaints_the_open_trait_and_the_server_frame_does_not_undo_it() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     let painted = client.dispatch("Shower", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(serde_json::to_string(&painted).unwrap().contains("Hello"), "control: painted before any binding");
     let picked = client.dispatch("Picker", None, "SET", from_json_value(&json!({ "code": "sl" })).unwrap()).unwrap();
@@ -235,7 +235,7 @@ fn a_locale_the_client_binds_itself_repaints_the_open_trait_and_the_server_frame
 
 #[test]
 fn a_locale_the_client_binds_repaints_a_trait_the_client_painted_on_a_persistent_entity() {
-    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     let painted = client.dispatch("Header", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(serde_json::to_string(&painted).unwrap().contains("Hello"), "control: painted before any binding");
     let picked = client.dispatch("Picker", None, "SET", from_json_value(&json!({ "code": "sl" })).unwrap()).unwrap();
@@ -252,7 +252,7 @@ fn seeded(entered: &orbital_core_runtime::embed::wire::Entered) -> Vec<String> {
 #[test]
 fn a_page_entered_again_after_the_session_locale_changed_is_a_new_mount() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     let page = || vec!["Shower".to_string(), "Header".to_string()];
     assert_eq!(seeded(&client.enter(Some("/"), "home", page()).unwrap()), ["Header", "Shower"]);
     assert!(client.enter(Some("/"), "home", page()).unwrap().seeds.is_empty(), "control: the same page entered again under the same locale is the same mount");
@@ -266,7 +266,7 @@ fn a_page_entered_again_after_the_session_locale_changed_is_a_new_mount() {
 #[test]
 fn a_ported_client_asks_its_host_to_keep_the_locale_only_when_it_changes() {
     use orbital_core_runtime::client::{ClientIn, ClientOut, ClientPort, LegAnswer};
-    let port = ClientPort::new(schema(), "tab-a").unwrap();
+    let port = ClientPort::new(schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     let kept = |port: &ClientPort| -> Vec<Option<String>> {
         port.run(0);
         std::iter::from_fn(|| port.take())
@@ -285,7 +285,7 @@ fn a_ported_client_asks_its_host_to_keep_the_locale_only_when_it_changes() {
 #[test]
 fn an_unreadable_kept_store_is_the_kernels_failure_to_report_not_an_empty_store() {
     use orbital_core_runtime::client::{ClientIn, ClientOut, ClientPort, LegAnswer};
-    let port = ClientPort::new(schema(), "tab-a").unwrap();
+    let port = ClientPort::new(schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     let outs = |port: &ClientPort| -> Vec<ClientOut> {
         port.run(0);
         std::iter::from_fn(|| port.take()).collect()
@@ -311,7 +311,7 @@ fn an_unreadable_kept_store_is_the_kernels_failure_to_report_not_an_empty_store(
 #[test]
 fn a_ported_page_enters_again_when_the_session_locale_changes() {
     use orbital_core_runtime::client::{ClientIn, ClientOut, ClientPort, LegAnswer};
-    let port = ClientPort::new(schema(), "tab-a").unwrap();
+    let port = ClientPort::new(schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     let mounted = |port: &ClientPort| -> Vec<String> {
         port.run(0);
         std::iter::from_fn(|| port.take())
@@ -362,7 +362,7 @@ fn control_a_mount_request_naming_no_locale_runs_its_server_trait_in_the_first_d
 
 #[test]
 fn control_a_client_kernel_in_a_locale_paints_the_same_trait_in_that_locale() {
-    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     client.kernel().set_viewer_locale(Some("sl".to_string())).unwrap();
     let painted = client.dispatch("Greeter", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(serde_json::to_string(&painted).unwrap().contains(r#""seen":"Zdravo""#));
@@ -438,7 +438,7 @@ fn control_a_server_trait_that_renders_after_its_fetch_with_no_locale_reads_the_
 #[test]
 fn the_in_process_bridge_runs_a_request_in_the_locale_it_carries() {
     use orbital_core_runtime::client::bridge::{KernelBridge, ServerBridge};
-    let bridge = KernelBridge::new(schema()).unwrap();
+    let bridge = KernelBridge::new(schema(), crate::support::SCHEDULER).unwrap();
     let ask = |locale: Option<&str>| {
         let request = EventRequest { event: "INIT".to_string(), target_trait: Some("Shower".to_string()), locale: locale.map(str::to_string), ..Default::default() };
         serde_json::to_string(&bridge.send_request("Main", &request).unwrap()).unwrap()
@@ -496,7 +496,7 @@ mod guest_viewer_locale {
                         ] } }]
             }]
         });
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         kernel.register_schema(from_json_value(&program).unwrap()).unwrap();
         kernel
     }

@@ -1,5 +1,11 @@
 use super::*;
 
+/// A dispatch as the port begins it: posted, then taken once its last message ran.
+fn begun(kernel: &ClientKernel, trait_name: &str, event: &str) -> BegunDispatch {
+    let waiting = kernel.post_begin(trait_name, None, event, Value::Null).unwrap();
+    kernel.take_begun(&waiting).expect("the dispatch landed").unwrap()
+}
+
 /// Riya (2026-09-24): a mount's seeder INIT must not reach a sibling before
 /// that sibling's own INIT. `local` traits keep the dispatch client-only.
 #[test]
@@ -242,7 +248,7 @@ fn an_unsettled_flight_holds_no_later_one_and_a_dropped_one_is_ended_once() {
     )
     .unwrap();
     kernel.wake(0).unwrap();
-    let abandoned = ClientKernel::begin(&kernel, "InvoiceList", None, "ADD", Value::Null).unwrap();
+    let abandoned = begun(&kernel, "InvoiceList", "ADD");
     let later = kernel.begin("InvoiceList", "ADD", Value::Null);
     let abandoned_number = abandoned.flight.as_ref().unwrap().number;
     let later_number = kernel.embedded.fold_order().newest().unwrap();
@@ -259,8 +265,8 @@ fn an_unsettled_flight_holds_no_later_one_and_a_dropped_one_is_ended_once() {
 fn a_dispatchs_planned_flight_and_its_place_in_the_order_are_one_number() {
     let bridge = Arc::new(ScriptedBridge::new(vec![]));
     let kernel = Client::new(books_schema(), Some(bridge as Arc<dyn ServerBridge>)).unwrap();
-    let first = ClientKernel::begin(&kernel, "InvoiceList", None, "ADD", Value::Null).unwrap();
-    let second = ClientKernel::begin(&kernel, "InvoiceList", None, "ADD", Value::Null).unwrap();
+    let first = begun(&kernel, "InvoiceList", "ADD");
+    let second = begun(&kernel, "InvoiceList", "ADD");
     let first_number = first.flight.as_ref().unwrap().number;
     let second_number = second.flight.as_ref().unwrap().number;
     assert!(first_number < second_number);
@@ -273,7 +279,7 @@ fn a_dispatchs_planned_flight_and_its_place_in_the_order_are_one_number() {
 fn a_peer_emit_folded_by_the_client_leaves_the_open_flight_open() {
     let bridge = Arc::new(ScriptedBridge::new(vec![]));
     let kernel = Client::new(books_schema(), Some(bridge as Arc<dyn ServerBridge>)).unwrap();
-    let begun = ClientKernel::begin(&kernel, "InvoiceList", None, "ADD", Value::Null).unwrap();
+    let begun = begun(&kernel, "InvoiceList", "ADD");
     let number = begun.flight.as_ref().unwrap().number;
     let emitted = orbital_core_base::bus_event::EmittedEvent { external: None, event: "PING".into(), payload: None, source: None };
     kernel.peer_emit_job(&emitted).unwrap();

@@ -206,6 +206,8 @@ pub(super) struct ProcessState {
     pub(super) renders: crate::render_store::ProcessRenders,
     /// A session's client view: the frames last sent and their version (K5).
     pub(super) view: super::view_record::ProcessView,
+    /// A session's pushes of watched rows that wait on a judgement.
+    pub(super) waiting_pushes: super::live::WaitingPushes,
     /// Set, under the record's lock, by the removal that took it out of the table: a writer that found the record
     /// before then looks it up again.
     gone: bool,
@@ -1443,6 +1445,7 @@ impl ProcessState {
             && self.frames.is_empty()
             && self.carried_rows.is_empty()
             && self.mem_spare.is_empty()
+            && self.waiting_pushes.is_empty()
     }
 }
 
@@ -1586,6 +1589,24 @@ impl Renders {
         Self { records, shared: crate::render_store::SharedRenders::default() }
     }
 
+    /// The mark of a render write about to be sent to the process that owns what it changes.
+    pub(super) fn made_to_send(&self) -> crate::render_store::Made {
+        self.shared.made_to_send()
+    }
+
+    /// Make `write`, sent by a process that does not own `owner`'s renders, in them.
+    pub(super) fn apply(&self, owner: &SessionKey, write: crate::render_store::RenderWrite) {
+        use crate::render_store::RenderWrite;
+        match write {
+            RenderWrite::Paint { trait_name, entity_id, renders, flushed, judged_for, made } => {
+                self.records.write(owner, |record| record.renders.record(&self.shared, (&trait_name, &entity_id), renders, &flushed, judged_for.as_ref(), made))
+            }
+            RenderWrite::Host { trait_name, slot, content, at } => self.host_painted_at(owner, &trait_name, &slot, content.as_ref(), at),
+            RenderWrite::Forget { traits, at } => self.forget_traits_at(owner, traits.iter().map(String::as_str), at),
+            RenderWrite::Clear { at } => self.clear_at(owner, at),
+        }
+    }
+
     /// `f` over the renders of the process `process` names, `None` when it has no record.
     fn with_part<R>(&self, process: Option<&SessionKey>, f: impl FnOnce(Option<&crate::render_store::ProcessRenders>) -> R) -> R {
         let mut f = Some(f);
@@ -1600,7 +1621,8 @@ impl Renders {
         if renders.is_empty() {
             return;
         }
-        self.records.write(viewer, |record| record.renders.record(&self.shared, trait_name, entity_id, renders, flushed, judged_for));
+        let made = self.shared.made_here();
+        self.records.write(viewer, |record| record.renders.record(&self.shared, (trait_name, entity_id), renders, flushed, judged_for, made));
     }
 
     pub(super) fn share_with_previous(&self, trait_name: &str, entity_id: &str, slot: &str, content: Value) -> Value {
@@ -1613,11 +1635,16 @@ impl Renders {
         self.with_part(process.as_ref(), |own| crate::render_store::share_source_with_previous(own, &self.shared, trait_name, entity_id, slot, source))
     }
 
-    pub(super) fn map_memo(&self, trait_name: &str, entity_id: &str, slot: &str) -> orbital_core_eval::evaluator::map_memo::SharedMapMemo {
-        match crate::render_store::owner_of(entity_id) {
-            Some(process) => self.records.write(&process, |record| record.renders.map_memo(&self.shared, trait_name, entity_id, slot)),
+    pub(super) fn map_memo(&self, process: Option<&SessionKey>, trait_name: &str, entity_id: &str, slot: &str) -> orbital_core_eval::evaluator::map_memo::SharedMapMemo {
+        match process {
+            Some(process) => self.records.write(process, |record| record.renders.map_memo(&self.shared, trait_name, entity_id, slot)),
             None => crate::render_store::fresh_map_memo(&self.shared, trait_name, slot),
         }
+    }
+
+    /// A memo nothing keeps, for a render in a process that does not own the slot's renders.
+    pub(super) fn unkept_memo(&self, trait_name: &str, slot: &str) -> orbital_core_eval::evaluator::map_memo::SharedMapMemo {
+        crate::render_store::fresh_map_memo(&self.shared, trait_name, slot)
     }
 
     /// What `trait_name` shows on each slot for `entity_id`: the kernel's own renders, and the host's paints of the
@@ -1641,29 +1668,41 @@ impl Renders {
     }
 
     pub(super) fn host_painted(&self, viewer: &SessionKey, trait_name: &str, slot: &str, content: Option<&Value>) {
+        self.host_painted_at(viewer, trait_name, slot, content, self.shared.made_here().at);
+    }
+
+    fn host_painted_at(&self, viewer: &SessionKey, trait_name: &str, slot: &str, content: Option<&Value>, at: u64) {
         if content.is_some_and(|content| !content.is_null()) {
             self.records.write(viewer, |record| {
                 record.renders.hear(&self.shared);
-                record.renders.host_painted(trait_name, slot, content)
+                record.renders.host_painted(trait_name, slot, content, at)
             });
         } else {
             self.records.write_existing(ProcessRef::of(viewer), |record| {
                 record.renders.hear(&self.shared);
-                record.renders.host_painted(trait_name, slot, content)
+                record.renders.host_painted(trait_name, slot, content, at)
             });
         }
     }
 
     pub(super) fn forget_traits<'a>(&self, viewer: &SessionKey, traits: impl IntoIterator<Item = &'a str>) {
+        self.forget_traits_at(viewer, traits, self.shared.made_here().at);
+    }
+
+    fn forget_traits_at<'a>(&self, viewer: &SessionKey, traits: impl IntoIterator<Item = &'a str>, at: u64) {
         // A write not yet heard is marked before the instances it names are gone.
         self.records.write_existing(ProcessRef::of(viewer), |record| {
             record.renders.hear(&self.shared);
-            record.renders.forget_traits(traits)
+            record.renders.forget_traits(traits, at)
         });
     }
 
     pub(super) fn clear(&self, viewer: &SessionKey) {
-        self.records.write_existing(ProcessRef::of(viewer), |record| record.renders = crate::render_store::ProcessRenders::default());
+        self.clear_at(viewer, self.shared.made_here().at);
+    }
+
+    fn clear_at(&self, viewer: &SessionKey, at: u64) {
+        self.records.write_existing(ProcessRef::of(viewer), |record| record.renders.clear(at));
     }
 
     /// A kernel write to each of `entity_types`; each process hears it in its own turn.
@@ -1829,7 +1868,7 @@ mod session_end_tests {
 
     fn kernel() -> Arc<RuntimeKernel> {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
+        RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config())
     }
 
     fn key(session: &str) -> SessionKey {
@@ -2197,7 +2236,10 @@ mod session_end_tests {
 // Regression guard: passes on today's main; red if instance_holder follows the state record for an unplaced row.
     #[test]
     fn an_unplaced_keyed_rows_frames_are_where_the_client_fold_paints_them() {
-        let kernel = keyed_rows(false);
+        // A browser's copy is no process of its own (a served kernel's route-page row is one, EXEC-DIST-9).
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Client, store, crate::support::config());
+        kernel.register_schema(keyed_rows_schema(false)).unwrap();
         kernel.program_turn().with_frames_mut("SessionRow", "r1", |frames| frames.insert_at("SessionRow", "r1", SharedEntity::empty_object()));
         assert!(kernel.records.read(&SessionKey::Program, |record| record.frames.get_at("SessionRow", "r1").is_some()).unwrap_or(false));
     }
@@ -2207,11 +2249,12 @@ mod session_end_tests {
     #[test]
     fn a_keyed_rows_step_that_waits_on_its_host_replays_from_its_row_read() {
         use crate::resumable::{BlockingHost, HostAnswered, IoAnswer, IoReply, IoRequest, Progress};
-        let mut schema = serde_json::to_value(keyed_rows_schema(false)).unwrap();
+        // An `[identity]` row steps in its caller's run; a route page's other keyed rows are processes of their own (EXEC-DIST-9).
+        let mut schema = serde_json::to_value(keyed_identity_schema("runtime")).unwrap();
         let orbital = &mut schema["orbitals"][0];
         orbital["traits"][1]["stateMachine"]["transitions"].as_array_mut().unwrap().push(serde_json::json!({ "from": "open", "to": "open", "event": "OPEN", "effects": [["audio/play-sound", "chime"]] }));
         let cache = Arc::new(InMemoryEntityCache::new());
-        let config = crate::config::KernelConfig { substrate_handler: Some(Arc::new(HostAnswered)), runtime_rows_in_kernel: true, ..Default::default() };
+        let config = crate::config::KernelConfig { substrate_handler: Some(Arc::new(HostAnswered)), runtime_rows_in_kernel: true, ..crate::support::config() };
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, config);
         kernel.register_schema(orbital_core_base::json_value::from_json_value(&schema).unwrap()).unwrap();
         let turn = kernel.host_turn(Some("s1"));
@@ -2255,46 +2298,86 @@ mod session_end_tests {
         kernel.entity_source().find("Row", id).unwrap().is_some()
     }
 
-    /// EXEC-DIST-9 with EXEC-STEP-1a: a program-session row whose payload-chosen key ends like `ana`'s session suffix
-    /// is no instance of `ana`'s, so `ana`'s end leaves it, while `ana`'s own row goes.
+    /// EXEC-DIST-9 with EXEC-STEP-1a: a session's end drops no keyed row, one whose payload-chosen key ends like that
+    /// session's suffix included.
     #[test]
-    fn a_program_rows_key_that_ends_like_a_session_id_survives_that_sessions_end() {
+    fn a_sessions_end_drops_no_keyed_row_whatever_its_key_ends_like() {
         let kernel = keyed_rows(true);
         let lookalike = format!("x{SESSION_SEPARATOR}ana");
         open_row(&kernel, "ben", &lookalike);
-        open_row(&kernel, "ben", "plain");
         open_row(&kernel, "ana", "own");
-        assert!(holds_open(&kernel, None, "Keyed", &lookalike) && holds_open(&kernel, None, "Keyed", "plain"), "control: ben's dispatches opened the program rows");
-        assert!(holds_open(&kernel, Some("ana"), "SessionRow", "own"), "control: ana opened her own row");
+        assert!(holds_open(&kernel, None, "Keyed", &lookalike) && holds_open(&kernel, None, "SessionRow", "own"), "control: both rows were opened");
         kernel.free_session("ana");
-        assert!(holds_open(&kernel, None, "Keyed", "plain"), "control: an ordinary program row outlives ana's end");
-        assert!(!holds_open(&kernel, Some("ana"), "SessionRow", "own"), "control: ana's own row went with her");
-        assert!(holds_open(&kernel, None, "Keyed", &lookalike), "ana's end dropped a program row whose key only ends like her session id");
+        assert!(holds_open(&kernel, None, "Keyed", &lookalike), "the lookalike row went with ana");
+        assert!(holds_open(&kernel, None, "SessionRow", "own"), "the row ana opened went with her");
     }
 
-    /// EXEC-DIST-9 with EXEC-STEP-1a: a program row `x<sep>ana` and session ana's row `x` are two instances.
+    /// EXEC-DIST-9 with EXEC-STEP-1a: rows `x<sep>ana` and `x` are two instances, whichever session made each.
     #[test]
-    fn a_program_row_that_looks_like_a_session_row_is_not_that_sessions_row() {
+    fn a_row_whose_key_looks_like_a_session_suffix_is_its_own_row() {
         let kernel = keyed_rows(true);
         let lookalike = format!("x{SESSION_SEPARATOR}ana");
         open_row(&kernel, "ben", &lookalike);
-        assert!(holds_open(&kernel, None, "Keyed", &lookalike), "control: the program row exists");
-        assert!(!kernel.frame_sessions().iter().any(|session| session == "ana"), "a program row's key made ana look like a frame holder");
+        assert!(holds_open(&kernel, None, "Keyed", &lookalike), "control: the row exists");
+        assert!(!kernel.frame_sessions().iter().any(|session| session == "ana"), "a row's key made ana look like a frame holder");
+        assert!(!holds_open(&kernel, None, "SessionRow", "x"), "the lookalike key made row x");
         open_row(&kernel, "ana", "x");
-        assert!(holds_open(&kernel, Some("ana"), "SessionRow", "x"), "control: ana's own row exists");
-        assert!(!holds_open(&kernel, None, "SessionRow", &lookalike), "the program session reads ana's row through the lookalike key");
-        assert!(holds_open(&kernel, None, "Keyed", &lookalike) && holds_open(&kernel, None, "Keyed", "x"), "the two program rows are not two");
+        assert!(holds_open(&kernel, None, "SessionRow", "x") && holds_open(&kernel, None, "SessionRow", &lookalike), "the two rows are not two");
     }
 
-    /// EXEC-STEP-1b with EXEC-DIST-9: a keyed row's entity row goes with the end of the only session that held an instance of it.
+    /// EXEC-STEP-1b with EXEC-DIST-9: a keyed row that is not quiet, and its entity row, outlive the session that made it.
     #[test]
-    fn a_keyed_rows_entity_row_goes_with_the_only_session_that_held_it() {
+    fn a_keyed_row_and_its_entity_row_outlive_the_session_that_made_it() {
         let kernel = keyed_rows(false);
         open_row(&kernel, "ana", "solo");
-        assert!(holds_open(&kernel, Some("ana"), "SessionRow", "solo") && entity_row(&kernel, "solo"), "control: ana's row and its entity row exist");
+        assert!(holds_open(&kernel, Some("ana"), "SessionRow", "solo") && entity_row(&kernel, "solo"), "control: the row and its entity row exist");
         kernel.free_session("ana");
-        assert!(!holds_open(&kernel, Some("ana"), "SessionRow", "solo"), "control: ana's instance went with her");
-        assert!(!entity_row(&kernel, "solo"), "the entity row of a keyed row no session holds any more is still in the entity source");
+        assert!(holds_open(&kernel, None, "SessionRow", "solo"), "the row went with ana");
+        assert!(entity_row(&kernel, "solo"), "the entity row went with ana");
+    }
+
+    #[test]
+    fn every_session_steps_the_one_process_of_a_key() {
+        let kernel = keyed_rows(false);
+        open_row(&kernel, "ana", "k");
+        let made_by_ana = kernel.owner_of_site("SessionRow", "k");
+        open_row(&kernel, "ben", "k");
+        assert_ne!(made_by_ana, ProcessId::Program, "the row is no process of its own");
+        assert!(kernel.records.state_in(ProcessRef::Row("SessionRow", "k"), "SessionRow", "k").is_some(), "the row's record holds no instance");
+        assert_eq!(made_by_ana, kernel.owner_of_site("SessionRow", "k"));
+        assert!(!kernel.frame_sessions().iter().any(|session| session == "ana" || session == "ben"), "a session holds the row's frame");
+    }
+
+    #[test]
+    fn a_route_pages_row_back_at_its_defaults_is_dropped_whoever_made_it() {
+        let mut schema = serde_json::to_value(keyed_rows_schema(false)).unwrap();
+        schema["orbitals"][0]["traits"][1]["stateMachine"]["transitions"].as_array_mut().unwrap().push(serde_json::json!({ "from": "open", "to": "idle", "event": "OPEN", "effects": [] }));
+        let kernel = kernel();
+        kernel.register_schema(orbital_core_base::json_value::from_json_value(&schema).unwrap()).unwrap();
+        open_row(&kernel, "ana", "k");
+        assert!(entity_row(&kernel, "k"), "control: a busy row is held");
+        open_row(&kernel, "ben", "k");
+        assert!(!entity_row(&kernel, "k"), "a quiet row was kept");
+    }
+
+    #[test]
+    fn a_clients_carried_copy_does_not_set_a_shared_rows_state() {
+        let kernel = keyed_rows(false);
+        open_row(&kernel, "ana", "k");
+        let carried = crate::effects::response::TraitFrom { r#trait: "SessionRow".to_string(), from: "idle".to_string(), event: None };
+        kernel.host_turn(Some("ben")).seed_leg(&[carried], None, Some("k"));
+        assert!(holds_open(&kernel, None, "SessionRow", "k"), "ben's copy rewound the row");
+    }
+
+    #[test]
+    fn a_route_pages_identity_row_ends_with_its_session() {
+        let kernel = keyed_identity_rows("persistent");
+        open_row(&kernel, "ana", "solo");
+        assert!(holds_open(&kernel, Some("ana"), "SessionRow", "solo"), "control: ana holds her row");
+        assert!(!holds_open(&kernel, None, "SessionRow", "solo"), "an identity row became a shared process");
+        kernel.free_session("ana");
+        assert!(!holds_open(&kernel, Some("ana"), "SessionRow", "solo"));
+        assert!(entity_row(&kernel, "solo"), "control: no `.lolo` line deletes a persistent row");
     }
 
     #[test]
@@ -2309,12 +2392,16 @@ mod session_end_tests {
 
     /// [`keyed_rows`] with its entity the `[identity]` of `persistence`.
     fn keyed_identity_rows(persistence: &str) -> Arc<RuntimeKernel> {
+        let kernel = kernel();
+        kernel.register_schema(keyed_identity_schema(persistence)).unwrap();
+        kernel
+    }
+
+    fn keyed_identity_schema(persistence: &str) -> OrbitalSchema {
         let mut schema = serde_json::to_value(keyed_rows_schema(false)).unwrap();
         schema["orbitals"][0]["entity"] = serde_json::json!({ "name": "Row", "persistence": persistence, "identity": true, "read_policy": true, "access_waivers": { "create_anyone": true }, "update_policy": true, "delete_policy": true,
             "fields": [{ "name": "id", "type": "string" }] });
-        let kernel = kernel();
-        kernel.register_schema(orbital_core_base::json_value::from_json_value(&schema).unwrap()).unwrap();
-        kernel
+        orbital_core_base::json_value::from_json_value(&schema).unwrap()
     }
 
     /// Binds `cara` with a held identity row, and answers a probe for whether her session still holds one.
@@ -2499,9 +2586,9 @@ mod session_end_tests {
 
     fn watched_kernel(session: &'static str) -> (Arc<RuntimeKernel>, Arc<EndWatch>) {
         let watch = Arc::new(EndWatch { inner: InMemoryEntityCache::new(), kernel: Default::default(), session, seen: Default::default() });
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, watch.clone() as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, watch.clone() as Arc<dyn EntitySource>, crate::support::config());
         watch.kernel.set(Arc::downgrade(&kernel)).ok();
-        kernel.register_schema(keyed_rows_schema(false)).unwrap();
+        kernel.register_schema(keyed_identity_schema("runtime")).unwrap();
         (kernel, watch)
     }
 
@@ -2562,7 +2649,7 @@ mod session_end_tests {
     fn a_failed_part_of_the_instance_drop_keeps_the_rows_and_waiting_entries_of_the_others() {
         let dropped_without = |failing: &str| {
             let kernel = kernel();
-            kernel.register_schema(keyed_rows_schema(false)).unwrap();
+            kernel.register_schema(keyed_identity_schema("runtime")).unwrap();
             open_row(&kernel, "ana", "one");
             fill_record(&kernel, &key("ana"));
             let tables = InstanceTables {
@@ -2644,8 +2731,8 @@ mod session_end_tests {
     #[test]
     fn a_panicking_row_delete_is_reported_and_the_sessions_other_rows_still_go() {
         let source = Arc::new(PanicsOnFirstDelete { inner: InMemoryEntityCache::new(), panicked: Default::default() });
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source as Arc<dyn EntitySource>, Default::default());
-        kernel.register_schema(keyed_rows_schema(false)).unwrap();
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source as Arc<dyn EntitySource>, crate::support::config());
+        kernel.register_schema(keyed_identity_schema("runtime")).unwrap();
         open_row(&kernel, "ana", "one");
         open_row(&kernel, "ana", "two");
         assert!(entity_row(&kernel, "one") && entity_row(&kernel, "two"), "control: both entity rows exist");
@@ -2661,7 +2748,7 @@ mod session_end_tests {
 
     fn open_named_guest_for(kernel: &RuntimeKernel, opener: &str, handle: &str) {
         let source = Arc::new(InMemoryEntityCache::new());
-        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone() as Arc<dyn EntitySource>, Default::default());
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone() as Arc<dyn EntitySource>, crate::support::config());
         let mut guest = crate::kernel::GuestSession::fresh(guest_kernel, source, None);
         guest.opener_session = Some(opener.to_string());
         guest.owner = ProcessId::from(&SessionKey::viewer(opener).unwrap());
@@ -2670,7 +2757,7 @@ mod session_end_tests {
 
     fn open_owned_guest(kernel: &RuntimeKernel, owner: ProcessId, handle: &str) {
         let source = Arc::new(InMemoryEntityCache::new());
-        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone() as Arc<dyn EntitySource>, Default::default());
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone() as Arc<dyn EntitySource>, crate::support::config());
         let mut guest = crate::kernel::GuestSession::fresh(guest_kernel, source, None);
         guest.owner = owner;
         kernel.guests.write().insert(handle.to_string(), guest);
@@ -2958,7 +3045,7 @@ mod fact_index_tests {
 
     fn fact_views_kernel() -> Arc<RuntimeKernel> {
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
-        let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store, crate::support::config());
         let machine = serde_json::json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "NOOP" }] });
         let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
             "name": "views", "typeContractVersion": 1, "orbitals": [{

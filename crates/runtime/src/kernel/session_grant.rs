@@ -60,7 +60,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         let schema = json!({ "name": "p", "typeContractVersion": 1, "orbitals": [
             orbital("Plain", json!({})),
@@ -122,7 +122,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
         ["INPUTS", "LIVE"]

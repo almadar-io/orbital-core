@@ -320,7 +320,7 @@ pub(crate) enum DriverMail {
     /// The driver's pass for `key` failed, crashed or was refused.
     Failed { key: String, down: Down },
     /// The driver, or its whole program, was registered again: the turn reads the registrations and ends what predates them.
-    Registered,
+    Registered(Arc<super::scheduler::host_wait::OwnersAnswer>),
     /// A reader of the kernel's counts found a call open past [`OPEN_CALL_REPORT_MS`] that is not logged yet.
     Overdue,
 }
@@ -666,7 +666,7 @@ impl DriverCalls {
                 self.leave_settled(&key, &mut sends);
             }
             DriverMail::Failed { key, down } => sends.ended.extend(self.leave(&key).map(|call| (call, Err(down)))),
-            DriverMail::Registered => {}
+            DriverMail::Registered(_) => {}
             DriverMail::Overdue => self.report_overdue(facts.now),
         }
         // Before anything is released: a held pass of an older registration is never sent.
@@ -846,18 +846,18 @@ impl RuntimeKernel {
     }
 
     /// `drivers` were registered again: their open calls end, each asker failing with the ask named.
-    pub(crate) fn drivers_registered_again(&self, drivers: &[String]) {
+    pub(super) fn drivers_registered_again(&self, drivers: &[String], answer: &Arc<super::scheduler::host_wait::OwnersAnswer>) {
         let pool = self.owner_pool();
         for id in pool.driver_processes().into_iter().filter(|id| matches!(id, ProcessId::Driver(name) if drivers.iter().any(|driver| **driver == **name))) {
-            pool.tell_driver(id, DriverMail::Registered);
+            pool.tell_driver(id, DriverMail::Registered(Arc::clone(answer)));
         }
     }
 
     /// The program was registered again: every open store call ends, whatever its driver.
-    pub(crate) fn end_every_store_call(&self) {
+    pub(super) fn end_every_store_call(&self, answer: &Arc<super::scheduler::host_wait::OwnersAnswer>) {
         let pool = self.owner_pool();
         for id in pool.driver_processes() {
-            pool.tell_driver(id, DriverMail::Registered);
+            pool.tell_driver(id, DriverMail::Registered(Arc::clone(answer)));
         }
     }
 
@@ -995,7 +995,7 @@ mod tests {
         fn end_driven_by(&self, drivers: &[String]) {
             for driver in drivers {
                 self.publish(Some(driver));
-                self.turn(driver, DriverMail::Registered, &|_, _| false);
+                self.turn(driver, DriverMail::Registered(crate::kernel::scheduler::host_wait::OwnersAnswer::pair().0), &|_, _| false);
             }
         }
 
@@ -1003,7 +1003,7 @@ mod tests {
             self.publish(None);
             let drivers: Vec<String> = self.0.lock().calls.keys().cloned().collect();
             for driver in drivers {
-                self.turn(&driver, DriverMail::Registered, &|_, _| false);
+                self.turn(&driver, DriverMail::Registered(crate::kernel::scheduler::host_wait::OwnersAnswer::pair().0), &|_, _| false);
             }
         }
 
@@ -1234,6 +1234,7 @@ mod tests {
             failure: None,
             callsite_payload: None,
             written: crate::shared_entity::SharedEntity::null(),
+            drew: None,
         };
         vec![("RowsDriver".to_string(), result)]
     }

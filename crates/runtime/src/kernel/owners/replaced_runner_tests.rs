@@ -29,7 +29,7 @@
         RuntimeKernel::new(
             orbital_core_base::effect_types::RuntimeEnvironment::Server,
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
-            crate::config::KernelConfig::default(),
+            crate::support::config(),
         )
     }
 

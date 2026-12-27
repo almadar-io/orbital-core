@@ -28,7 +28,7 @@ fn schema() -> OrbitalSchema {
 }
 
 fn go() -> EventResponse {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let request = EventRequest {
         event: "GO".to_string(),
         target_trait: Some("Emitter".to_string()),
@@ -88,7 +88,7 @@ fn an_emit_carries_the_id_of_its_contract_only_when_it_declares_one() {
 /// those of the dispatch before it, which may be another client's.
 #[test]
 fn a_pages_word_is_answered_with_its_callers_view_and_an_empty_stream() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let mut progress: serde_json::Value = from_json_str(&server.start_json("Main", &json!({ "event": "GO", "targetTrait": "Emitter" }).to_string()).unwrap()).unwrap();
     while progress["status"] == "await" {
         let replies: Vec<serde_json::Value> = progress["requests"].as_array().unwrap().iter().map(|request| json!({
@@ -109,7 +109,7 @@ fn the_embedded_stream_preserves_effect_order_and_does_not_replay_the_previous_d
     program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"] = json!([
         ["emit", "PING", {}], ["navigate", "/next"], ["emit", "PONG", {}]
     ]);
-    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
     let mut progress: serde_json::Value = from_json_str(&server.start_json("Main", &json!({ "event": "GO", "targetTrait": "Emitter" }).to_string()).unwrap()).unwrap();
     while progress["status"] == "await" {
         let replies: Vec<serde_json::Value> = progress["requests"].as_array().unwrap().iter().map(|request| json!({
@@ -130,7 +130,7 @@ fn the_embedded_stream_preserves_effect_order_and_does_not_replay_the_previous_d
 
 #[test]
 fn substrate_completion_export_uses_the_native_result_and_failure_envelopes() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let fired = |site: &serde_json::Value, op: &str, args: serde_json::Value, outcome: serde_json::Value| -> serde_json::Value {
         let completion = json!({ "kind": "substrate", "site": site, "key": "job", "op": op, "args": args, "outcome": outcome });
         let made: serde_json::Value = from_json_str(&server.completion_request_json(&completion.to_string()).unwrap()).unwrap();
@@ -158,7 +158,7 @@ fn every_emit_of_a_client_dispatch_carries_its_emitters_orbital() {
     use orbital_core_runtime::embed::EmbeddedKernel;
     let mut program = serde_json::to_value(schema()).unwrap();
     program["orbitals"][0]["traits"][0]["dispatch"] = json!("client");
-    let kernel = EmbeddedKernel::new(from_json_value(&program).unwrap(), "c").unwrap();
+    let kernel = EmbeddedKernel::new(from_json_value(&program).unwrap(), "c", crate::support::SCHEDULER).unwrap();
     let wire = kernel
         .dispatch("Emitter", None, "GO", orbital_core_base::value::Value::Null)
         .unwrap();
@@ -174,7 +174,7 @@ fn every_emit_of_a_client_dispatch_carries_its_emitters_orbital() {
 #[test]
 fn control_a_browser_dispatch_of_a_server_emitter_emits_nothing_itself_and_posts_the_step() {
     use orbital_core_runtime::embed::EmbeddedKernel;
-    let kernel = EmbeddedKernel::new(schema(), "c").unwrap();
+    let kernel = EmbeddedKernel::new(schema(), "c", crate::support::SCHEDULER).unwrap();
     let wire = kernel
         .dispatch("Emitter", None, "GO", orbital_core_base::value::Value::Null)
         .unwrap();
@@ -184,7 +184,7 @@ fn control_a_browser_dispatch_of_a_server_emitter_emits_nothing_itself_and_posts
 
 #[test]
 fn every_stream_item_emit_of_a_server_dispatch_carries_its_emitters_orbital() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server
         .start_json("Main", &json!({ "event": "GO", "targetTrait": "Emitter" }).to_string())
         .unwrap();
@@ -210,7 +210,7 @@ fn exec_eval_11_a_response_bound_for_javascript_refuses_an_int_beyond_2_53() {
             json!([["emit", "PING", { "n": ["str/to-int", digits] }]]);
         let schema: OrbitalSchema = from_json_value(&schema).unwrap();
         let request = json!({ "event": "GO", "targetTrait": "Emitter" }).to_string();
-        EmbeddedServer::new(schema).unwrap().start_json("Main", &request)
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap().start_json("Main", &request)
     };
     let refused = respond("9007199254740993").unwrap_err();
     assert!(refused.message.contains("n is the int 9007199254740993, beyond 2^53"), "{refused}");
@@ -221,7 +221,7 @@ fn exec_eval_11_a_response_bound_for_javascript_refuses_an_int_beyond_2_53() {
 fn a_program_with_a_renamed_orbital_stamps_the_new_name() {
     let mut renamed = serde_json::to_value(schema()).unwrap();
     renamed["orbitals"][0]["name"] = json!("Renamed");
-    let server = EmbeddedServer::new(from_json_value(&renamed).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&renamed).unwrap(), crate::support::SCHEDULER).unwrap();
     let request = EventRequest { event: "GO".to_string(), target_trait: Some("Emitter".to_string()), ..Default::default() };
     let ServerProgress::Done(response) = server.start("Renamed", request).unwrap() else { panic!("expected a finished run") };
     let source = response.emitted_events[0].source.as_ref().unwrap();

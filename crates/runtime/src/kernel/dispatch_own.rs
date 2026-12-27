@@ -81,6 +81,7 @@ fn own_answer(kernel: &Arc<RuntimeKernel>, asker: &Asker, own: OwnDispatch, row:
     let session = turn.thread_session();
     let mut pushed = response.clone();
     turn.seal_pushed(&own.trait_name, &mut pushed, &outcomes, session.as_deref());
+    turn.withhold_hidden(&mut response, &outcomes, None);
     // A program-wide asker steps in the program session; its live items still come from who asked.
     let tab = asker.client().or(asker.session());
     let ran = HostRan { orbital: None, trait_name: &own.trait_name, event: &own.event, payload: &own.payload, entity_id: Some(row) };
@@ -181,7 +182,7 @@ mod tests {
 
     fn serve(program: &serde_json::Value, calling_thread: bool) -> Served {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
         kernel.register_schema(from_json_value(program).expect("the program reads")).expect("the program registers");
         let asked = Arc::new(Mutex::new(Vec::new()));
         let handles = Arc::new(crate::os_host::OsHandles::default());
@@ -553,7 +554,7 @@ mod tests {
         std::thread::spawn(move || {
             let config = crate::config::KernelConfig {
                 service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
-                ..Default::default()
+                ..crate::support::config()
             };
             let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), config);
             kernel.serve_here();

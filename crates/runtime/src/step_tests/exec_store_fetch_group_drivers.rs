@@ -55,7 +55,7 @@ struct Served {
 
 fn served(effects: serde_json::Value) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
     kernel.register_schema(program(effects)).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -140,7 +140,7 @@ fn fetch_through_guarded_driver(admits: serde_json::Value, session: Option<&str>
           "effects": [["emit", "STORE_FAILED", { "key": "@payload.key", "message": "refused" }]] }
     ]);
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
     kernel.register_schema(from_json_value(&program).unwrap()).unwrap();
     // Signed in either way: the asking tab, or the program session itself.
     let turn = match session {
@@ -189,7 +189,7 @@ fn control_c13_the_row_gate_filters_the_drivers_rows_for_the_asker() {
           "effects": [["emit", "ROWS_LISTED", { "key": "@payload.key", "rows": [{ "id": "r1", "title": "u1" }, { "id": "r2", "title": "u2" }] }]] }
     ]);
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
     kernel.register_schema(from_json_value(&program).unwrap()).unwrap();
     let turn = kernel.host_turn(Some("tab-1"));
     turn.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());

@@ -1,15 +1,14 @@
 //! The runner of a kernel no host drives (EXEC-CONC-2, one scheduler): its owners' mailboxes run on the calling-thread
-//! scheduler ([`super::scheduler::here`]), one bounded turn at a time, and every ask a step makes is answered by the
+//! scheduler ([`super::scheduler::driven`]), one bounded turn at a time, and every ask a step makes is answered by the
 //! kernel's own port ([`crate::resumable::IoPort`]'s `answer_here`, or `answer_hostless` for a guest with no host). A kernel behind the `Arc` of
 //! [`RuntimeKernel::shared`] is served when it is made shared, so every entry is a message to its Program mailbox and
 //! the caller drains until the reply lands.
 
 use super::owners::{LaterJoin, LaterParked, OwnerCompletion, OwnerRunner, YieldedTurn};
 use super::process_drive::{AskScope, AskScopeOf};
-use super::scheduler::here::HereQueue;
+use super::scheduler::driven::DrivenLane;
 use super::viewer_dispatch::Notice;
 use super::{HostRan, RuntimeKernel};
-use crate::effects::response::EventResponse;
 use crate::effects::LiveBroadcastItem;
 use crate::resumable::{ask_runs, AskRun, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoReply, IoRequest, LaterDone, PendingRequest};
 use orbital_core_base::sync::Mutex;
@@ -172,7 +171,7 @@ impl AskScope for KernelAnswers {
 /// drain token, shared by the program kernel and its owner kernels (owner 2026-12-02).
 pub(crate) struct HereRunner {
     /// A host-less guest's is its opener's (EXEC-CONC-7); `None` when scheduler threads run the mailboxes.
-    queue: Option<Arc<HereQueue>>,
+    queue: Option<Arc<DrivenLane>>,
     /// Whether the host answers the asks of a unit another owner called, through its caller's flight.
     by_host: AtomicBool,
     next_token: AtomicU64,
@@ -194,7 +193,7 @@ pub(crate) struct HereRunner {
 pub(crate) type JudgementParked = dyn Fn(crate::resumable::ResolveContinuation, Vec<crate::resumable::PendingRequest>) + Send + Sync;
 
 impl HereRunner {
-    pub(crate) fn on(queue: Option<Arc<HereQueue>>) -> Self {
+    pub(crate) fn on(queue: Option<Arc<DrivenLane>>) -> Self {
         HereRunner { queue, by_host: AtomicBool::default(), next_token: AtomicU64::default(), asked: Mutex::default(), retired: Mutex::default(), watches: Mutex::default(), reports_to: Mutex::default(), published: Mutex::default(), unposted: Default::default(), judging: Default::default() }
     }
 
@@ -270,11 +269,11 @@ impl HereRunner {
         true
     }
 
-    pub(crate) fn queue(&self) -> Option<&HereQueue> {
+    pub(crate) fn queue(&self) -> Option<&DrivenLane> {
         self.queue.as_deref()
     }
 
-    pub(crate) fn shared_queue(&self) -> Option<Arc<HereQueue>> {
+    pub(crate) fn shared_queue(&self) -> Option<Arc<DrivenLane>> {
         self.queue.clone()
     }
 
@@ -522,26 +521,28 @@ impl RuntimeKernel {
         self.here_runner.get().and_then(|runner| runner.published.lock().as_mut().map(std::mem::take)).unwrap_or_default()
     }
 
-    /// The live items of a tick's cascade, held when this kernel's host collects them; a `session`'s beat is published to
-    /// that session as a completion it asked for is. A host with its own runner hears the same tick through
-    /// [`OwnerRunner::report`] instead.
-    pub(crate) fn publish_asked_tick(&self, site: &CallSite, event: &str, outcomes: &DispatchOutcomes, session: Option<&str>) {
+    /// Send what a session composed in a turn of its own: held for a host that takes this kernel's published items, else
+    /// handed to its runner.
+    pub(crate) fn publish_pushed(&self, items: Vec<LiveBroadcastItem>) {
+        if let Some(here) = self.here_runner.get().filter(|here| here.published.lock().is_some()) {
+            return here.publish_live(items);
+        }
+        let runner = self.owner_runner.read().clone();
+        if let Some(runner) = runner.and_then(|runner| runner.upgrade()) {
+            runner.publish_live(items);
+        }
+    }
+
+    /// The live items of a message no caller waits on (a tick, a mailed delivery, a completion), held when this kernel's
+    /// host collects them; a `session`'s is published to that session as a completion it asked for is. A host with its
+    /// own runner hears the same message through [`OwnerRunner::report`] instead.
+    pub(crate) fn publish_owned(&self, site: &CallSite, event: &str, payload: &Value, outcomes: &DispatchOutcomes, session: Option<&str>) {
         let Some(runner) = self.here_runner.get().filter(|runner| runner.published.lock().is_some()) else { return };
-        let ran = HostRan { orbital: site.orbital.clone(), trait_name: &site.trait_name, event, payload: &Value::Null, entity_id: Some(&site.entity_id) };
-        if session.is_some() {
-            if outcomes.iter().any(|(_, result)| result.executed) {
-                runner.publish_live(self.completion_publish(&ran, outcomes, session));
-            }
+        let ran = HostRan { orbital: site.orbital.clone(), trait_name: &site.trait_name, event, payload, entity_id: Some(&site.entity_id) };
+        if session.is_some() && !outcomes.iter().any(|(_, result)| result.executed) {
             return;
         }
-        let mut response = EventResponse::from_process_results(outcomes, &site.trait_name, event);
-        self.stamp_emitted_sources(&mut response);
-        let turn = self.host_turn(None);
-        turn.seal_outcomes(&mut response, outcomes, None, false);
-        self.stamp_hops(&mut response, outcomes);
-        let items = self.live_items_of_completion(&ran, response, None);
-        drop(turn);
-        runner.publish_live(items);
+        runner.publish_live(self.completion_publish(&ran, outcomes, session));
     }
 }
 
@@ -552,16 +553,16 @@ impl OwnerRunner for HereRunner {
         }
     }
 
-    fn threads(&self) -> bool {
-        self.queue.is_none()
-    }
-
-    fn here_queue(&self) -> Option<&HereQueue> {
+    fn lane(&self) -> Option<&DrivenLane> {
         self.queue.as_deref()
     }
 
     fn kernel_answers(&self) -> bool {
         true
+    }
+
+    fn host_answers_asks(&self) -> bool {
+        self.by_host()
     }
 
     fn scope(&self, of: AskScopeOf<'_>) -> Box<dyn AskScope> {
@@ -625,7 +626,7 @@ impl super::Turn<'_> {
         };
         let pool = Arc::clone(kernel.owner_pool());
         let receiver = kernel.completion_receiver_for(Some(site), None, context);
-        let landing = super::scheduler::here::Landing::on(runner, |runner| runner.here_queue());
+        let landing = super::scheduler::driven::Landing::on(runner, |runner| runner.lane());
         let ticket = context.lineage().map(|lineage| lineage.ticket());
         let asked = super::Answering::of(super::AskId::mint(), dispatch, Some(pool.id()), false).unwaited();
         let context = self.hostless_completion_context(context, key);
@@ -710,7 +711,7 @@ pub(super) mod tests {
     }
 
     fn kernel() -> Arc<RuntimeKernel> {
-        let config = KernelConfig { substrate_handler: Some(Arc::new(Answered)), ..KernelConfig::default() };
+        let config = KernelConfig { substrate_handler: Some(Arc::new(Answered)), ..KernelConfig::new(crate::support::SCHEDULER) };
         RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), config)
     }
 
@@ -909,7 +910,7 @@ pub(super) mod tests {
 
     /// [`calling_kernel`] with `job` as `Line`'s entity and `effects` as its step.
     fn calling_kernel_over(job: serde_json::Value, effects: serde_json::Value) -> Arc<RuntimeKernel> {
-        let config = KernelConfig { service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..KernelConfig::default() };
+        let config = KernelConfig { service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..KernelConfig::new(crate::support::SCHEDULER) };
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), config);
         kernel.serve_here();
         kernel.answer_calls_by_host();
@@ -1257,7 +1258,7 @@ pub(super) mod tests {
     #[test]
     fn control_a_kernel_whose_host_hears_no_unposted_turn_answers_it_from_its_own_port() {
         bounded(|| {
-            let config = KernelConfig { service_handler: Some(Arc::new(RealService) as Arc<dyn crate::effects::ServiceHandler>), ..KernelConfig::default() };
+            let config = KernelConfig { service_handler: Some(Arc::new(RealService) as Arc<dyn crate::effects::ServiceHandler>), ..KernelConfig::new(crate::support::SCHEDULER) };
             let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), config);
             kernel.serve_here();
             let schema = serde_json::json!({ "name": "own", "typeContractVersion": 1, "orbitals": [{

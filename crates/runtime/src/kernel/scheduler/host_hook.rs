@@ -18,10 +18,17 @@ impl HostHook {
         self.told.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    /// A later wake of the kernel replaces the earlier one.
+    /// A later wake of the kernel replaces the earlier one. A wake due before any was registered, or not yet taken, is
+    /// told to this one.
     pub(crate) fn set(&self, told: Told) {
-        let replaced = self.told.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(told);
+        let (replaced, due) = {
+            let mut held = self.told.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (held.replace(Arc::clone(&told)), self.untaken.load(Ordering::Acquire))
+        };
         drop(replaced);
+        if due {
+            told();
+        }
     }
 
     pub(crate) fn is_set(&self) -> bool {
@@ -35,8 +42,15 @@ impl HostHook {
     }
 
     pub(crate) fn tell_until_taken(&self) {
-        let Some(told) = self.told() else { return };
-        if !self.untaken.swap(true, Ordering::AcqRel) {
+        // Marked under the wake's lock, so a wake registered meanwhile sees it or is the one told here.
+        let told = {
+            let held = self.told.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.untaken.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            held.clone()
+        };
+        if let Some(told) = told {
             told();
         }
     }
@@ -57,7 +71,7 @@ mod tests {
     use std::time::Duration;
 
     fn on_scheduler_threads() -> (Arc<RuntimeKernel>, mpsc::Receiver<()>) {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         let unserved: std::sync::Weak<dyn OwnerRunner> = std::sync::Weak::<crate::kernel::here_runner::HereRunner>::new();
         kernel.serve_owners(unserved);
         assert!(kernel.owner_pool().threads(), "control: scheduler threads run this pool");
@@ -80,9 +94,43 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_due_before_the_host_registers_is_told_when_it_does() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
+        let unserved: std::sync::Weak<dyn OwnerRunner> = std::sync::Weak::<crate::kernel::here_runner::HereRunner>::new();
+        kernel.serve_owners(unserved);
+        kernel.owe_host();
+        let (woke, heard) = mpsc::channel();
+        kernel.on_landed(Arc::new(move || {
+            let _ = woke.send(());
+        }));
+        assert_eq!(heard.try_iter().count(), 1);
+    }
+
+    #[test]
     fn a_turn_on_a_scheduler_thread_wakes_the_host() {
         let (kernel, heard) = on_scheduler_threads();
         kernel.post_host_run(None, false, Box::new(|_| {}));
         assert_eq!(heard.recv_timeout(Duration::from_secs(5)), Ok(()));
+    }
+
+    #[test]
+    fn a_guests_turns_on_scheduler_threads_wake_its_openers_host() {
+        let (opener, heard) = on_scheduler_threads();
+        let guest = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
+        guest.serve_as_guest_of(&opener, "guest").expect("a guest of scheduler threads");
+        for turn in ["the first", "the one after the host's call"] {
+            guest.post_host_run(None, false, Box::new(|_| {}));
+            assert_eq!(heard.recv_timeout(Duration::from_secs(5)), Ok(()), "{turn}");
+            drop(opener.host_drain());
+        }
+    }
+
+    #[test]
+    fn control_another_kernels_turns_do_not_wake_this_host() {
+        let (_opener, heard) = on_scheduler_threads();
+        let (other, other_heard) = on_scheduler_threads();
+        other.post_host_run(None, false, Box::new(|_| {}));
+        assert_eq!(other_heard.recv_timeout(Duration::from_secs(5)), Ok(()));
+        assert_eq!(heard.try_iter().count(), 0);
     }
 }

@@ -57,7 +57,7 @@ fn kernel_with(schema: OrbitalSchema, cache: Arc<InMemoryEntityCache>) -> std::s
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         cache as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     kernel.register_schema(schema).unwrap();
     kernel

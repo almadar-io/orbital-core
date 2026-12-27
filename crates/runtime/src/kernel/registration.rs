@@ -116,17 +116,19 @@ impl RuntimeKernel {
         let schema_name = schema.name.clone();
         self.build_program(|next, loaded| self.register_schema_body(next, schema, file, replace, loaded).map(|()| true))?;
         // A store driver registered again answers none of the calls its earlier definition had open (EXEC-STORE-4).
-        self.drivers_registered_again(&orbitals);
+        let (answer, answered) = super::scheduler::host_wait::OwnersAnswer::pair();
+        self.drivers_registered_again(&orbitals, &answer);
         if file.is_empty() {
-            self.end_open_calls_re_registered(&schema_name);
+            self.end_open_calls_re_registered(&schema_name, &answer);
         }
-        Ok(())
+        drop(answer);
+        self.wait_for_owners(&answered)
     }
 
     /// The program `name` was registered again: every call still open, of every kind, ends naming that (owner 2026-12-01).
-    fn end_open_calls_re_registered(&self, name: &str) {
+    fn end_open_calls_re_registered(&self, name: &str, answer: &Arc<super::scheduler::host_wait::OwnersAnswer>) {
         let down = super::call::Down::ReRegistered(format!("the program {name} was registered again before the call was answered"));
-        self.end_every_store_call();
+        self.end_every_store_call(answer);
         self.end_all_reply_waits(&down);
         self.end_owner_and_viewer_calls(&down);
     }
@@ -138,15 +140,21 @@ impl RuntimeKernel {
         &self,
         build: impl FnOnce(&mut ProgramSnapshot, &mut Landed) -> Result<bool, KernelError>,
     ) -> Result<(), KernelError> {
-        let landed = {
+        let (landed, owed) = {
             let _registering = self.registry.registering.lock();
             let mut next = self.program().next();
             let mut landed = Landed::default();
             if !build(&mut next, &mut landed)? {
                 return Ok(());
             }
-            self.publish_program(next);
-            landed
+            // A lazy part's judgements are in their owners' mailboxes before any turn can see the part.
+            let owed = (!landed.lazy.is_empty()).then(super::scheduler::host_wait::OwnersAnswer::pair);
+            self.publish_after(next, |program| {
+                if let Some((answer, _)) = &owed {
+                    self.refuse_held_frames_that_misfit(program, &landed.lazy, answer);
+                }
+            });
+            (landed, owed)
         };
         let registered = self.program();
         let mut pending: HashMap<*const TraitDefinition, Arc<orbital_core_eval::evaluator::literal_list::PendingTraitTypes>> = HashMap::new();
@@ -169,8 +177,7 @@ impl RuntimeKernel {
         }
         self.records.mark_all_frames();
         self.reload_tick_clock();
-        self.lazy_landed(landed.lazy);
-        Ok(())
+        self.lazy_landed(landed.lazy, owed)
     }
 
     /// Notes each inline trait of the schema to be handed to the island compiler on its first step; a body shared by
@@ -655,6 +662,31 @@ impl RuntimeKernel {
         def.store.as_deref().or(schema.store.as_deref())
     }
 
+    /// The keyed traits whose rows are each a process of their own (EXEC-DIST-9): a server endpoint's, and on a served
+    /// kernel every other `per` row (owner 2026-12-27) but one of an `[identity]` entity, which ends with its session, and one a
+    /// route page places in the browser, which steps there.
+    pub(super) fn row_process_traits_of(&self, next: &ProgramSnapshot) -> HashSet<String> {
+        use super::owners::OwnerClass;
+        let served = self.effect_executor.environment() != RuntimeEnvironment::Client;
+        let of_identity = |name: &str| {
+            next.trait_definitions
+                .get(name)
+                .and_then(|def| def.linked_entity.as_deref())
+                .and_then(|entity| next.entity_definitions.get(entity))
+                .is_some_and(|def| def.identity)
+        };
+        let in_browser = self.browser_placed_in(next);
+        next.listeners
+            .all()
+            .keys()
+            .filter(|name| next.listeners.is_keyed(name))
+            .filter(|name| {
+                next.server_endpoint_traits.contains(*name) || (served && next.owner_classes.get(*name) == Some(&OwnerClass::Row) && !of_identity(name) && !in_browser.contains(*name))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Each trait's owner class as `next` declares it (EXEC-BOUND-9): a declared or keyed row, whoever it runs as, else one shared
     /// instance for a program-owned trait or a store driver's, else a session's. Read once, when `next` is published,
     /// with the line that says so.
@@ -833,7 +865,7 @@ impl RuntimeKernel {
                 }
             }
         }
-        let config = KernelConfig { halves: self.config.halves, ..config };
+        let config = KernelConfig { halves: self.config.halves, scheduler: self.config.scheduler, ..config };
         let child = Self::new(config.environment, entity_source, config);
         child.publish_program(ProgramSnapshot {
             entity_policies: Arc::clone(&parent.entity_policies),
@@ -857,7 +889,7 @@ impl RuntimeKernel {
         entity_source: Arc<dyn EntitySource>,
         config: KernelConfig,
     ) -> Result<Arc<RuntimeKernel>, KernelError> {
-        let config = KernelConfig { halves: self.config.halves, ..config };
+        let config = KernelConfig { halves: self.config.halves, scheduler: self.config.scheduler, ..config };
         let fork = RuntimeKernel::assemble(config.environment, entity_source, config);
         #[cfg(feature = "wire-drivers")]
         let fork = RuntimeKernel { tls: self.tls.clone(), ..fork };
@@ -1048,7 +1080,7 @@ impl crate::kernel::Turn<'_> {
         if let Some(session) = &session {
             self.kernel().records.forget_deadlines_of(session, traits);
         }
-        self.with_render_viewer(|viewer| self.kernel().renders.forget_traits(viewer, traits.iter().map(String::as_str)));
+        self.forget_renders(traits.iter().map(String::as_str));
     }
 
     /// The visit each of `traits` was in is over: an answer to a request made in it no longer lands on them
@@ -1145,6 +1177,43 @@ impl crate::kernel::Turn<'_> {
         self.session_key().map(|process| f(&process)).unwrap_or_default()
     }
 
+    /// Drop what this dispatch's viewer holds of `traits`' renders, in the process that owns them.
+    pub(super) fn forget_renders<'a>(&self, traits: impl IntoIterator<Item = &'a str>) {
+        self.with_render_viewer(|viewer| {
+            if self.owns_renders(viewer) {
+                self.kernel().renders.forget_traits(viewer, traits);
+                return;
+            }
+            let at = self.kernel().renders.made_to_send().at;
+            self.send_render_write(viewer, crate::render_store::RenderWrite::Forget { traits: traits.into_iter().map(str::to_string).collect(), at });
+        });
+    }
+
+    /// Drop all of this dispatch's viewer's renders, in the process that owns them.
+    pub(super) fn clear_renders(&self) {
+        self.with_render_viewer(|viewer| {
+            if self.owns_renders(viewer) {
+                self.kernel().renders.clear(viewer);
+                return;
+            }
+            let at = self.kernel().renders.made_to_send().at;
+            self.send_render_write(viewer, crate::render_store::RenderWrite::Clear { at });
+        });
+    }
+
+    /// Keep the host's paint of `trait_name`'s `slot` for this dispatch's viewer, in the process that owns it.
+    pub(super) fn keep_host_paint(&self, trait_name: &str, slot: &str, content: Option<&Value>) {
+        self.with_render_viewer(|viewer| {
+            if self.owns_renders(viewer) {
+                self.kernel().renders.host_painted(viewer, trait_name, slot, content);
+                return;
+            }
+            let at = self.kernel().renders.made_to_send().at;
+            let (trait_name, slot, content) = (trait_name.to_string(), slot.to_string(), content.cloned());
+            self.send_render_write(viewer, crate::render_store::RenderWrite::Host { trait_name, slot, content, at });
+        });
+    }
+
     /// `trait_name` is held in a state a step seeded (`program/step`'s `from`): it is past its lifecycle event, so a
     /// delivery to it is not held for one (EXEC-SEED-2).
     pub fn seeded_past_lifecycle(&self, trait_name: &str) {
@@ -1186,7 +1255,7 @@ impl crate::kernel::Turn<'_> {
             }
             mount.awaiting.extend(awaiting);
         });
-        self.with_render_viewer(|viewer| self.kernel().renders.clear(viewer));
+        self.clear_renders();
     }
 
     /// Traits leaving the mount: nothing stays held for them.
@@ -1205,7 +1274,7 @@ impl crate::kernel::Turn<'_> {
                 }
             }
         });
-        self.with_render_viewer(|viewer| self.kernel().renders.forget_traits(viewer, traits.iter().map(String::as_str)));
+        self.forget_renders(traits.iter().map(String::as_str));
     }
 
     /// `credential-list`'s raw reply with the credentials the registered programs declare and the installed services registry's catalog beside the store's rows; any
@@ -1344,7 +1413,7 @@ mod re_registration_tests {
     }
 
     fn registered() -> Arc<RuntimeKernel> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         kernel.register_schema(program()).unwrap();
         kernel
     }
@@ -1609,7 +1678,7 @@ mod link_at_load_tests {
     }
 
     fn kernel() -> Arc<RuntimeKernel> {
-        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default())
+        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config())
     }
 
     fn registered(traits: Vec<serde_json::Value>) -> Result<serde_json::Value, KernelError> {

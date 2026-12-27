@@ -52,7 +52,7 @@ fn kernel(clock: Arc<AtomicU64>) -> std::sync::Arc<RuntimeKernel> {
     crate::support::TestKernel::server()
         .config(KernelConfig {
             clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)),
-            ..KernelConfig::default()
+            ..KernelConfig::new(crate::support::SCHEDULER)
         })
         .register(schema())
 }
@@ -107,7 +107,7 @@ fn a_due_row_of_a_tick_the_kernel_does_not_run_names_no_wake() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let now = Arc::clone(&clock);
     let kernel = crate::support::TestKernel::server()
-        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::new(crate::support::SCHEDULER) })
         .register(schema_with_fire_in_background(false));
     arm(&kernel, None, 500);
     clock.store(1_800_000_000_900, Ordering::SeqCst);
@@ -190,7 +190,7 @@ fn control_outside_its_states_a_deadline_tick_is_not_armed() {
     program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["to"] = json!("idle");
     let now = Arc::clone(&clock);
     let held_instant = crate::support::TestKernel::server()
-        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::new(crate::support::SCHEDULER) })
         .register(from_json_value(&program).unwrap());
     arm(&held_instant, None, 500);
     clock.store(1_800_000_001_500, Ordering::SeqCst);
@@ -393,7 +393,7 @@ fn a_deadline_whose_at_fails_to_evaluate_is_counted() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let now = Arc::clone(&clock);
     let kernel = crate::support::TestKernel::server()
-        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::new(crate::support::SCHEDULER) })
         .register(broken_at_schema());
     arm(&kernel, None, 500);
     assert!(failed_instants(&kernel) > 0, "the failed `at` was read as naming no instant");
@@ -458,7 +458,7 @@ fn boot_timer_schema() -> OrbitalSchema {
 fn boot_timer_kernel(clock: Arc<AtomicU64>) -> Arc<RuntimeKernel> {
     let now = Arc::clone(&clock);
     crate::support::TestKernel::server()
-        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::new(crate::support::SCHEDULER) })
         .register(boot_timer_schema())
 }
 
@@ -509,7 +509,7 @@ fn control_a_boot_deadline_reads_the_user_id_its_arm_stored_on_the_row() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let now = Arc::clone(&clock);
     let kernel = crate::support::TestKernel::server()
-        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::new(crate::support::SCHEDULER) })
         .register(from_json_value(&program).unwrap());
     crate::support::door::run(&kernel.host_turn(Some("ana")), "Desk", None, "GO", Value::Null).unwrap();
     clock.store(1_800_000_000_500, Ordering::SeqCst);
@@ -559,7 +559,7 @@ fn refusing_after_arm_kernel(clock: Arc<AtomicU64>) -> Arc<RuntimeKernel> {
     }))
     .unwrap();
     crate::support::TestKernel::server()
-        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::new(crate::support::SCHEDULER) })
         .register(schema)
 }
 
@@ -612,7 +612,7 @@ fn refusing_after_delivered_arm_kernel() -> Arc<RuntimeKernel> {
     }))
     .unwrap();
     crate::support::TestKernel::server()
-        .config(KernelConfig { clock: Some(Arc::new(|| 1_800_000_000_000.0)), ..KernelConfig::default() })
+        .config(KernelConfig { clock: Some(Arc::new(|| 1_800_000_000_000.0)), ..KernelConfig::new(crate::support::SCHEDULER) })
         .register(schema)
 }
 
@@ -660,7 +660,7 @@ pub(crate) fn shared_row_kernel(clock: &Arc<AtomicU64>) -> Arc<RuntimeKernel> {
     }))
     .unwrap();
     crate::support::TestKernel::server()
-        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::new(crate::support::SCHEDULER) })
         .register(schema)
 }
 
@@ -688,7 +688,7 @@ fn control_two_viewers_own_rows_keep_their_own_deadlines() {
     let mut program = serde_json::to_value(schema()).unwrap();
     program["orbitals"][0]["pages"] = json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Timer" }] }]);
     let kernel = crate::support::TestKernel::server()
-        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::new(crate::support::SCHEDULER) })
         .register(from_json_value(&program).unwrap());
     arm(&kernel, Some("ana"), 500);
     arm(&kernel, Some("ben"), 1000);

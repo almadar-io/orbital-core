@@ -26,7 +26,7 @@ fn desk_mounting(init: serde_json::Value) -> Arc<RuntimeKernel> {
         }]
     }))
     .unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     kernel
 }
@@ -73,7 +73,7 @@ fn input_carrying_a_vault_seed(signed_in: bool) -> (bool, bool) {
         }]
     }))
     .unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     if signed_in {
         kernel.host_turn(Some("tab-1")).bind_test_identity(from_json_value(&serde_json::json!({ "id": "ana" })).unwrap());
@@ -195,7 +195,7 @@ fn posted_claim_creates(session: Option<&str>, program_step: bool) -> bool {
     }))
     .unwrap();
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     let asking = kernel.host_turn(session);
     let _step = asking.enter_program_step(program_step);
@@ -378,7 +378,7 @@ fn hooked_posted_to(event: &str) -> Option<Vec<String>> {
         }]
     }))
     .unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     let request = EventRequest { event: event.to_string(), target_trait: Some("Hook".to_string()), ..Default::default() };
     opened(&kernel, &request).posted_to().map(|traits| traits.to_vec())
@@ -418,7 +418,7 @@ fn hooked_program() -> (OrbitalSchema, Arc<RuntimeKernel>) {
         }]
     }))
     .unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema.clone()).unwrap();
     (schema, kernel)
 }

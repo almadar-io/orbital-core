@@ -1328,7 +1328,7 @@ mod owner_staging_tests {
 
     fn program() -> Arc<RuntimeKernel> {
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
-        RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store, Default::default())
+        RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store, crate::support::config())
     }
 
     /// `a` stages a gpu change in a step still running; `b`'s step fails and settles. Answers whether `a` still holds

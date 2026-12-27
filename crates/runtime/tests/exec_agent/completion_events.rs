@@ -121,13 +121,13 @@ fn options() -> serde_json::Value {
 }
 
 fn with_service(fail: bool) -> KernelConfig {
-    let mut c = KernelConfig::default();
+    let mut c = KernelConfig::new(crate::support::SCHEDULER);
     c.service_handler = Some(Arc::new(Llm { fail }));
     c
 }
 
 fn with_host(fail: bool) -> KernelConfig {
-    let mut c = KernelConfig::default();
+    let mut c = KernelConfig::new(crate::support::SCHEDULER);
     c.substrate_handler = Some(Arc::new(Host { fail }));
     c
 }
@@ -192,7 +192,7 @@ fn a_substrate_op_failure_carries_the_error_and_its_issues() {
 fn edge_a_substrate_op_on_a_server_with_no_host_fails_loudly() {
     let k = kernel(
         json!(["program/eval", { "name": "P", "typeContractVersion": 1, "orbitals": [] }, options()]),
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     let (state, got) = after_go(&k);
     assert_eq!(state, "failed");
@@ -294,7 +294,7 @@ mod agent_ports {
             cache.create("Note", &as_value(row)).unwrap();
         }
         // Report: the shared corpus holds malformed calls whose run-time refusal is the vector's subject.
-        let mut config = KernelConfig::default();
+        let mut config = KernelConfig::new(crate::support::SCHEDULER);
         config.substrate_handler = host.map(|h| h as Arc<dyn SubstrateHandler>);
         config.load_check = orbital_core_runtime::config::LoadCheck::Report;
         let kernel = RuntimeKernel::new(
@@ -468,7 +468,7 @@ mod agent_ports {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             cache as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         kernel
             .register_schema(schema_with(fixture, effect))
@@ -592,7 +592,7 @@ mod agent_ports {
     ) -> (Option<String>, bool, String, Json) {
         use orbital_core_runtime::resumable::{BlockingHost, IoRequest};
         let fixture: Json = from_json_str(VECTORS).unwrap();
-        let mut config = KernelConfig::default();
+        let mut config = KernelConfig::new(crate::support::SCHEDULER);
         config.substrate_handler = Some(Arc::new(orbital_core_runtime::resumable::HostAnswered)
             as Arc<dyn SubstrateHandler>);
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
@@ -631,7 +631,7 @@ mod agent_ports {
     fn substrate_ask_of(effect: Json) -> Option<(String, Vec<Value>)> {
         use orbital_core_runtime::resumable::{BlockingHost, IoAnswer, IoRequest};
         let fixture: Json = from_json_str(VECTORS).unwrap();
-        let mut config = KernelConfig::default();
+        let mut config = KernelConfig::new(crate::support::SCHEDULER);
         config.substrate_handler = Some(Arc::new(orbital_core_runtime::resumable::HostAnswered)
             as Arc<dyn SubstrateHandler>);
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
@@ -702,7 +702,7 @@ mod agent_ports {
             let kernel = RuntimeKernel::new(
                 RuntimeEnvironment::Server,
                 Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-                KernelConfig::default(),
+                KernelConfig::new(crate::support::SCHEDULER),
             );
             let refusal = kernel
                 .register_schema(schema_with(&fixture, json!([op])))
@@ -831,7 +831,7 @@ mod agent_ports {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             cache as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         kernel.register_schema(schema).unwrap();
         crate::support::identity::enable(&kernel, &[]);
@@ -878,7 +878,7 @@ mod agent_ports {
     }
 
     fn run_hosted(fixture: &Json, effect: Json, host: Option<Arc<Recording>>) -> (String, Json) {
-        let mut config = KernelConfig::default();
+        let mut config = KernelConfig::new(crate::support::SCHEDULER);
         config.substrate_handler = host.map(|h| h as Arc<dyn SubstrateHandler>);
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
@@ -1071,7 +1071,7 @@ mod agent_ports {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         kernel.register_schema(schema).unwrap();
         kernel
@@ -1117,14 +1117,14 @@ mod agent_ports {
         let parent = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         parent
             .register_schema(schema_with(&fixture, json!(["program/inputs", { "stats": true }, options()])))
             .unwrap();
         crate::support::door::run(&parent.program_turn(), "Chat", None, "GO", Value::Null).unwrap();
         let fork = parent
-            .fork_session(Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
+            .fork_session(Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER))
             .unwrap();
         crate::support::door::run(&fork.program_turn(), "Chat", None, "GO", Value::Null).unwrap();
         let read = |kernel: &RuntimeKernel| {
@@ -1200,7 +1200,7 @@ mod substrate_arguments {
         let host = Arc::new(Recording {
             seen: Mutex::new(Vec::new()),
         });
-        let mut config = KernelConfig::default();
+        let mut config = KernelConfig::new(crate::support::SCHEDULER);
         config.substrate_handler = Some(host.clone() as Arc<dyn SubstrateHandler>);
         let k = kernel(
             json!(["program/eval", "@payload.program", { "nested": "@payload.program" }, options()]),
@@ -1247,7 +1247,7 @@ impl EntitySource for DownStore {
 }
 
 fn fetch_failure(effect: serde_json::Value, store: Arc<dyn EntitySource>) -> serde_json::Value {
-    let k = kernel_over(effect, KernelConfig::default(), store);
+    let k = kernel_over(effect, KernelConfig::new(crate::support::SCHEDULER), store);
     let (state, got) = after_go(&k);
     assert_eq!(state, "failed", "{got}");
     got
@@ -1287,7 +1287,7 @@ fn fetch_as_viewer(policies: serde_json::Value) -> orbital_core_base::effect_typ
     use orbital_core_base::effect_types::Effect;
     let k = kernel_with_policies(
         json!(["fetch", "Run", options()]),
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
         Arc::new(InMemoryEntityCache::new()),
         policies,
     );
@@ -1353,7 +1353,7 @@ mod inbound_wait_over_a_keyed_dispatch {
     /// The hook delivered while its handler's keyed `program/dispatch` runs on a host thread: `dispatching` is whether
     /// that thread runs `Hook.LATER` (which answers) before it settles the ask.
     fn delivered(dispatching: bool) -> orbital_core_base::inbound::InboundAnswer {
-        let mut config = KernelConfig::default();
+        let mut config = KernelConfig::new(crate::support::SCHEDULER);
         config.substrate_handler = Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn SubstrateHandler>);
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -1415,7 +1415,7 @@ mod inbound_wait_over_a_keyed_dispatch {
     #[test]
     fn an_inbound_whose_handler_asks_a_plain_keyed_self_dispatch_is_answered_by_the_kernel() {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::new(crate::support::SCHEDULER));
         let plain = json!(["program/dispatch", "Hooks.Hook.LATER", {}, { "key": "up-1", "emit": { "success": "DONE" } }]);
         kernel.register_schema(program(plain)).expect("registered");
         let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());

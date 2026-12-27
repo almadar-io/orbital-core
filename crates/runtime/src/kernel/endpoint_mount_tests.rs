@@ -27,7 +27,7 @@ fn kernel(pages: serde_json::Value, traits: &[&str]) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(schema).unwrap();
     kernel
@@ -72,7 +72,7 @@ fn lifecycle_kernel() -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(schema).unwrap();
     kernel
@@ -175,7 +175,7 @@ fn composer_kernel_with(child_reads_payload: bool, embed: serde_json::Value) -> 
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(schema).unwrap();
     kernel
@@ -315,7 +315,7 @@ fn embed_kernel(host_embeds: bool) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(schema).unwrap();
     kernel
@@ -415,7 +415,7 @@ fn page_circuit_embedded_by_names_a_page_listed_trait_a_sibling_references() {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     k.register_schema(schema).unwrap();
     let c = k.program_turn().page_circuit(None, None).unwrap();
@@ -450,7 +450,7 @@ fn entity_kernel(orbitals: serde_json::Value) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(schema).unwrap();
     kernel
@@ -747,7 +747,7 @@ fn gated() -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(schema).unwrap();
     kernel
@@ -789,7 +789,7 @@ fn client_trait_asking_a_boot_orbital(effect: serde_json::Value) -> Arc<RuntimeK
     let config = KernelConfig {
         environment: RuntimeEnvironment::Client,
         delegate: Some(collector as Arc<dyn crate::effects::executor::EffectDelegate>),
-        ..KernelConfig::default()
+        ..KernelConfig::new(crate::support::SCHEDULER)
     };
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "App",
@@ -964,7 +964,7 @@ fn client_child_kernel() -> Arc<RuntimeKernel> {
         }]
     }))
     .unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     kernel
 }
@@ -1006,7 +1006,7 @@ fn embedding_schema(name: &str, entity: &str, host_protocol: Option<&str>) -> Or
 }
 
 fn server() -> Arc<RuntimeKernel> {
-    RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
+    RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER))
 }
 
 #[test]

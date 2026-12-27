@@ -119,7 +119,7 @@ fn bare() -> Bare {
             }
             1_000.0
         })),
-        ..Default::default()
+        ..crate::support::config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, Arc::clone(&store), config);
@@ -334,7 +334,7 @@ fn observer(armed: &Arc<AtomicBool>) -> Arc<DispatchObserver> {
 
 #[test]
 fn a_request_to_the_embedded_server_that_panics_answers_an_error_and_the_server_serves_the_next() {
-    let server = EmbeddedServer::new(plain_program()).unwrap();
+    let server = EmbeddedServer::new(plain_program(), crate::support::SCHEDULER).unwrap();
     let armed = Arc::new(AtomicBool::new(true));
     server.kernel().set_dispatch_observer(Some(observer(&armed)));
     let request = || EventRequest { event: "GO".to_string(), target_trait: Some("Plain".to_string()), ..Default::default() };
@@ -348,7 +348,7 @@ fn a_request_to_the_embedded_server_that_panics_answers_an_error_and_the_server_
 
 #[test]
 fn a_dispatch_of_the_embedded_client_kernel_that_panics_answers_an_error_and_it_serves_the_next() {
-    let client = EmbeddedKernel::new(plain_program_of(Some("client")), "viewer").unwrap();
+    let client = EmbeddedKernel::new(plain_program_of(Some("client")), "viewer", crate::support::SCHEDULER).unwrap();
     let armed = Arc::new(AtomicBool::new(true));
     client.kernel().set_dispatch_observer(Some(observer(&armed)));
     let ran = catch_unwind(AssertUnwindSafe(|| client.dispatch("Plain", None, "GO", Value::Null)));

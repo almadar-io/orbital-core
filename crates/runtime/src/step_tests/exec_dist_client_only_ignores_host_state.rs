@@ -34,7 +34,7 @@ fn kernel() -> Arc<RuntimeKernel> {
         KernelConfig {
             environment: RuntimeEnvironment::Client,
             delegate: Some(collector as Arc<dyn EffectDelegate>),
-            ..KernelConfig::default()
+            ..KernelConfig::new(crate::support::SCHEDULER)
         },
     );
     k.register_schema(schema).unwrap();
@@ -153,7 +153,7 @@ fn confirm_kernel_as(delete: &str) -> Arc<RuntimeKernel> {
         KernelConfig {
             environment: RuntimeEnvironment::Client,
             delegate: Some(collector as Arc<dyn EffectDelegate>),
-            ..KernelConfig::default()
+            ..KernelConfig::new(crate::support::SCHEDULER)
         },
     );
     k.register_schema(schema).unwrap();
@@ -293,7 +293,7 @@ fn server_kernel(view_dispatch: &str, view_page: serde_json::Value) -> Arc<Runti
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
+        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::new(crate::support::SCHEDULER) },
     );
     k.register_schema(schema).unwrap();
     k
@@ -351,7 +351,7 @@ fn embedded_view_kernel(frame_page: serde_json::Value) -> Arc<RuntimeKernel> {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
+        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::new(crate::support::SCHEDULER) },
     );
     k.register_schema(schema).unwrap();
     k
@@ -413,7 +413,7 @@ fn twin_a_server_emit_reaches_the_browsers_embedded_client_listener_which_runs_i
     let server = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
+        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::new(crate::support::SCHEDULER) },
     );
     server.register_schema(embedded_stage_schema()).unwrap();
     let outcomes = crate::support::door::run(&server.program_turn(), "Session", None, "GO", Value::Null).unwrap();
@@ -421,7 +421,7 @@ fn twin_a_server_emit_reaches_the_browsers_embedded_client_listener_which_runs_i
     let answer = server.client_view(EventResponse::from_process_results(&outcomes, "Session", "GO"));
     assert!(answer.emitted_events.iter().any(|e| e.event == "PAINTED"), "the browser is told PAINTED: {answer:?}");
 
-    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(embedded_stage_schema(), "c1").unwrap();
+    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(embedded_stage_schema(), "c1", crate::support::SCHEDULER).unwrap();
     browser.apply_server_response(&answer, &std::collections::HashSet::new()).unwrap();
     assert_eq!(browser.get_state("Stage", None), "shown", "the browser's Stage ran PAINTED");
 }
@@ -431,13 +431,13 @@ fn twin_a_server_legs_emit_reaches_the_browsers_embedded_client_listener_when_th
     let server = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
+        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::new(crate::support::SCHEDULER) },
     );
     server.register_schema(embedded_stage_schema()).unwrap();
     let browser = RuntimeKernel::new(
         RuntimeEnvironment::Client,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::for_environment(RuntimeEnvironment::Client),
+        KernelConfig::for_environment(RuntimeEnvironment::Client, crate::support::SCHEDULER),
     );
     browser.register_schema(embedded_stage_schema()).unwrap();
     let guest: Value = from_json_value(&json!({ "program": {
@@ -477,7 +477,7 @@ fn stage_with_init_schema() -> OrbitalSchema {
 }
 
 fn entered_browser(schema: OrbitalSchema) -> (orbital_core_runtime::embed::EmbeddedKernel, Vec<String>) {
-    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap();
+    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap();
     let circuit = browser.page_circuit(None, Some("/")).unwrap();
     let mut traits: Vec<String> = circuit.mounts.iter().map(|s| s.r#trait.clone()).collect();
     traits.extend(circuit.embedded.iter().filter(|t| !traits.contains(t)).cloned().collect::<Vec<_>>());
@@ -491,7 +491,7 @@ fn painted_answer() -> EventResponse {
     let server = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
+        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::new(crate::support::SCHEDULER) },
     );
     server.register_schema(stage_with_init_schema()).unwrap();
     let outcomes = crate::support::door::run(&server.program_turn(), "Session", None, "GO", Value::Null).unwrap();
@@ -518,7 +518,7 @@ fn control_an_embedded_trait_with_no_lifecycle_event_is_not_seeded_and_still_hea
 fn edge_a_trait_both_listed_and_embedded_is_seeded_once() {
     let mut schema = serde_json::to_value(stage_with_init_schema()).unwrap();
     schema["orbitals"][0]["pages"][0]["traits"].as_array_mut().unwrap().push(json!({ "ref": "Stage" }));
-    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(from_json_value(&schema).unwrap(), "c1").unwrap();
+    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(from_json_value(&schema).unwrap(), "c1", crate::support::SCHEDULER).unwrap();
     let seeds = browser.route_mounts("/");
     assert_eq!(seeds.iter().filter(|s| s.r#trait == "Stage").count(), 1, "{seeds:?}");
 }
@@ -529,7 +529,7 @@ fn the_browser_view_carries_no_render_of_a_client_only_trait_and_keeps_the_other
     let server = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
+        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::new(crate::support::SCHEDULER) },
     );
     server.register_schema(embedded_stage_schema()).unwrap();
     let mut outcomes = crate::support::door::run(&server.program_turn(), "Frame", None, "INIT", Value::Null).unwrap();
@@ -571,7 +571,7 @@ fn read_view(reader_dispatch: &str, view_entity: &str) -> EventResponse {
     let server = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         cache as Arc<dyn EntitySource>,
-        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
+        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::new(crate::support::SCHEDULER) },
     );
     server.register_schema(fetched_rows_schema(reader_dispatch, view_entity)).unwrap();
     let outcomes = crate::support::door::run(&server.program_turn(), "Reader", None, "READ", Value::Null).unwrap();
@@ -631,7 +631,7 @@ fn front_schema() -> OrbitalSchema {
 }
 
 fn front_server() -> orbital_core_runtime::embed::EmbeddedServer {
-    let server = orbital_core_runtime::embed::EmbeddedServer::new(front_schema()).unwrap();
+    let server = orbital_core_runtime::embed::EmbeddedServer::new(front_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     server
 }
@@ -670,7 +670,7 @@ fn front_client() -> Arc<RuntimeKernel> {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Client,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector as Arc<dyn EffectDelegate>), ..KernelConfig::default() },
+        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector as Arc<dyn EffectDelegate>), ..KernelConfig::new(crate::support::SCHEDULER) },
     );
     k.register_schema(front_schema()).unwrap();
     k
@@ -741,7 +741,7 @@ fn worker_schema(keyed: bool) -> OrbitalSchema {
 }
 
 fn leg_frames(keyed: bool) -> Vec<String> {
-    let server = orbital_core_runtime::embed::EmbeddedServer::new(worker_schema(keyed)).unwrap();
+    let server = orbital_core_runtime::embed::EmbeddedServer::new(worker_schema(keyed), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     let request: orbital_core_runtime::effects::response::EventRequest = from_json_value(&json!({ "event": "ASK", "targetTrait": "Front", "clientId": "tab",
         "traits": [{ "trait": "Front", "from": "idle", "event": "ASK" }] })).unwrap();
@@ -778,7 +778,7 @@ fn mount_frames(keyed: bool) -> Vec<String> {
         "emits": [{ "event": "FWD", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
         "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
             { "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.note", "opened"], ["emit", "FWD", { "key": "k1" }]] }] } })).unwrap();
-    let server = orbital_core_runtime::embed::EmbeddedServer::new(schema).unwrap();
+    let server = orbital_core_runtime::embed::EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     let request: orbital_core_runtime::effects::response::EventRequest = from_json_value(&json!({ "event": "", "clientId": "tab", "route": "/",
         "mount": [{ "trait": "Front", "event": "INIT" }] })).unwrap();
     let response = match server.start("Main", request).unwrap() {
@@ -912,7 +912,7 @@ fn host_kernel() -> Arc<RuntimeKernel> {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Client,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector as Arc<dyn EffectDelegate>), ..KernelConfig::default() },
+        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector as Arc<dyn EffectDelegate>), ..KernelConfig::new(crate::support::SCHEDULER) },
     );
     k.register_schema(schema).unwrap();
     k
@@ -937,7 +937,7 @@ fn control_a_host_state_with_no_steps_for_a_trait_that_awaits_the_host_is_folded
 // hold (a boot-only trait's completion that stepped this tab's page trait); such a trait is the host's, so it awaits the server.
 #[test]
 fn a_host_dispatch_of_a_trait_the_browser_does_not_hold_folds_as_server_work() {
-    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(front_schema(), "c1").unwrap();
+    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(front_schema(), "c1", crate::support::SCHEDULER).unwrap();
     assert_eq!(
         browser.host_dispatch_mode("MediaStorageHttp"),
         orbital_core_base::dispatch_mode::DispatchMode::PersistedAwaited
@@ -946,7 +946,7 @@ fn a_host_dispatch_of_a_trait_the_browser_does_not_hold_folds_as_server_work() {
 
 #[test]
 fn control_a_host_dispatch_of_a_trait_the_browser_holds_keeps_that_traits_mode() {
-    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(front_schema(), "c1").unwrap();
+    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(front_schema(), "c1", crate::support::SCHEDULER).unwrap();
     assert_eq!(
         browser.host_dispatch_mode("Front"),
         orbital_core_base::dispatch_mode::DispatchMode::HybridClientOnly
@@ -986,7 +986,7 @@ fn twice_scene_answer() -> EventResponse {
     let server = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
+        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::new(crate::support::SCHEDULER) },
     );
     server.register_schema(twice_scene_schema()).unwrap();
     let outcomes = crate::support::door::run(&server.program_turn(), "Model", None, "GO", Value::Null).unwrap();
@@ -998,7 +998,7 @@ fn twin_both_scenes_one_server_answer_carries_reach_the_browsers_client_view_in_
     let answer = twice_scene_answer();
     let scenes: Vec<_> = answer.emitted_events.iter().filter(|e| e.event == "SCENE").collect();
     assert_eq!(scenes.len(), 2, "the server answers both scenes: {answer:?}");
-    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(twice_scene_schema(), "c1").unwrap();
+    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(twice_scene_schema(), "c1", crate::support::SCHEDULER).unwrap();
     browser.apply_server_response(&answer, &std::collections::HashSet::new()).unwrap();
     assert_eq!(browser.get_state("View", None), "shown", "the browser's View ran the loaded scene after the opening one");
 }
@@ -1007,7 +1007,7 @@ fn twin_both_scenes_one_server_answer_carries_reach_the_browsers_client_view_in_
 fn control_one_loaded_scene_shows_the_browsers_client_view() {
     let mut answer = twice_scene_answer();
     answer.emitted_events.retain(|e| e.event != "SCENE" || e.payload.as_ref().and_then(|p| p.get_path("phase")).as_deref().and_then(Value::as_str) == Some("loaded"));
-    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(twice_scene_schema(), "c1").unwrap();
+    let browser = orbital_core_runtime::embed::EmbeddedKernel::new(twice_scene_schema(), "c1", crate::support::SCHEDULER).unwrap();
     browser.apply_server_response(&answer, &std::collections::HashSet::new()).unwrap();
     assert_eq!(browser.get_state("View", None), "shown", "one loaded scene shows the view");
 }

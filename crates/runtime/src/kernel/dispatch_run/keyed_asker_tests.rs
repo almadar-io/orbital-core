@@ -106,7 +106,7 @@ fn kernel_built(answered_from: &str, heard: serde_json::Value, opens: serde_json
     ] }))
     .expect("the schema parses");
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).expect("registered");
     kernel
 }
@@ -198,7 +198,7 @@ fn control_q2_the_row_field_holding_the_user_is_admitted_by_its_predicate() {
         "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Writer" }] }] }] }))
     .expect("the schema parses");
     let store = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).expect("registered");
     let user = from_json_value(&serde_json::json!({ "id": "u1" })).expect("a user");
     kernel.host_turn(Some("tab-1")).bind_test_identity(user);
@@ -221,7 +221,7 @@ fn control_q4_a_session_tick_reads_its_owner() {
     .expect("the schema parses");
     let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
     let now = Arc::clone(&clock);
-    let config = KernelConfig { clock: Some(Arc::new(move || now.load(std::sync::atomic::Ordering::SeqCst) as f64)), ..KernelConfig::default() };
+    let config = KernelConfig { clock: Some(Arc::new(move || now.load(std::sync::atomic::Ordering::SeqCst) as f64)), ..KernelConfig::new(crate::support::SCHEDULER) };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
     kernel.register_schema(schema).expect("registered");
     let user = from_json_value(&serde_json::json!({ "id": "u1" })).expect("a user");

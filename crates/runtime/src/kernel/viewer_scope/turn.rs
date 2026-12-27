@@ -640,7 +640,7 @@ mod tests {
     use std::sync::Arc;
 
     fn kernel() -> Arc<RuntimeKernel> {
-        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default())
+        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config())
     }
 
     // P-058 step 11, one identity: a turn steps in the context it was given, whatever another turn on its thread entered

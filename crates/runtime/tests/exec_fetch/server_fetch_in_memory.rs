@@ -50,7 +50,7 @@ fn rows_listed_by(entity: serde_json::Value, trait_def: serde_json::Value) -> Ve
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         cache.clone() as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(schema).unwrap();
     // Seed AFTER registering: the cache keys its store by the entity's bound `collection`, which
@@ -136,7 +136,7 @@ fn missed_fetch(fetch_cfg: serde_json::Value) -> orbital_core_base::effect_types
                 ] } }] }]
     }))
     .unwrap();
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
     k.register_schema(schema).unwrap();
     let out = door::run(&k.program_turn(), "T", None, "OPEN", Value::Null).unwrap();
     out.iter()
@@ -181,7 +181,7 @@ fn fetched_ids_by(rows: serde_json::Value, fetch_cfg: serde_json::Value, payload
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         cache.clone() as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(schema).unwrap();
     for row in rows.as_array().unwrap() {
@@ -280,7 +280,7 @@ fn persisted_then_fetched(persistence: &str, row: serde_json::Value) -> Vec<Stri
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        { let mut c = orbital_core_runtime::config::KernelConfig::default(); c.runtime_rows_in_kernel = true; c },
+        { let mut c = crate::support::config(); c.runtime_rows_in_kernel = true; c },
     );
     k.register_schema(schema).unwrap();
     door::run(&k.program_turn(), "T", None, "SAVE", Value::Null).unwrap();
@@ -324,7 +324,7 @@ fn fetch_completions_over(store: Arc<dyn EntitySource>, fetch_cfg: serde_json::V
                 "transitions": [{ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["fetch", "Ticket", fetch_cfg]] }] } }] }]
     }))
     .unwrap();
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
     k.register_schema(schema).unwrap();
     store.write("Ticket", "t0", &from_json_value(&json!({ "id": "t0" })).unwrap()).unwrap();
     before_dispatch();
@@ -461,7 +461,7 @@ fn fetch_result(read_policy: serde_json::Value, fetch_cfg: serde_json::Value) ->
     }))
     .unwrap();
     let cache = Arc::new(InMemoryEntityCache::new());
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, crate::support::config());
     k.register_schema(schema).unwrap();
     for row in [json!({ "id": "t1", "score": 1 }), json!({ "id": "t2" })] {
         let id = row["id"].as_str().unwrap().to_string();
@@ -576,7 +576,7 @@ fn an_unsigned_session_fetches_and_resolves_as_the_anonymous_viewer() {
     }))
     .unwrap();
     let cache = Arc::new(InMemoryEntityCache::new());
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, crate::support::config());
     k.register_schema(schema).unwrap();
     for row in [
         json!({ "id": "lesson", "kind": "lesson" }),
@@ -617,7 +617,7 @@ fn read_rows_door(access: serde_json::Value) -> Result<Vec<String>, String> {
         "orbitals": [{ "name": "Main", "entity": entity, "traits": [], "pages": [] }]
     }))
     .unwrap();
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     let store = InMemoryEntityCache::new();
     store.write("tickets", "n1", &from_json_value(&json!({ "id": "n1" })).unwrap()).unwrap();
     let mut progress = server.read_entity_rows("Ticket", Some(&json!({ "id": "u1" }))).map_err(|e| format!("{e:?}"))?;
@@ -674,7 +674,7 @@ fn read_and_fetch(read_policy: serde_json::Value, id: &str) -> Vec<orbital_core_
     }))
     .unwrap();
     let cache = Arc::new(InMemoryEntityCache::new());
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, crate::support::config());
     k.register_schema(schema).unwrap();
     cache.write("Ticket", "t0", &from_json_value::<Value>(&json!({ "id": "t0" })).unwrap()).unwrap();
     let out = door::run(&k.host_turn(Some("s1")), "T", None, "OPEN", Value::Null).unwrap();
@@ -713,7 +713,7 @@ fn searched(q: &str) -> Vec<String> {
     }))
     .unwrap();
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, crate::support::config());
     kernel.register_schema(schema).unwrap();
     crate::support::identity::enable(&kernel, &[]);
     crate::support::identity::sign_in_as(&kernel, "ann", "ann", json!({}));

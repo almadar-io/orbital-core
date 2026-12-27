@@ -73,7 +73,7 @@ fn seeded(kernel_env: RuntimeEnvironment, schema: OrbitalSchema) -> (std::sync::
     let k = RuntimeKernel::new(
         kernel_env,
         cache.clone() as Arc<dyn EntitySource>,
-        KernelConfig::for_environment(kernel_env),
+        KernelConfig::for_environment(kernel_env, crate::support::SCHEDULER),
     );
     k.register_schema(schema).unwrap();
     identity::enable(&k, &[]);
@@ -369,7 +369,7 @@ fn host_requests_with(
     let host_kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(HostAnswered),
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     host_kernel
         .register_schema(schema(extra_fetch, "persistent"))
@@ -529,7 +529,7 @@ fn unordered_queries(declares_created_at: bool) -> Vec<(Option<orbital_core_runt
         }]
     }))
     .unwrap();
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(HostAnswered), KernelConfig::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(HostAnswered), KernelConfig::new(crate::support::SCHEDULER));
     k.register_schema(schema).unwrap();
     let mut capabilities = QueryCapabilities::full();
     capabilities.orderable_fields = orbital_core_runtime::row_query::RowOrderableFields::Listed { fields: vec!["id".to_string()] };

@@ -41,6 +41,8 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) step_accesses: Arc<Vec<super::owners::StepAccess>>,
     /// The traits mounted on a server endpoint and on no client page (EXEC-CONC-10).
     pub(crate) server_endpoint_traits: Arc<HashSet<String>>,
+    /// The keyed traits whose rows are each a process of their own, set at publish.
+    pub(crate) row_process_traits: Arc<HashSet<String>>,
     /// The traits listed on, or embedded by a trait listed on, any protocol endpoint page (EXEC-ENDPOINT-3).
     pub(crate) endpoint_mounted_traits: Arc<HashSet<String>>,
     /// The traits listed on, or embedded by a trait listed on, any page.
@@ -258,6 +260,7 @@ impl ProgramSnapshot {
             visitor_traits: Arc::clone(&self.visitor_traits),
             step_accesses: Arc::clone(&self.step_accesses),
             server_endpoint_traits: Arc::clone(&self.server_endpoint_traits),
+            row_process_traits: Arc::clone(&self.row_process_traits),
             endpoint_mounted_traits: Arc::clone(&self.endpoint_mounted_traits),
             page_listed_traits: Arc::clone(&self.page_listed_traits),
             trait_definitions: Arc::clone(&self.trait_definitions),
@@ -498,7 +501,13 @@ impl RuntimeKernel {
     }
 
     /// Make `next` the registered program, whole.
-    pub(super) fn publish_program(&self, mut next: ProgramSnapshot) {
+    pub(super) fn publish_program(&self, next: ProgramSnapshot) {
+        self.publish_after(next, |_| {});
+    }
+
+    /// [`Self::publish_program`], running `before` on the finished program while no turn can see it: what `before` sends
+    /// is in its owner's mailbox ahead of anything the program lets a turn do.
+    pub(super) fn publish_after(&self, mut next: ProgramSnapshot, before: impl FnOnce(&Arc<ProgramSnapshot>)) {
         if !self.program_ends() {
             next.nav_pages = NavPages(next.nav_pages.0.frozen());
             next.entity_defaults = Arc::new(
@@ -509,6 +518,7 @@ impl RuntimeKernel {
         let (owner_classes, owner_lines) = self.owner_classes_of(&next);
         next.owner_classes = Arc::new(owner_classes);
         next.owner_lines = Arc::new(owner_lines);
+        next.row_process_traits = Arc::new(self.row_process_traits_of(&next));
         next.step_accesses = Arc::new(super::owners::step_accesses_of(&next));
         let mut inbound_events: HashMap<String, Vec<InboundRoute>> = HashMap::new();
         for route in next.schemas.values().flat_map(|schema| orbital_core_base::inbound::inbound_routes_of(schema)) {
@@ -517,20 +527,22 @@ impl RuntimeKernel {
         next.inbound_events = Arc::new(inbound_events);
         next.server_listen_index = Arc::new(super::cascade::server_listen_index_of(&next.server_listens));
         next.facts = Arc::new(LoadFacts::over(&next));
+        let next = Arc::new(next);
+        before(&next);
         self.replace_program(next);
         self.program_memo.forget_plans();
     }
 
     /// Swap `next` into the slot, then mark the snapshot it replaced, so a turn holding that one reads again.
-    fn replace_program(&self, next: ProgramSnapshot) {
-        let replaced = core::mem::replace(&mut *self.registry.program.write(), Arc::new(next));
+    fn replace_program(&self, next: Arc<ProgramSnapshot>) {
+        let replaced = core::mem::replace(&mut *self.registry.program.write(), next);
         replaced.superseded.store(true, core::sync::atomic::Ordering::Release);
     }
 
     /// Take `published` as this kernel's program as it stands: a fork's program is its template's, so what the
     /// registration derived (owner classes, defaults, pages) is shared and nothing is derived again.
     pub(super) fn adopt_program(&self, published: &ProgramSnapshot) {
-        self.replace_program(published.next_with(Arc::clone(&published.facts)));
+        self.replace_program(Arc::new(published.next_with(Arc::clone(&published.facts))));
     }
 }
 
@@ -561,6 +573,7 @@ mod next_copy_tests {
             visitor_traits,
             step_accesses,
             server_endpoint_traits,
+            row_process_traits,
             endpoint_mounted_traits,
             page_listed_traits,
             trait_definitions,
@@ -613,6 +626,7 @@ mod next_copy_tests {
         assert!(Arc::ptr_eq(&visitor_traits, &held.visitor_traits));
         assert!(Arc::ptr_eq(&step_accesses, &held.step_accesses));
         assert!(Arc::ptr_eq(&server_endpoint_traits, &held.server_endpoint_traits));
+        assert!(Arc::ptr_eq(&row_process_traits, &held.row_process_traits));
         assert!(Arc::ptr_eq(&endpoint_mounted_traits, &held.endpoint_mounted_traits));
         assert!(Arc::ptr_eq(&page_listed_traits, &held.page_listed_traits));
         assert!(Arc::ptr_eq(&trait_definitions, &held.trait_definitions));

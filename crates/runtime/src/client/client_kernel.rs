@@ -29,6 +29,36 @@ use orbital_core_base::value::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// Where a dispatch begun as messages leaves what its last one made.
+type BeginSlot = Arc<Mutex<Option<Result<ClientDispatch, String>>>>;
+
+/// Fills its slot once; dropped with its dispatch unfinished, it says so.
+struct BeginLanding(BeginSlot);
+
+impl BeginLanding {
+    fn land(self, ran: Result<ClientDispatch, String>) {
+        *self.0.lock() = Some(ran);
+    }
+}
+
+impl Drop for BeginLanding {
+    fn drop(&mut self) {
+        let mut held = self.0.lock();
+        if held.is_none() {
+            *held = Some(Err("the dispatch was dropped before it ran".to_string()));
+        }
+    }
+}
+
+/// A dispatch posted and not yet taken.
+struct Beginning {
+    slot: BeginSlot,
+    trait_name: String,
+    event: String,
+    op: Option<OpId>,
+    began: Option<u64>,
+}
+
 /// A begun dispatch, frame or mount whose answers are still to fold: open in the embedded kernel's registry until its
 /// job is done, or until it is dropped unsettled.
 struct Flight {
@@ -91,9 +121,11 @@ pub struct ClientKernel {
     trace: Option<ProgramTrace>,
     /// The fold whose run parked, until it lands (EXEC-DIST-7).
     open_fold: Mutex<Option<FoldSlot>>,
+    /// The dispatch whose run parked, until it lands.
+    open_begin: Mutex<Option<BeginSlot>>,
 }
 
-/// A dispatch whose local cascade ran ([`ClientKernel::begin`]) and whose server legs, if any, are still to be posted.
+/// A dispatch whose local cascade ran and whose server legs, if any, are still to be posted.
 #[derive(Debug, Clone)]
 pub struct BegunDispatch {
     trait_name: String,
@@ -269,10 +301,10 @@ impl BegunMount {
 }
 
 impl ClientKernel {
-    fn new(schema: OrbitalSchema, client_id: String, lazy: Option<Arc<dyn crate::LazySource>>, halves: crate::config::ProgramHalves) -> Result<Self, crate::kernel::EntryError> {
+    fn new(schema: OrbitalSchema, client_id: String, lazy: Option<Arc<dyn crate::LazySource>>, halves: crate::config::ProgramHalves, scheduler: crate::config::HostScheduler) -> Result<Self, crate::kernel::EntryError> {
         let lazy = lazy.unwrap_or_else(|| Arc::new(crate::HostReadLazy));
         let trace = schema.trace;
-        let embedded = EmbeddedKernel::with_halves(schema, client_id, Some(lazy), halves)?;
+        let embedded = EmbeddedKernel::with_halves(schema, client_id, Some(lazy), halves, scheduler)?;
         Ok(Self {
             embedded,
             begin_order: Mutex::new(()),
@@ -281,6 +313,7 @@ impl ClientKernel {
             observes_transitions: AtomicBool::new(false),
             trace,
             open_fold: Mutex::new(None),
+            open_begin: Mutex::new(None),
         })
     }
 
@@ -632,24 +665,54 @@ impl ClientKernel {
         jobs::Job::new(Some(base), vec![unit]).under(begun.op)
     }
 
-    /// The local half of a dispatch: the cascade runs in-process and its response is
-    /// ready to paint; nothing is posted. The port posts the server legs.
-    pub fn begin(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event: &str,
-        payload: Value,
-    ) -> Result<BegunDispatch, BridgeError> {
-        let _turn = self.embedded.kernel().program_turn();
-        let _ordered = self.begin_order.lock();
+    /// Post a dispatch as one chain of messages and run what of it can run now; no thread waits on it. The local half is
+    /// taken by [`Self::take_begun`]; nothing is posted to the host here, the port posts the server legs.
+    fn post_begin(&self, trait_name: &str, entity_id: Option<&str>, event: &str, payload: Value) -> Result<Beginning, BridgeError> {
         let op = self.embedded.kernel().root_op();
         let began = self.embedded.kernel().hop_clock();
-        let begun = self.begin_untracked(op, trait_name, entity_id, event, payload, false);
-        self.door(op, "client", began, begun.is_ok(), begun.is_ok().then_some((trait_name, event)));
-        let mut begun = begun?;
-        begun.flight = begun.has_legs().then(|| self.open_flight());
-        Ok(begun)
+        let orbital = match self.owning_orbital(trait_name) {
+            Ok(orbital) => orbital,
+            Err(error) => {
+                self.door(op, "client", began, false, None);
+                return Err(error);
+            }
+        };
+        let slot = BeginSlot::default();
+        let landing = BeginLanding(Arc::clone(&slot));
+        *self.open_begin.lock() = Some(Arc::clone(&slot));
+        let _call = self.embedded.kernel().host_drain();
+        self.embedded.kernel_arc().dispatch_with_server_leg_later(
+            crate::kernel::ClientFire { orbital: &orbital, trait_name, entity_id, event, payload, client_id: Some(self.embedded.client_id()), op },
+            Box::new(move |ran| landing.land(ran.map_err(|e| e.to_string()))),
+        );
+        self.embedded.kernel().settle_host_work();
+        Ok(Beginning { slot, trait_name: trait_name.to_string(), event: event.to_string(), op, began })
+    }
+
+    /// What the dispatch behind `waiting` made, once its last message ran.
+    fn take_begun(&self, waiting: &Beginning) -> Option<Result<BegunDispatch, BridgeError>> {
+        let landed = waiting.slot.lock().take()?;
+        *self.open_begin.lock() = None;
+        let begun = landed.map_err(BridgeError::Server).and_then(|dispatch| {
+            let local = self.local_of(&dispatch);
+            let planned = self.plan(&dispatch)?;
+            Ok(BegunDispatch {
+                trait_name: waiting.trait_name.clone(),
+                event: waiting.event.clone(),
+                local,
+                dispatch,
+                planned,
+                flight: None,
+                op: waiting.op,
+            })
+        });
+        let target = begun.is_ok().then_some((waiting.trait_name.as_str(), waiting.event.as_str()));
+        self.door(waiting.op, "client", waiting.began, begun.is_ok(), target);
+        let _ordered = self.begin_order.lock();
+        Some(begun.map(|mut begun| {
+            begun.flight = begun.has_legs().then(|| self.open_flight());
+            begun
+        }))
     }
 
     /// Every answer of `flight`'s job folded, or it failed.
@@ -962,6 +1025,7 @@ impl ClientKernel {
 
     pub(crate) fn fold_parked(&self) -> bool {
         self.open_fold.lock().as_ref().is_some_and(|slot| slot.lock().is_none())
+            || self.open_begin.lock().as_ref().is_some_and(|slot| slot.lock().is_none())
     }
 
     /// What the fold behind `slot` made, once its run ended.

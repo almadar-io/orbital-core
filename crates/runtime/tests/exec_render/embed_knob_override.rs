@@ -87,7 +87,7 @@ fn search_frame(response: &EventResponse) -> Option<Json> {
 
 #[test]
 fn an_embedded_trait_paints_under_its_own_overridden_knob_and_its_embedder_composes_it_by_reference_on_the_server() {
-    let server = EmbeddedServer::new(schema(false)).unwrap();
+    let server = EmbeddedServer::new(schema(false), crate::support::SCHEDULER).unwrap();
     assert_eq!(catalog_text(&send(&server, "Catalog", "INIT")), Some(json!("plain")));
     send(&server, "Search", "INIT");
     send(&server, "Search", "SEARCH");
@@ -98,7 +98,7 @@ fn an_embedded_trait_paints_under_its_own_overridden_knob_and_its_embedder_compo
 
 #[test]
 fn an_embedded_trait_paints_under_its_own_overridden_knob_on_the_client() {
-    let client = EmbeddedKernel::new(schema_of(false, Some("client")), "c1").unwrap();
+    let client = EmbeddedKernel::new(schema_of(false, Some("client")), "c1", crate::support::SCHEDULER).unwrap();
     assert_eq!(catalog_text(&client_send(&client, "Catalog", "INIT")), Some(json!("plain")));
     client_send(&client, "Search", "INIT");
     client_send(&client, "Search", "SEARCH");
@@ -108,6 +108,6 @@ fn an_embedded_trait_paints_under_its_own_overridden_knob_on_the_client() {
 
 #[test]
 fn control_a_knob_left_true_paints_the_templates_arm() {
-    let server = EmbeddedServer::new(schema(true)).unwrap();
+    let server = EmbeddedServer::new(schema(true), crate::support::SCHEDULER).unwrap();
     assert_eq!(catalog_text(&send(&server, "Catalog", "INIT")), Some(json!("templates")));
 }

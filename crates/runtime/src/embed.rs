@@ -16,7 +16,7 @@ pub mod wire;
 pub use crate::kernel::contract_query::contract_query_without_program;
 pub use server::{
     os_deferring_ops_json, os_stream_ops_json, tab_url_matches,
-    CallOutcomeWire, CompletionRequestWire, CompletionWire, DriveDue, EmbeddedServer, InboundHeld, InboundSettled, tick_request, HeldGpuAsk, HeldGpuCompletion, ServerProgress, ServerRefusal, ServerResolve,
+    CallOutcomeWire, CompletionRequestWire, CompletionWire, DriveDue, EmbeddedServer, InboundAnswered, tick_request, HeldGpuAsk, HeldGpuCompletion, ServerProgress, ServerRefusal, ServerResolve,
 };
 #[cfg(feature = "std")]
 pub use server::os_glob_matches;
@@ -578,8 +578,8 @@ pub fn parse_theme_mode(mode: &str) -> Result<ThemeMode, String> {
 impl EmbeddedKernel {
     /// Register an already-resolved schema (what `orb compile` embeds) in a fresh client kernel
     /// whose delegate is the one `ServerLegCollector`.
-    pub fn new(schema: OrbitalSchema, client_id: impl Into<String>) -> Result<Self, EntryError> {
-        Self::with_lazy_source(schema, client_id, None)
+    pub fn new(schema: OrbitalSchema, client_id: impl Into<String>, scheduler: crate::config::HostScheduler) -> Result<Self, EntryError> {
+        Self::with_lazy_source(schema, client_id, None, scheduler)
     }
 
     /// [`Self::new`] for a program that arrived as `program`: a content hash resolves against `held` (a hash `held` does
@@ -588,19 +588,20 @@ impl EmbeddedKernel {
         program: orbital_core_base::program_ref::ProgramRef,
         held: &orbital_core_base::program_ref::HeldPrograms,
         client_id: impl Into<String>,
+        scheduler: crate::config::HostScheduler,
     ) -> Result<Self, EntryError> {
         let schema = program.resolve(held).map_err(EntryError::Program)?;
-        Self::new((*schema).clone(), client_id)
+        Self::new((*schema).clone(), client_id, scheduler)
     }
 
     /// [`Self::new`] with `lazy` installed before the program registers, so its lazy orbitals stay stubs that load on
     /// first use (EXEC-LOAD-2).
-    pub fn with_lazy_source(schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>) -> Result<Self, EntryError> {
-        Self::with_halves(schema, client_id, lazy, ProgramHalves::Whole)
+    pub fn with_lazy_source(schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>, scheduler: crate::config::HostScheduler) -> Result<Self, EntryError> {
+        Self::with_halves(schema, client_id, lazy, ProgramHalves::Whole, scheduler)
     }
 
     /// [`Self::with_lazy_source`] on a host that states the program's halves (EXEC-TICK-3).
-    pub fn with_halves(mut schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>, halves: ProgramHalves) -> Result<Self, EntryError> {
+    pub fn with_halves(mut schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>, halves: ProgramHalves, scheduler: crate::config::HostScheduler) -> Result<Self, EntryError> {
         if schema.orbitals.is_empty() {
             return Err(EntryError::NoOrbitals);
         }
@@ -612,7 +613,7 @@ impl EmbeddedKernel {
             environment: RuntimeEnvironment::Client,
             delegate: Some(collector as Arc<dyn crate::effects::executor::EffectDelegate>),
             halves,
-            ..KernelConfig::for_role(crate::config::KernelRole::Served)
+            ..KernelConfig::for_role(crate::config::KernelRole::Served, scheduler)
         };
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Client,
@@ -1586,11 +1587,35 @@ impl EmbeddedKernel {
             // Each firing begins an operation of its own.
             let _op = self.kernel.root_op().map(|op| turn.enter_op(op));
             if self.kernel.is_armed_tick(&tick) {
-                match turn.dispatch_armed_tick(&trait_name, &tick) {
-                    Ok(done) if done.is_empty() => {}
+                // An armed event is this browser's own dispatch, so it reads what the frame's earlier ticks wrote.
+                if sealed < outcomes.len() {
+                    let mut own = EventResponse::default();
+                    turn.seal_outcomes(&mut own, &outcomes[sealed..], None, false);
+                    sealed = outcomes.len();
+                    if let Some(delta) = own.frames {
+                        absorb(&mut frames, delta);
+                    }
+                }
+                match turn.dispatch_armed_events(orbital, &trait_name, &tick, Some(&self.client_id)) {
                     Ok(done) => {
-                        outcomes.extend(done);
-                        fired.entry(orbital.to_string()).or_default().push(FiredTick { trait_name: trait_name.to_string(), tick: tick.to_string() });
+                        if !done.is_empty() {
+                            fired.entry(orbital.to_string()).or_default().push(FiredTick { trait_name: trait_name.to_string(), tick: tick.to_string() });
+                        }
+                        for dispatched in done {
+                            let wrapped = dispatched.map_err(|e| e.to_string()).and_then(|dispatch| {
+                                if let Some(delta) = dispatch.response.frames.clone() {
+                                    absorb(&mut frames, delta);
+                                }
+                                wrap(orbital, dispatch)
+                            });
+                            match wrapped {
+                                Ok(dispatch) => {
+                                    dispatch_tick_at.push(outcomes.len());
+                                    dispatches.push((trait_name.to_string(), dispatch));
+                                }
+                                Err(e) => errors.push(format!("tick {trait_name}.{tick}: {e}")),
+                            }
+                        }
                     }
                     Err(e) => errors.push(format!("tick {trait_name}.{tick}: {e}")),
                 }
@@ -2085,7 +2110,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        EmbeddedKernel::new(schema, "c1").unwrap()
+        EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap()
     }
 
     fn fired_at(embedded: &EmbeddedKernel, now_ms: u64) -> Vec<String> {
@@ -2183,7 +2208,7 @@ mod tests {
             "orbitals": [{ "name": "Guest", "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }, "traits": [] }]
         }))
         .unwrap();
-        let embedded = Arc::new(EmbeddedKernel::new(schema, "c1").unwrap());
+        let embedded = Arc::new(EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap());
         let (heard, hearing) = std::sync::mpsc::channel();
         let run = MountRun {
             embedded: Arc::clone(&embedded),
@@ -2218,7 +2243,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        EmbeddedKernel::new(schema, "c1").unwrap()
+        EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap()
     }
 
     #[test]

@@ -26,7 +26,7 @@ fn program(effect: serde_json::Value) -> OrbitalSchema {
 }
 
 fn run(effect: serde_json::Value) -> serde_json::Value {
-    let k = orbital_core_runtime::embed::EmbeddedKernel::new(program(effect), "c1").unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(program(effect), "c1", crate::support::SCHEDULER).unwrap();
     let wire = k.dispatch("Reporter", None, "INIT", Value::Null).unwrap();
     serde_json::to_value(&wire.response).unwrap()
 }

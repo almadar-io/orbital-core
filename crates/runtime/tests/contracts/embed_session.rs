@@ -118,7 +118,7 @@ fn run_script(script: &Value) -> Vec<Value> {
     )))
     .unwrap();
     let halves = orbital_core_runtime::config::ProgramHalves::Split;
-    let kernel = EmbeddedKernel::with_halves(schema, script["clientId"].as_str().unwrap(), None, halves).unwrap();
+    let kernel = EmbeddedKernel::with_halves(schema, script["clientId"].as_str().unwrap(), None, halves, crate::support::SCHEDULER).unwrap();
     let mut session = Session {
         kernel,
         last_error: String::new(),
@@ -176,7 +176,7 @@ fn an_empty_schema_is_refused() {
     let schema: OrbitalSchema =
         from_json_value(&json!({ "name": "Empty", "typeContractVersion": 1, "orbitals": [] })).unwrap();
     assert!(matches!(
-        EmbeddedKernel::new(schema, "c").err(),
+        EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).err(),
         Some(orbital_core_runtime::kernel::EntryError::NoOrbitals)
     ));
 }
@@ -190,7 +190,7 @@ fn get_state_between_mount_and_dispatch_answers_the_initial_state() {
     ))
     .unwrap();
     let halves = orbital_core_runtime::config::ProgramHalves::Split;
-    let kernel = EmbeddedKernel::with_halves(schema, script["clientId"].as_str().unwrap(), None, halves).unwrap();
+    let kernel = EmbeddedKernel::with_halves(schema, script["clientId"].as_str().unwrap(), None, halves, crate::support::SCHEDULER).unwrap();
     assert_eq!(kernel.get_state("TaskCRUD", None), "listing", "control: untouched, before any mount");
     kernel.mount(vec!["TaskCRUD".to_string()]).unwrap();
     assert_eq!(kernel.get_state("TaskCRUD", None), "listing", "after a mount and before a dispatch");

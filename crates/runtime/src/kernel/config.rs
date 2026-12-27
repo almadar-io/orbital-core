@@ -57,6 +57,19 @@ pub struct KernelConfig {
     /// Whether another kernel runs the other half of this program, stated by the host that creates the kernel
     /// (EXEC-TICK-3); the kernel looks it up and never works it out from who asked.
     pub halves: ProgramHalves,
+
+    /// Which threads run this kernel's turns, stated by the host that creates it (EXEC-CONC-2).
+    pub scheduler: HostScheduler,
+}
+
+/// Where a kernel's turns run. A guest follows its opener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostScheduler {
+    /// One lane the host's calling thread drives.
+    CallingThread,
+    /// The process's scheduler threads; the host is woken and takes.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    Threads,
 }
 
 /// How many kernels run a program on its host (EXEC-TICK-3): what decides which kernel's clock fires a tick.
@@ -111,12 +124,15 @@ impl std::fmt::Debug for KernelConfig {
             .field("test_hosts", &self.test_hosts)
             .field("live_reconnect_window_ms", &self.live_reconnect_window_ms)
             .field("halves", &self.halves)
+            .field("scheduler", &self.scheduler)
             .finish()
     }
 }
 
-impl Default for KernelConfig {
-    fn default() -> Self {
+impl KernelConfig {
+    /// A server-environment config running as the command line, its turns on `scheduler`. There is no default: the host
+    /// that makes a kernel states which threads run it (EXEC-CONC-2).
+    pub fn new(scheduler: HostScheduler) -> Self {
         Self {
             environment: RuntimeEnvironment::Server,
             delegate: None,
@@ -130,6 +146,7 @@ impl Default for KernelConfig {
             test_hosts: false,
             live_reconnect_window_ms: 30_000,
             halves: ProgramHalves::default(),
+            scheduler,
         }
     }
 }
@@ -155,11 +172,11 @@ impl KernelRole {
 }
 
 impl KernelConfig {
-    /// The default config running as `role`.
-    pub fn for_role(role: KernelRole) -> Self {
+    /// [`Self::new`] running as `role`.
+    pub fn for_role(role: KernelRole, scheduler: HostScheduler) -> Self {
         Self {
             step_budget: role.step_budget(),
-            ..Self::default()
+            ..Self::new(scheduler)
         }
     }
 
@@ -169,10 +186,10 @@ impl KernelConfig {
     }
 
     /// Create a config for the given environment.
-    pub fn for_environment(environment: RuntimeEnvironment) -> Self {
+    pub fn for_environment(environment: RuntimeEnvironment, scheduler: HostScheduler) -> Self {
         Self {
             environment,
-            ..Default::default()
+            ..Self::new(scheduler)
         }
     }
 }
@@ -183,7 +200,7 @@ mod tests {
 
     #[test]
     fn each_role_yields_its_declared_budget() {
-        assert_eq!(KernelConfig::for_role(KernelRole::Served).step_budget(), SERVED_STEP_BUDGET);
-        assert_eq!(KernelConfig::for_role(KernelRole::CommandLine).step_budget(), COMMAND_LINE_STEP_BUDGET);
+        assert_eq!(KernelConfig::for_role(KernelRole::Served, crate::support::SCHEDULER).step_budget(), SERVED_STEP_BUDGET);
+        assert_eq!(KernelConfig::for_role(KernelRole::CommandLine, crate::support::SCHEDULER).step_budget(), COMMAND_LINE_STEP_BUDGET);
     }
 }

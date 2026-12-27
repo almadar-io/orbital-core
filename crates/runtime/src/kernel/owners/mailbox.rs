@@ -250,7 +250,11 @@ impl OwnerMessage {
 
     /// Whether running this message records an entry: the kernel's own rest of a recorded one does not, a replay makes its own.
     pub(super) fn records(&self) -> bool {
-        !matches!(self, OwnerMessage::Answer { .. } | OwnerMessage::Driver(_) | OwnerMessage::CallEnded | OwnerMessage::HostRun { kind: MessageKind::Resume, .. } | OwnerMessage::EndSession { if_quiet: true, .. })
+        !matches!(self, OwnerMessage::Answer { .. } | OwnerMessage::Driver(_) | OwnerMessage::CallEnded | OwnerMessage::HostRun { kind: MessageKind::Resume | MessageKind::Judgement, .. } | OwnerMessage::EndSession { if_quiet: true, .. })
+    }
+
+    pub(super) fn judges(&self) -> bool {
+        matches!(self, OwnerMessage::HostRun { kind: MessageKind::Judgement, .. })
     }
 
     /// Whether this only asks its session to look whether it is quiet: nothing is ended until the session decides so.
@@ -365,6 +369,9 @@ pub(crate) enum MessageKind {
     /// A [`MessageKind::HostRun`] that is a queued start ([`RuntimeKernel::host_run_or_post`]): what it posts to its own
     /// process is the rest of it, so it runs before the next start opens (EXEC-CONC-2).
     QueuedStart,
+    /// The kernel's judgement of the frames a process's record holds for a newly loaded trait: admitted whatever the
+    /// process is parked on or held by, run before its other mail, unrecorded.
+    Judgement,
     Other,
 }
 
@@ -1244,6 +1251,30 @@ impl OwnerPool {
         let put_ns = if self.trace.hops_on() { super::hop::now_ns() } else { 0 };
         proc.put(message, how, owed, put_ns);
         !std::mem::replace(&mut proc.queued, true)
+    }
+
+    /// The judgements waiting in `id`'s mailbox, taken out for the turn of `id` that is about to step.
+    pub(crate) fn take_judgements(&self, id: &ProcessId) -> Vec<HostWork> {
+        let taken: Vec<Queued> = self
+            .procs
+            .with(id, |proc| {
+                let mut taken = Vec::new();
+                loop {
+                    let at = proc.messages().position(OwnerMessage::judges);
+                    let Some(at) = at else { break };
+                    taken.extend(proc.take(at));
+                }
+                taken
+            })
+            .unwrap_or_default();
+        let mut works = Vec::new();
+        for Queued { message, owed, .. } in taken {
+            self.let_go(owed);
+            if let OwnerMessage::HostRun { work, .. } = message {
+                works.push(work);
+            }
+        }
+        works
     }
 
     /// Take the first event delivery out of `id`'s mailbox: its event and payload. An event named in `except` is skipped and stays. Calls, resumes and the rest stay.

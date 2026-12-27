@@ -1,8 +1,8 @@
 error[E0603]: module `scheduler` is private
  --> tests/compile_fail/cases/run_queue_outside_the_scheduler.rs
   |
-  | use orbital_core_runtime::kernel::scheduler::here::HereQueue;
-  |                                   ^^^^^^^^^  ---- module `here` is not publicly re-exported
+  | use orbital_core_runtime::kernel::scheduler::driven::DrivenLane;
+  |                                   ^^^^^^^^^  ------ module `driven` is not publicly re-exported
   |                                   |
   |                                   private module
   |

@@ -59,7 +59,7 @@ fn run(
     request: EventRequest,
     host: impl FnMut(&IoRequest) -> IoAnswer,
 ) -> (EventResponse, Vec<IoRequest>) {
-    run_on(EmbeddedServer::new(schema(effect)).unwrap(), request, host)
+    run_on(EmbeddedServer::new(schema(effect), crate::support::SCHEDULER).unwrap(), request, host)
 }
 
 /// [`run`] on a server whose check at load only reports: for a fixture whose run-time refusal is the subject.
@@ -69,13 +69,13 @@ fn run_reported(
     host: impl FnMut(&IoRequest) -> IoAnswer,
 ) -> (EventResponse, Vec<IoRequest>) {
     let report = orbital_core_runtime::config::LoadCheck::Report;
-    run_on(EmbeddedServer::with_load_check(schema(effect), report).unwrap(), request, host)
+    run_on(EmbeddedServer::with_load_check(schema(effect), report, orbital_core_runtime::config::HostScheduler::CallingThread).unwrap(), request, host)
 }
 
 /// The `ORB_LOAD_*` codes a default (Enforce) server refuses `program` with at load.
 fn load_refusal(program: OrbitalSchema) -> Vec<String> {
     use orbital_core_runtime::kernel::{EntryError, KernelError};
-    match EmbeddedServer::new(program) {
+    match EmbeddedServer::new(program, crate::support::SCHEDULER) {
         Err(EntryError::Register(KernelError::LoadRefused(refusal))) => refusal.findings.into_iter().map(|finding| finding.code).collect(),
         Err(other) => panic!("expected a load refusal, got {other}"),
         Ok(_) => panic!("expected a load refusal, the program registered"),
@@ -651,7 +651,7 @@ mod credential_admin_effects {
     const FULL_VALUE: &str = "abcdefgh6789";
 
     fn listed_with(answer_tails: impl Fn(&IoRequest) -> IoAnswer) -> (Json, Vec<IoRequest>) {
-        let server = EmbeddedServer::new(declaring()).unwrap();
+        let server = EmbeddedServer::new(declaring(), crate::support::SCHEDULER).unwrap();
         let (response, seen) = run_on(server, go(signed_in()), |request| match request {
             IoRequest::CredentialStoreList => IoAnswer::CredentialStoreList(Ok(Some(listing()))),
             IoRequest::CredentialEnvTails { .. } => answer_tails(request),
@@ -737,7 +737,7 @@ mod credential_admin_effects {
     #[test]
     fn a_raw_credential_operator_needs_the_declared_admin_grant() {
         let ungranted = |grants: Json| {
-            let server = EmbeddedServer::new(schema_with(json!(["credential-list", {}, routes()]), grants)).unwrap();
+            let server = EmbeddedServer::new(schema_with(json!(["credential-list", {}, routes()]), grants), crate::support::SCHEDULER).unwrap();
             run_on(server, go(signed_in()), store)
         };
         for grants in [json!({}), json!({ "stdio": ["out"] })] {
@@ -808,7 +808,7 @@ mod credential_admin_effects {
         ] {
         let schema = schema_for(call.clone());
         let go = |salt: Option<&'static str>| {
-            let server = EmbeddedServer::new(schema.clone()).unwrap();
+            let server = EmbeddedServer::new(schema.clone(), crate::support::SCHEDULER).unwrap();
             let mut seen = Vec::new();
             let mut progress = server.start("Keys", go(None)).unwrap();
             let response = loop {
@@ -959,7 +959,7 @@ mod os_effects {
     fn fetch_server(effect: Json, egress: Json) -> EmbeddedServer {
         let mut schema = serde_json::to_value(schema_with(effect, json!({}))).unwrap();
         schema["egress"] = egress;
-        EmbeddedServer::new(from_json_value(&schema).unwrap()).unwrap()
+        EmbeddedServer::new(from_json_value(&schema).unwrap(), crate::support::SCHEDULER).unwrap()
     }
 
     fn fetch(url: &str) -> Json {
@@ -1108,7 +1108,7 @@ mod os_effects {
 
     fn ffi_server() -> EmbeddedServer {
         let grants = json!({ "ffi": [{ "library": MATH, "symbol": "cos", "signature": "(f64) -> f64" }] });
-        EmbeddedServer::new(schema_with(json!(["ffi/call", MATH, "cos", "@payload.args", routes()]), grants)).unwrap()
+        EmbeddedServer::new(schema_with(json!(["ffi/call", MATH, "cos", "@payload.args", routes()]), grants), crate::support::SCHEDULER).unwrap()
     }
 
     fn ffi_go(args: Json) -> EventRequest {
@@ -1130,7 +1130,7 @@ mod os_effects {
     #[test]
     fn an_ffi_call_to_a_symbol_the_program_does_not_grant_is_denied_without_asking_the_host() {
         let grants = json!({ "ffi": [{ "library": MATH, "symbol": "sin", "signature": "(f64) -> f64" }] });
-        let server = EmbeddedServer::new(schema_with(json!(["ffi/call", MATH, "cos", "@payload.args", routes()]), grants)).unwrap();
+        let server = EmbeddedServer::new(schema_with(json!(["ffi/call", MATH, "cos", "@payload.args", routes()]), grants), crate::support::SCHEDULER).unwrap();
         let (response, seen) = run_on(server, ffi_go(json!([0.0])), |request| panic!("an ungranted call must not reach the host, asked {request:?}"));
         assert!(seen.is_empty());
         assert_eq!(payload_of(&response, "BAD")["kind"], json!("denied"));
@@ -1460,7 +1460,7 @@ mod os_deferred {
     /// G-ORBITAL-CORE-327: a keyed ask names the trait and row of the step that made it, so a step and its replay key it alike.
     #[test]
     fn a_keyed_os_ask_carries_the_step_site_of_the_step_that_made_it() {
-        let server = EmbeddedServer::new(schema(keyed_wait())).unwrap();
+        let server = EmbeddedServer::new(schema(keyed_wait()), crate::support::SCHEDULER).unwrap();
         support::mount_session(&server, "Main", "tab");
         let request = EventRequest { client_id: Some("tab".to_string()), ..go(None) };
         let (_, seen) = run_on(server, request, |_| IoAnswer::ServiceDeferred);
@@ -1495,7 +1495,7 @@ mod os_deferred {
 
     /// The keyed wait's ask as the wire hands it out (the JSON path every wasm and napi host takes), answered deferred.
     fn deferred_on_the_wire(request: EventRequest) -> (EmbeddedServer, Json, String) {
-        let server = EmbeddedServer::new(schema(keyed_wait())).unwrap();
+        let server = EmbeddedServer::new(schema(keyed_wait()), crate::support::SCHEDULER).unwrap();
         if request.client_id.as_deref() == Some(VIEWER_SESSION) {
             support::identity::enable(server.kernel(), &["role"]);
             support::identity::sign_in_server(&server, VIEWER_SESSION, "u1", json!({ "role": "member" }));
@@ -1548,7 +1548,7 @@ mod os_deferred {
 
     #[test]
     fn an_unkeyed_wait_answered_deferred_is_a_refused_resume_not_a_silent_success() {
-        let server = EmbeddedServer::new(schema(json!(["os/wait", 7, routes()]))).unwrap();
+        let server = EmbeddedServer::new(schema(json!(["os/wait", 7, routes()])), crate::support::SCHEDULER).unwrap();
         let mut progress = server.start("Main", go(None)).unwrap();
         loop {
             let ServerProgress::Await { flight, requests } = progress else { panic!("the wait never asked") };
@@ -1700,7 +1700,7 @@ mod os_completion {
 
     fn wired_granted(schema: OrbitalSchema, grants: OsGrants) -> Wired {
         let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::new(crate::support::SCHEDULER));
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(OsHandles::default());
         let grants = Arc::new(grants);
@@ -1748,7 +1748,7 @@ mod os_completion {
         }))
         .unwrap();
         let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::new(crate::support::SCHEDULER));
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(OsHandles::default());
         let grants = Arc::new(OsGrants { env: vec!["HOME".to_string()], ..OsGrants::default() });
@@ -2266,7 +2266,7 @@ mod os_twin {
         let rest = ["os/wait", "os/stdin-read", "os/send", "os/recv", "os/recvfrom", "os/irq-wait", "ffi/call", "gpu/device-open", "gpu/submit"];
         assert_eq!(names, finite_fs.iter().chain(rest.iter()).copied().collect::<Vec<_>>());
         assert!(!names.iter().any(|n| n == "os/cwd"), "control: os/cwd answers inline");
-        let server = EmbeddedServer::new(schema(json!(["os/wait", 7, { "key": "k", "emit": { "success": "OK" } }]))).unwrap();
+        let server = EmbeddedServer::new(schema(json!(["os/wait", 7, { "key": "k", "emit": { "success": "OK" } }])), crate::support::SCHEDULER).unwrap();
         let made = |site: &Json, outcome: Json| -> Json {
             from_json_str(&server.completion_request_json(&json!({ "kind": "os", "site": site, "key": "k", "outcome": outcome }).to_string()).unwrap()).unwrap()
         };
@@ -2702,7 +2702,7 @@ mod access_check_effects {
     }
 
     fn policed(effect: Json) -> EmbeddedServer {
-        EmbeddedServer::new(policed_program(effect)).unwrap()
+        EmbeddedServer::new(policed_program(effect), crate::support::SCHEDULER).unwrap()
     }
 
     fn policed_program(effect: Json) -> OrbitalSchema {
@@ -2751,7 +2751,7 @@ mod access_check_effects {
         let mut program = serde_json::to_value(policed_program(check("Note", "read", owner, json!({ "id": "u1" })))).unwrap();
         program["orbitals"][0]["entity"]["read_policy"] =
             json!(["if", ["=", ["object/get", "@entity", "ownerId"], "odd"], ["object/get", "@entity", "ownerId"], false]);
-        let server = EmbeddedServer::with_load_check(from_json_value(&program).unwrap(), orbital_core_runtime::config::LoadCheck::Report).unwrap();
+        let server = EmbeddedServer::with_load_check(from_json_value(&program).unwrap(), orbital_core_runtime::config::LoadCheck::Report, orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
         run_on(server, go(None), |request| panic!("an access check asks the host nothing, asked {request:?}")).0
     }
 
@@ -2789,7 +2789,7 @@ mod access_check_effects {
                 "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" },
                     { "name": "member", "type": "relation", "relation": { "entity": "Person", "cardinality": "one" } }] }
         ]);
-        let server = EmbeddedServer::with_load_check(from_json_value(&program).unwrap(), orbital_core_runtime::config::LoadCheck::Report).unwrap();
+        let server = EmbeddedServer::with_load_check(from_json_value(&program).unwrap(), orbital_core_runtime::config::LoadCheck::Report, orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
         run_on(server, go(None), |request| {
             let rows = memberships.map(|()| {
                 vec![std::sync::Arc::new(from_json_value::<Value>(&json!({ "id": "m1", "channel": "c1", "member": "u1" })).unwrap())]
@@ -2857,7 +2857,7 @@ mod access_check_effects {
         let mut program = serde_json::to_value(policed_program(check("Note", "create", "odd", json!({ "id": "u1" })))).unwrap();
         program["orbitals"][0]["entity"]["create_policy"] =
             json!(["if", ["=", ["object/get", "@entity", "ownerId"], "odd"], ["object/get", "@entity", "ownerId"], false]);
-        let server = EmbeddedServer::with_load_check(from_json_value(&program).unwrap(), orbital_core_runtime::config::LoadCheck::Report).unwrap();
+        let server = EmbeddedServer::with_load_check(from_json_value(&program).unwrap(), orbital_core_runtime::config::LoadCheck::Report, orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
         let failed = run_on(server, go(None), |request| panic!("an access check asks the host nothing, asked {request:?}")).0;
         let error = payload_of(&failed, "BAD");
         assert!(error["error"].as_str().is_some_and(|e| e.contains("could not be evaluated")), "{error}");
@@ -2886,7 +2886,7 @@ mod access_check_effects {
         // Report: the subject is the run-time refusal of a request the load check refuses by default.
         let verdict = |effect: Json, user: Option<Json>| {
             assert_eq!(load_refusal(policed_program(effect.clone())), ["ORB_LOAD_OPTION_SHAPE"], "{effect}");
-            let server = EmbeddedServer::with_load_check(policed_program(effect), orbital_core_runtime::config::LoadCheck::Report).unwrap();
+            let server = EmbeddedServer::with_load_check(policed_program(effect), orbital_core_runtime::config::LoadCheck::Report, orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
             run_on(server, go(user), |request| panic!("an access check asks the host nothing, asked {request:?}"))
         };
         let (bad_action, _) = verdict(check("Note", "upsert", "u1", json!({ "id": "u1" })), None);
@@ -2922,7 +2922,7 @@ mod access_check_effects {
         let run_check = |effect: Json| {
             let mut program = program.clone();
             program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"] = json!([effect]);
-            run_on(EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap(), go(None), |request| panic!("asked {request:?}")).0
+            run_on(EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap(), go(None), |request| panic!("asked {request:?}")).0
         };
         assert_eq!(payload_of(&run_check(check("Open", "create", "u9", Json::Null)), "OK"), json!({ "allowed": false }));
         assert_eq!(payload_of(&run_check(check("Form", "create", "u9", Json::Null)), "OK"), json!({ "allowed": true }));
@@ -2949,7 +2949,7 @@ mod access_check_effects {
             from_json_value::<OrbitalSchema>(&program).unwrap()
         };
         let ask = |boot: bool, user: Option<Json>| {
-            run_on(EmbeddedServer::new(program(boot)).unwrap(), go(user), |request| panic!("asked {request:?}")).0
+            run_on(EmbeddedServer::new(program(boot), crate::support::SCHEDULER).unwrap(), go(user), |request| panic!("asked {request:?}")).0
         };
         let viewer = ask(false, signed_in());
         assert_eq!(payload_of(&viewer, "OK"), json!({ "allowed": false }), "a viewer's step is refused an @create server entity");
@@ -3016,7 +3016,7 @@ mod os_grants_per_orbital {
 
     fn state_of(schema: OrbitalSchema, trait_name: &str) -> String {
         let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::new(crate::support::SCHEDULER));
         kernel.register_schema(schema).unwrap();
         let host = NativeHost::new(
             store,
@@ -3157,7 +3157,7 @@ mod mem_effects {
             }]
         }))
         .unwrap();
-        EmbeddedServer::new(schema).unwrap()
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     #[derive(Debug)]
@@ -3585,7 +3585,7 @@ mod kernel_effects {
             }]
         }))
         .unwrap();
-        let server = EmbeddedServer::new(schema).unwrap();
+        let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
         support::mount_session(&server, "Main", SESSION);
         server
     }
@@ -4216,7 +4216,7 @@ mod gpu_effects {
             }]
         }))
         .unwrap();
-        EmbeddedServer::new(schema).unwrap()
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     fn grants(max: u64, kinds: &[&str]) -> Json {
@@ -4896,7 +4896,7 @@ mod gpu_effects {
     }
 
     fn client_with(grants: Json) -> orbital_core_runtime::embed::EmbeddedKernel {
-        orbital_core_runtime::embed::EmbeddedKernel::new(client_schema(grants), "c1").unwrap()
+        orbital_core_runtime::embed::EmbeddedKernel::new(client_schema(grants), "c1", crate::support::SCHEDULER).unwrap()
     }
 
     fn client_schema(grants: Json) -> OrbitalSchema {
@@ -4928,7 +4928,7 @@ mod gpu_effects {
     #[test]
     fn a_ported_client_dispatches_a_held_completion_as_an_input() {
         use orbital_core_runtime::client::{ClientIn, ClientOut, ClientPort, LegAnswer};
-        let port = ClientPort::new(client_schema(grants(1 << 20, &["open"])), "c1").unwrap();
+        let port = ClientPort::new(client_schema(grants(1 << 20, &["open"])), "c1", crate::support::SCHEDULER).unwrap();
         let embedded = port.kernel().embedded();
         embedded.hold_gpu();
         port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
@@ -5035,7 +5035,7 @@ mod gpu_effects {
             }]
         }))
         .unwrap();
-        let client = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap();
+        let client = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap();
         client.hold_gpu();
         client.dispatch("Host", None, "OPEN", j(json!({}))).unwrap();
         for answer in [device_answer(), record(vec![("buffer", Value::Int(2))])] {
@@ -5150,7 +5150,7 @@ fn a_config_env_value_resolves_from_the_hosts_env_and_an_unset_name_refuses_the_
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         kernel.set_os_anchors(OsAnchors { env: EnvSnapshot::from_pairs(env.iter().map(|(k, v)| (k.to_string(), v.to_string()))), ..OsAnchors::default() });
         kernel
@@ -5192,7 +5192,7 @@ fn a_config_env_value_read_in_a_trait_body_carries_the_resolved_string() {
         }]
     }))
     .unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.set_os_anchors(OsAnchors { env: EnvSnapshot::from_pairs([("S3_DATA_DIR".to_string(), "/data".to_string())]), ..OsAnchors::default() });
     kernel.register_schema(program).expect("a set variable opens");
     let registered = kernel.registered_schema("App").expect("registered");

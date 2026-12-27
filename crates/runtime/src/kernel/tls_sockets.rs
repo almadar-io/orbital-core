@@ -1187,7 +1187,7 @@ mod tests {
 
     #[test]
     fn handshake_of_refuses_a_short_argument_list() {
-        let server = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("server");
+        let server = EmbeddedServer::new(schema_chain(vec![], grants(), vec![]), crate::support::SCHEDULER).expect("server");
         let args = [Value::string("localhost".to_string()), Value::Number(443.0)];
         for given in 0..=args.len() {
             let refused = server.kernel().handshake_of(OsOp::TcpConnect, &args[..given], Some("Main")).err();
@@ -1197,7 +1197,7 @@ mod tests {
 
     #[test]
     fn control_handshake_of_reads_a_well_formed_argument_list() {
-        let server = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("server");
+        let server = EmbeddedServer::new(schema_chain(vec![], grants(), vec![]), crate::support::SCHEDULER).expect("server");
         let args = [
             Value::string("localhost".to_string()),
             Value::Number(443.0),
@@ -1494,7 +1494,7 @@ mod tests {
     #[test]
     fn a_tls_connect_send_recv_and_close_carry_plaintext_to_the_program_and_only_ciphertext_to_the_host(
     ) {
-        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], grants()))
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], grants()), crate::support::SCHEDULER)
             .expect("server");
         let mut wire = Wire::new(7);
         let response = run(&server, &mut wire);
@@ -1536,7 +1536,7 @@ mod tests {
             { "bytes": codec::base64_encode(b"AUTH "), "credential": "REDIS_PASSWORD" },
             { "bytes": codec::base64_encode(b"\r\n"), "credential": "" }
         ]);
-        let server = EmbeddedServer::new(segment_schema(segments)).expect("server");
+        let server = EmbeddedServer::new(segment_schema(segments), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         wire.secrets.push(("REDIS_PASSWORD".to_string(), "hunter2-pass".to_string()));
         let response = run(&server, &mut wire);
@@ -1554,7 +1554,7 @@ mod tests {
         let segments = json!([
             { "bytes": codec::base64_encode(b"AUTH "), "credential": "TOKEN", "scope": "user" }
         ]);
-        let server = EmbeddedServer::new(segment_schema(segments)).expect("server");
+        let server = EmbeddedServer::new(segment_schema(segments), crate::support::SCHEDULER).expect("server");
         for viewer in ["alice", "bob"] {
             let mut wire = Wire::new(7);
             wire.secrets.push((format!("TOKEN@{viewer}"), format!("tok-{viewer}")));
@@ -1580,7 +1580,7 @@ mod tests {
     #[test]
     fn control_a_tls_send_of_a_credential_nobody_holds_fails_before_any_application_byte() {
         let segments = json!([{ "bytes": codec::base64_encode(b"AUTH "), "credential": "MISSING" }]);
-        let server = EmbeddedServer::new(segment_schema(segments)).expect("server");
+        let server = EmbeddedServer::new(segment_schema(segments), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         let response = run(&server, &mut wire);
         let bad = payload(&response, "BAD").expect("the send failed");
@@ -1592,7 +1592,7 @@ mod tests {
 
     #[test]
     fn control_a_tls_send_of_plain_bytes_asks_no_credential() {
-        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], grants())).expect("server");
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], grants()), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         let _ = run(&server, &mut wire);
         assert!(wire.asked.is_empty());
@@ -1601,7 +1601,7 @@ mod tests {
     #[test]
     fn a_plain_socket_is_untouched_and_the_host_sees_the_plaintext() {
         let plain = json!(["os/tcp-connect", "localhost", 443, routes("CONNECTED")]);
-        let server = EmbeddedServer::new(schema(vec![plain], grants())).expect("server");
+        let server = EmbeddedServer::new(schema(vec![plain], grants()), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         let _ = run(&server, &mut wire);
         assert!(
@@ -1614,7 +1614,7 @@ mod tests {
     fn the_same_seed_and_clock_replay_byte_identical_wire_bytes_and_another_seed_does_not() {
         let sent = |seed| {
             let server =
-                EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], grants()))
+                EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], grants()), crate::support::SCHEDULER)
                     .expect("server");
             let mut wire = Wire::new(seed);
             let _ = run(&server, &mut wire);
@@ -1633,7 +1633,7 @@ mod tests {
         let server = EmbeddedServer::new(schema(
             vec![connect_tls(true, "elsewhere.example")],
             grants(),
-        ))
+        ), crate::support::SCHEDULER)
         .expect("server");
         let mut wire = Wire::new(7);
         let response = run(&server, &mut wire);
@@ -1659,7 +1659,7 @@ mod tests {
 
     #[test]
     fn a_server_name_an_env_anchored_grant_names_connects_exactly_when_the_plain_connect_is_allowed() {
-        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], env_grants())).expect("server");
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], env_grants()), crate::support::SCHEDULER).expect("server");
         anchor_peer(&server, "localhost");
         assert!(server.os_allows_json(&connect_need("localhost"), Some("Main")).unwrap(), "the plain connect is allowed");
         let mut wire = Wire::new(7);
@@ -1671,7 +1671,7 @@ mod tests {
 
     #[test]
     fn a_server_name_the_resolved_grants_do_not_name_is_refused_as_the_plain_connect_is() {
-        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "elsewhere.example")], env_grants())).expect("server");
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "elsewhere.example")], env_grants()), crate::support::SCHEDULER).expect("server");
         anchor_peer(&server, "localhost");
         assert!(!server.os_allows_json(&connect_need("elsewhere.example"), Some("Main")).unwrap(), "the plain connect is refused");
         let mut wire = Wire::new(7);
@@ -1685,7 +1685,7 @@ mod tests {
 
     #[test]
     fn edge_an_env_anchored_grant_the_host_never_placed_names_no_server() {
-        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], env_grants())).expect("server");
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], env_grants()), crate::support::SCHEDULER).expect("server");
         assert!(!server.os_allows_json(&connect_need("localhost"), Some("Main")).unwrap(), "the plain connect is refused");
         let mut wire = Wire::new(7);
         let response = run(&server, &mut wire);
@@ -1695,7 +1695,7 @@ mod tests {
 
     #[test]
     fn control_anchors_never_widen_a_literal_grant() {
-        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "elsewhere.example")], grants())).expect("server");
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "elsewhere.example")], grants()), crate::support::SCHEDULER).expect("server");
         anchor_peer(&server, "elsewhere.example");
         assert!(!server.os_allows_json(&connect_need("elsewhere.example"), Some("Main")).unwrap());
         let mut wire = Wire::new(7);
@@ -1706,7 +1706,7 @@ mod tests {
 
     #[test]
     fn a_certificate_the_roots_do_not_vouch_for_answers_kind_tls_and_closes_the_socket() {
-        let server = EmbeddedServer::new(schema(vec![connect_tls(false, "localhost")], grants()))
+        let server = EmbeddedServer::new(schema(vec![connect_tls(false, "localhost")], grants()), crate::support::SCHEDULER)
             .expect("server");
         let mut wire = Wire::new(7);
         let response = run(&server, &mut wire);
@@ -1728,7 +1728,7 @@ mod tests {
             json!(["os/tcp-connect", "localhost", 443]),
             json!(["os/tls-upgrade", 5, { "serverName": "localhost", "ca": pem() }, routes("CONNECTED")]),
         ];
-        let server = EmbeddedServer::new(schema(go, grants())).expect("server");
+        let server = EmbeddedServer::new(schema(go, grants()), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         let response = run(&server, &mut wire);
         assert_eq!(
@@ -1753,10 +1753,10 @@ mod tests {
                 tls,
                 routes("CONNECTED")
             ])];
-            let by_default = EmbeddedServer::new(schema(go.clone(), grants())).err().map(|error| format!("{error:?}"));
+            let by_default = EmbeddedServer::new(schema(go.clone(), grants()), crate::support::SCHEDULER).err().map(|error| format!("{error:?}"));
             assert_eq!(by_default.as_ref().is_some_and(|error| error.contains("ORB_LOAD_OPTION_SHAPE")), refused_at_load, "{tls}: {by_default:?}");
             // Report: the subject is the run-time refusal of a bad TLS argument, literal or computed.
-            let server = EmbeddedServer::with_load_check(schema(go, grants()), crate::config::LoadCheck::Report).expect("server");
+            let server = EmbeddedServer::with_load_check(schema(go, grants()), crate::config::LoadCheck::Report, crate::config::HostScheduler::CallingThread).expect("server");
             let mut wire = Wire::new(7);
             let response = run(&server, &mut wire);
             assert_eq!(
@@ -1774,7 +1774,7 @@ mod tests {
             vec![connect_tls(true, "localhost")],
             grants(),
             keyed,
-        ))
+        ), crate::support::SCHEDULER)
         .expect("server");
         let mut wire = Wire::new(7);
         in_session(&mut wire, Some("ana"));
@@ -1831,7 +1831,7 @@ mod tests {
             vec![connect_tls(true, "localhost")],
             grants(),
             keyed,
-        ))
+        ), crate::support::SCHEDULER)
         .expect("server");
         let mut wire = Wire::new(7);
         in_session(&mut wire, Some("ana"));
@@ -1914,7 +1914,7 @@ mod tests {
             vec![connect_tls(true, "localhost")],
             grants(),
             chain,
-        ))
+        ), crate::support::SCHEDULER)
         .expect("server");
         let mut wire = Wire::new(7);
         in_session(&mut wire, Some("ana"));
@@ -1979,7 +1979,7 @@ mod tests {
             vec![connect_tls(true, "localhost")],
             grants(),
             chain,
-        ))
+        ), crate::support::SCHEDULER)
         .expect("server");
         let mut wire = Wire::new(7);
         in_session(&mut wire, Some("ana"));
@@ -2039,7 +2039,7 @@ mod tests {
                 routes("CONNECTED")
             ])];
             let server =
-                EmbeddedServer::new(schema_chain(go, grants(), vec![("CONNECTED", vec![])]))
+                EmbeddedServer::new(schema_chain(go, grants(), vec![("CONNECTED", vec![])]), crate::support::SCHEDULER)
                     .expect("server");
             let mut wire = Wire::new(7);
             let response = run(&server, &mut wire);
@@ -2067,7 +2067,7 @@ mod tests {
             json!(["os/tls-upgrade", 5, { "serverName": "localhost", "ca": pem(), "alpn": ["http/1.1"] }, routes("CONNECTED")]),
         ];
         let server =
-            EmbeddedServer::new(schema_chain(upgrade, grants(), vec![("CONNECTED", vec![])]))
+            EmbeddedServer::new(schema_chain(upgrade, grants(), vec![("CONNECTED", vec![])]), crate::support::SCHEDULER)
                 .expect("server");
         let response = run(&server, &mut Wire::new(7));
         assert_eq!(
@@ -2094,7 +2094,7 @@ mod tests {
             vec![connect_tls(true, "localhost")],
             grants(),
             chain,
-        ))
+        ), crate::support::SCHEDULER)
         .expect("server");
         let mut wire = Wire::new(7);
         let response = run(&server, &mut wire);
@@ -2145,7 +2145,7 @@ mod tests {
     fn a_long_download_keeps_one_session_and_delivers_every_byte_in_order() {
         let body: Vec<u8> = (0..65536u32).map(|i| (i % 251) as u8).collect();
         let recvs = 16;
-        let server = EmbeddedServer::new(streaming_schema(recvs)).expect("server");
+        let server = EmbeddedServer::new(streaming_schema(recvs), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         wire.server = FakeServer::new(9).answering(body.clone());
         let response = run(&server, &mut wire);
@@ -2163,7 +2163,7 @@ mod tests {
             vec![connect_tls(true, "localhost")],
             grants(),
             keyed,
-        ))
+        ), crate::support::SCHEDULER)
         .expect("server");
         let mut wire = Wire::new(7);
         wire.server = FakeServer::new(9).answering(body.clone());
@@ -2248,7 +2248,7 @@ mod tests {
 
     #[test]
     fn two_owners_on_one_tls_socket_at_once_are_refused_naming_both() {
-        let server = EmbeddedServer::new(two_owner_schema()).expect("server");
+        let server = EmbeddedServer::new(two_owner_schema(), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         in_session(&mut wire, Some("ana"));
         wire.defer_recv = true;
@@ -2288,7 +2288,7 @@ mod tests {
             ("SENT", vec![]),
             ("CLOSE", vec![json!(["os/close", 5, routes("CLOSED")])]),
         ];
-        let server = EmbeddedServer::new(schema_chain(vec![connect_tls(true, "localhost")], grants(), chain)).expect("server");
+        let server = EmbeddedServer::new(schema_chain(vec![connect_tls(true, "localhost")], grants(), chain), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         let _ = run(&server, &mut wire);
         let mut corrupted = false;
@@ -2328,7 +2328,7 @@ mod tests {
             ("READ2", vec![json!(["os/recv", 5, 4096, routes("GOT2")])]),
             ("GOT2", vec![]),
         ];
-        let server = EmbeddedServer::new(schema_chain(vec![connect_tls(true, "localhost")], grants(), chain)).expect("server");
+        let server = EmbeddedServer::new(schema_chain(vec![connect_tls(true, "localhost")], grants(), chain), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         let _ = run(&server, &mut wire);
         let request = EventRequest { event: "READ".to_string(), target_trait: Some("Host".to_string()), ..Default::default() };
@@ -2374,7 +2374,7 @@ mod tests {
             ("READ", vec![json!(["os/recv", 5, 4096, routes("GOT")])]),
             ("GOT", vec![]),
         ];
-        let server = EmbeddedServer::new(schema_chain(vec![connect_tls(true, "localhost")], grants(), chain)).expect("server");
+        let server = EmbeddedServer::new(schema_chain(vec![connect_tls(true, "localhost")], grants(), chain), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         let _ = run(&server, &mut wire);
         assert_eq!(server.kernel().tls.open_count(), 1);
@@ -2414,7 +2414,7 @@ mod tests {
 
     #[test]
     fn every_tls_table_returns_to_zero_once_the_socket_is_closed() {
-        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], grants())).expect("server");
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], grants()), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         let response = run(&server, &mut wire);
         assert!(payload(&response, "CLOSED").is_some());
@@ -2528,7 +2528,7 @@ mod tests {
 
     #[test]
     fn a_session_freed_while_its_tls_recv_is_in_flight_closes_the_socket_and_a_later_operation_answers_closed() {
-        let server = EmbeddedServer::new(two_owner_schema()).expect("server");
+        let server = EmbeddedServer::new(two_owner_schema(), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         let host = hosted(&server, &wire);
         wire.defer_recv = true;
@@ -2551,7 +2551,7 @@ mod tests {
     #[test]
     fn exec_conc_7_ending_a_program_closes_the_plain_socket_it_opened_and_still_holds() {
         let plain = json!(["os/tcp-connect", "localhost", 443, routes("CONNECTED")]);
-        let guest = EmbeddedServer::new(schema_chain(vec![plain.clone()], grants(), vec![("CONNECTED", vec![])])).expect("guest");
+        let guest = EmbeddedServer::new(schema_chain(vec![plain.clone()], grants(), vec![("CONNECTED", vec![])]), crate::support::SCHEDULER).expect("guest");
         let mut wire = Wire::new(7);
         let _ = run(&guest, &mut wire);
         assert_eq!(guest.kernel().tls.opened_count(), 1, "the connect's socket is the program's, parked in a pool");
@@ -2564,7 +2564,7 @@ mod tests {
     #[test]
     fn exec_conc_7_ending_a_program_closes_the_tls_socket_it_opened_and_still_holds() {
         let chain = vec![("CONNECTED", vec![])];
-        let guest = EmbeddedServer::new(schema_chain(vec![connect_tls(true, "localhost")], grants(), chain)).expect("guest");
+        let guest = EmbeddedServer::new(schema_chain(vec![connect_tls(true, "localhost")], grants(), chain), crate::support::SCHEDULER).expect("guest");
         let mut wire = Wire::new(7);
         let _ = run(&guest, &mut wire);
         assert_eq!(guest.kernel().tls.open_count(), 1);
@@ -2577,7 +2577,7 @@ mod tests {
 
     #[test]
     fn exec_conc_7_ending_a_program_closes_the_listener_socket_it_opened() {
-        let guest = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("guest");
+        let guest = EmbeddedServer::new(schema_chain(vec![], grants(), vec![]), crate::support::SCHEDULER).expect("guest");
         let wire = Wire::new(7);
         let answer = Ok(Value::record([("sock", Value::Number(6.0)), ("port", Value::Number(80.0))]));
         guest.kernel().program_turn().note_socket_ownership(OsOp::TcpListen, &[], Some("listen-key"), &answer);
@@ -2590,8 +2590,8 @@ mod tests {
 
     #[test]
     fn exec_conc_7_a_hosted_guest_closes_its_sockets_through_its_own_host_never_its_openers() {
-        let opener = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("opener");
-        let guest = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("guest");
+        let opener = EmbeddedServer::new(schema_chain(vec![], grants(), vec![]), crate::support::SCHEDULER).expect("opener");
+        let guest = EmbeddedServer::new(schema_chain(vec![], grants(), vec![]), crate::support::SCHEDULER).expect("guest");
         let wire = Wire::new(7);
         let openers = hosted(&opener, &wire);
         let own = hosted(&guest, &wire);
@@ -2603,7 +2603,7 @@ mod tests {
 
     #[test]
     fn exec_conc_7_ending_a_program_closes_a_socket_its_listener_accepted() {
-        let guest = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("guest");
+        let guest = EmbeddedServer::new(schema_chain(vec![], grants(), vec![]), crate::support::SCHEDULER).expect("guest");
         let wire = Wire::new(7);
         let listening = Ok(Value::record([("sock", Value::Number(6.0))]));
         guest.kernel().program_turn().note_socket_ownership(OsOp::TcpListen, &[], Some("listen-key"), &listening);
@@ -2620,11 +2620,11 @@ mod tests {
 
     #[test]
     fn exec_conc_7_a_guest_ended_by_its_openers_session_end_closes_the_socket_it_opened() {
-        let opener = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("opener");
+        let opener = EmbeddedServer::new(schema_chain(vec![], grants(), vec![]), crate::support::SCHEDULER).expect("opener");
         let wire = Wire::new(7);
         let host = hosted(&opener, &wire);
         let source = Arc::new(crate::entity_source::InMemoryEntityCache::new());
-        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone() as Arc<dyn EntitySource>, Default::default());
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone() as Arc<dyn EntitySource>, crate::support::config());
         guest_kernel.tls.note_opened(5);
         let mut guest = GuestSession::fresh(guest_kernel, source, None);
         guest.opener_session = Some("ana".to_string());
@@ -2639,11 +2639,11 @@ mod tests {
     fn exec_conc_7_control_a_socket_the_program_closed_itself_is_not_closed_again_and_another_program_keeps_its_own() {
         let plain = json!(["os/tcp-connect", "localhost", 443, routes("CONNECTED")]);
         let closing = vec![("CONNECTED", vec![json!(["os/close", 5, routes("CLOSED")])])];
-        let guest = EmbeddedServer::new(schema_chain(vec![plain.clone()], grants(), closing)).expect("guest");
+        let guest = EmbeddedServer::new(schema_chain(vec![plain.clone()], grants(), closing), crate::support::SCHEDULER).expect("guest");
         let mut wire = Wire::new(7);
         let _ = run(&guest, &mut wire);
         assert_eq!(guest.kernel().tls.opened_count(), 0, "the program's own os/close ended the id");
-        let host_program = EmbeddedServer::new(schema_chain(vec![plain], grants(), vec![("CONNECTED", vec![])])).expect("host");
+        let host_program = EmbeddedServer::new(schema_chain(vec![plain], grants(), vec![("CONNECTED", vec![])]), crate::support::SCHEDULER).expect("host");
         let mut host_wire = Wire::new(7);
         let _ = run(&host_program, &mut host_wire);
         let recorded = hosted(&guest, &wire);
@@ -2654,7 +2654,7 @@ mod tests {
 
     #[test]
     fn a_keyed_row_dropped_while_its_tls_recv_is_in_flight_closes_the_socket_and_its_parked_recv_answers_closed() {
-        let server = EmbeddedServer::new(two_owner_schema()).expect("server");
+        let server = EmbeddedServer::new(two_owner_schema(), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         let host = hosted(&server, &wire);
         in_session(&mut wire, Some("ana"));
@@ -2681,7 +2681,7 @@ mod tests {
 
     #[test]
     fn control_an_idle_tls_socket_survives_its_last_users_session_and_serves_the_next_owner() {
-        let server = EmbeddedServer::new(two_owner_schema()).expect("server");
+        let server = EmbeddedServer::new(two_owner_schema(), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         let host = hosted(&server, &wire);
         in_session(&mut wire, Some("ana"));
@@ -2697,7 +2697,7 @@ mod tests {
 
     #[test]
     fn two_owners_on_one_plain_socket_at_once_are_refused_naming_both() {
-        let server = EmbeddedServer::new(plain_owner_schema()).expect("server");
+        let server = EmbeddedServer::new(plain_owner_schema(), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         wire.plain = true;
         in_session(&mut wire, Some("ana"));
@@ -2726,7 +2726,7 @@ mod tests {
 
     #[test]
     fn a_plain_socket_whose_holder_ends_mid_operation_is_closed() {
-        let server = EmbeddedServer::new(plain_owner_schema()).expect("server");
+        let server = EmbeddedServer::new(plain_owner_schema(), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         wire.plain = true;
         let host = hosted(&server, &wire);
@@ -2745,7 +2745,7 @@ mod tests {
 
     #[test]
     fn control_a_plain_socket_used_by_one_owner_after_another_is_never_refused() {
-        let server = EmbeddedServer::new(plain_owner_schema()).expect("server");
+        let server = EmbeddedServer::new(plain_owner_schema(), crate::support::SCHEDULER).expect("server");
         let mut wire = Wire::new(7);
         wire.plain = true;
         let _ = run(&server, &mut wire);

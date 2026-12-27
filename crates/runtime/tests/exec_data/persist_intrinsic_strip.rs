@@ -57,7 +57,7 @@ fn run(events: &[&str]) -> Vec<Value> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         cache.clone() as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     kernel.register_schema(schema()).unwrap();
     for event in events {

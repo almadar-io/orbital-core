@@ -133,7 +133,7 @@ pub(crate) struct SessionCallTurn {
     /// The answer a raw run it holds was started for: the host answers that run's asks as it, so what it sends the process
     /// is admitted beside the run (EXEC-CONC-3), as a parked turn's answer is. Its place on the calling-thread queue is
     /// kept until the hold drops.
-    pub(super) holder: Option<(super::process_drive::AskId, Option<super::scheduler::here::RawHold>)>,
+    pub(super) holder: Option<(super::process_drive::AskId, Option<super::scheduler::driven::RawHold>)>,
 }
 
 impl SessionCallTurn {
@@ -153,7 +153,7 @@ impl Drop for SessionCallTurn {
         // A host's raw run lets its process go as a host call does: what waited behind it runs here when no hook hears of it.
         let raw = self.holder.as_ref().is_some_and(|(_, held)| held.is_some());
         let runner = if raw { self.pool.runner() } else { None };
-        let queue = runner.as_ref().and_then(|runner| runner.here_queue());
+        let queue = runner.as_ref().and_then(|runner| runner.lane());
         if let Some(queue) = queue {
             queue.enter();
         }

@@ -92,10 +92,10 @@ fn current_row_pair(first: serde_json::Value, second: serde_json::Value) -> (Emb
 }
 
 fn pair_of(first: serde_json::Value, second: serde_json::Value, shared: bool) -> (EmbeddedServer, EmbeddedKernel) {
-    let server = EmbeddedServer::new(current_row_schema(first.clone(), second.clone(), shared)).unwrap();
+    let server = EmbeddedServer::new(current_row_schema(first.clone(), second.clone(), shared), crate::support::SCHEDULER).unwrap();
     server.set_stateful(true);
     identity::enable(server.kernel(), &[]);
-    let client = EmbeddedKernel::new(current_row_schema(first, second, shared), "tab").unwrap();
+    let client = EmbeddedKernel::new(current_row_schema(first, second, shared), "tab", crate::support::SCHEDULER).unwrap();
     identity::enable(client.kernel(), &[]);
     let signed_in = identity::sign_in_server(&server, "tab", "u1", json!({}));
     client.apply_server_response(&signed_in, &HashSet::new()).unwrap();
@@ -225,7 +225,7 @@ const OWN_ROW_TEXT: &str = "WITHHELD-OWN-ROW";
 fn identity_frames_under(read: bool) -> String {
     let mut program = serde_json::to_value(identity::program(&["note"])).unwrap();
     program["orbitals"][0]["entity"]["read_policy"] = json!(read);
-    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
     server.set_stateful(true);
     let signed_in = identity::sign_in_server(&server, "tab", "u1", json!({ "note": OWN_ROW_TEXT }));
     let told = signed_in.client_view.as_deref().unwrap_or(&signed_in);
@@ -300,7 +300,7 @@ fn pushed_tree(nested: bool) -> String {
             { "name": "kids", "type": "array", "items": { "name": "", "type": "union", "values": ["Tree"] } }] }));
     }
     let payload = json!([{ "name": "tree", "type": "union", "properties": variants }]);
-    let server = match EmbeddedServer::new(live_schema((row, Vec::new()), payload)) {
+    let server = match EmbeddedServer::new(live_schema((row, Vec::new()), payload), crate::support::SCHEDULER) {
         Ok(server) => server,
         // A server that refuses the recursive contract at load also closes the gap.
         Err(_) if nested => return "refused at load".to_string(),
@@ -346,7 +346,7 @@ fn two_channels() -> serde_json::Value {
 
 #[test]
 fn g_orbital_core_545_a_member_gets_the_live_push_when_the_host_holds_the_rows() {
-    let server = EmbeddedServer::new(held_schema()).unwrap();
+    let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     watching(&server, "ann");
     let stream = server.open_live_stream("tab", None).unwrap();
     let item = json!({ "event": "SENT", "payload": two_channels(), "source": { "orbital": "Main", "trait": "Feed" } });
@@ -370,7 +370,7 @@ fn g_orbital_core_545_a_member_gets_the_live_push_when_the_host_holds_the_rows()
 #[test]
 fn control_g_orbital_core_545_a_member_gets_the_live_push_from_an_in_place_store() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let server = EmbeddedServer::with_source(held_schema(), cache.clone() as Arc<dyn EntitySource>).unwrap();
+    let server = EmbeddedServer::with_source(held_schema(), cache.clone() as Arc<dyn EntitySource>, orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
     let member = from_json_value(&json!({ "id": "m1", "channel": "c1", "member": "ann" })).unwrap();
     cache.write("ChannelMember", "m1", &member).unwrap();
     let told = pushed_to(&server, "ann", two_channels()).unwrap().expect("the item is pushed");
@@ -423,7 +423,7 @@ fn parsed(program: &serde_json::Value) -> OrbitalSchema {
 
 /// A server of `program` with `viewer` signed in as `tab`.
 fn served_to(program: &serde_json::Value, viewer: &str) -> EmbeddedServer {
-    let server = EmbeddedServer::new(parsed(program)).unwrap();
+    let server = EmbeddedServer::new(parsed(program), crate::support::SCHEDULER).unwrap();
     server.set_stateful(true);
     identity::enable(server.kernel(), &[]);
     identity::sign_in_server(&server, "tab", viewer, json!({}));
@@ -695,7 +695,7 @@ fn painted_to_a_member(channel: &str) -> String {
     let drawing = draw(json!(["str/concat", "Now: ", "@entity.currentRow.title"]));
     let program = program_of(entity, vec![member], vec![holder(vec![arm("idle", "INIT", json!([["set", "@entity.currentRow", row], drawing]))])]);
     let cache = Arc::new(InMemoryEntityCache::new());
-    let server = EmbeddedServer::with_source(parsed(&program), cache.clone() as Arc<dyn EntitySource>).unwrap();
+    let server = EmbeddedServer::with_source(parsed(&program), cache.clone() as Arc<dyn EntitySource>, orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
     server.set_stateful(true);
     identity::enable(server.kernel(), &[]);
     identity::sign_in_server(&server, "tab", "ann", json!({}));

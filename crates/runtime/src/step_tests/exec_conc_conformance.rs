@@ -115,7 +115,7 @@ fn exec_conc_5_a_fork_starts_a_fresh_session_and_shares_no_mutable_state() {
     assert_eq!(parent.program_turn().snapshot_trait("T", None).state, "busy");
 
     let fork = parent
-        .fork_session(Arc::new(InMemoryEntityCache::new()), KernelConfig::default())
+        .fork_session(Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER))
         .expect("forks");
     assert_ne!(fork.program_turn().snapshot_trait("T", None).state, "busy", "the fork does not inherit the parent's trait state");
     assert!(crate::support::door::run(&fork.program_turn(), "T", None, "GO", Value::Null).is_ok(), "the fork runs the registered program");
@@ -125,7 +125,7 @@ fn exec_conc_5_a_fork_starts_a_fresh_session_and_shares_no_mutable_state() {
 fn exec_conc_5_control_a_dispatch_on_a_fork_leaves_the_parent_session_alone() {
     let parent = session_kernel();
     let fork = parent
-        .fork_session(Arc::new(InMemoryEntityCache::new()), KernelConfig::default())
+        .fork_session(Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER))
         .expect("forks");
     crate::support::door::run(&fork.program_turn(), "T", None, "GO", Value::Null).unwrap();
     assert_eq!(fork.program_turn().snapshot_trait("T", None).state, "busy", "control: the fork's own dispatch moved it");
@@ -142,7 +142,7 @@ fn exec_conc_2_each_answer_that_waited_for_its_process_reads_its_own_dispatch_st
     traits[0]["stateMachine"]["transitions"][0]["effects"] = serde_json::json!([["call-service", "svc", "work", {}], ["emit", "ASKED", {}]]);
     traits[1]["stateMachine"]["transitions"][0]["effects"] = serde_json::json!([["emit", "ONE", {}]]);
     traits[1]["stateMachine"]["transitions"][1]["effects"] = serde_json::json!([["emit", "TWO", {}]]);
-    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", SESSION);
     let emitted = |server: &EmbeddedServer| -> Vec<String> {
         let items: serde_json::Value = from_json_str(&server.dispatch_stream_json().unwrap()).unwrap();
@@ -222,7 +222,7 @@ fn answered(requests: Vec<orbital_core_runtime::resumable::PendingRequest>) -> V
 #[test]
 fn exec_conc_2_the_kernel_queues_a_request_behind_a_dispatch_parked_on_an_unkeyed_ask() {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
-    let server = EmbeddedServer::new(held_schema()).unwrap();
+    let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", SESSION);
     let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
         panic!("the unkeyed call parks its dispatch");
@@ -251,7 +251,7 @@ fn exec_conc_2_the_kernel_queues_a_request_behind_a_dispatch_parked_on_an_unkeye
 #[test]
 fn exec_conc_2_control_a_request_with_its_process_free_starts_at_once() {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
-    let server = EmbeddedServer::new(held_schema()).unwrap();
+    let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", SESSION);
     assert!(matches!(server.start("Main", targeted("TOUCH", "Counter")).unwrap(), ServerProgress::Done(_)));
     assert!(server.next().is_none());
@@ -260,7 +260,7 @@ fn exec_conc_2_control_a_request_with_its_process_free_starts_at_once() {
 #[test]
 fn exec_conc_2_control_an_abandoned_dispatch_frees_its_process_for_the_queue() {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
-    let server = EmbeddedServer::new(held_schema()).unwrap();
+    let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", SESSION);
     let ServerProgress::Await { flight, .. } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
         panic!("the unkeyed call parks its dispatch");
@@ -277,7 +277,7 @@ fn exec_conc_2_control_an_abandoned_dispatch_frees_its_process_for_the_queue() {
 #[test]
 fn exec_conc_2_a_request_made_under_the_dispatch_that_holds_its_process_is_refused_as_a_wait_on_itself() {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
-    let server = EmbeddedServer::new(held_schema()).unwrap();
+    let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", SESSION);
     let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
         panic!("the unkeyed call parks its dispatch");
@@ -294,7 +294,7 @@ fn exec_conc_2_a_request_made_under_the_dispatch_that_holds_its_process_is_refus
 #[test]
 fn exec_conc_2_control_the_same_request_with_no_asking_dispatch_queues_and_once_it_ended_starts() {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
-    let server = EmbeddedServer::new(held_schema()).unwrap();
+    let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", SESSION);
     let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
         panic!("the unkeyed call parks its dispatch");
@@ -325,7 +325,7 @@ mod host_port {
     // parked dispatch comes out replied after the answer, with no host call to start it.
     #[test]
     fn a_host_on_the_port_answers_asks_and_takes_queued_replies_without_sequencing_anything() {
-        let mut port = HostPort::new(EmbeddedServer::new(held_schema()).unwrap());
+        let mut port = HostPort::new(EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap());
         crate::support::mount_session(port.server(), "Main", SESSION);
         let asker = port.post(request("ASK", "Asker"), 0);
         let touch = port.post(request("TOUCH", "Counter"), 0);
@@ -351,7 +351,7 @@ mod host_port {
     // Control: with nothing parked, a request is replied at once and nothing else comes out but the wake.
     #[test]
     fn control_a_request_with_its_process_free_is_replied_at_once() {
-        let mut port = HostPort::new(EmbeddedServer::new(held_schema()).unwrap());
+        let mut port = HostPort::new(EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap());
         crate::support::mount_session(port.server(), "Main", SESSION);
         let touch = port.post(request("TOUCH", "Counter"), 0);
         let out = drain(&mut port);
@@ -382,7 +382,7 @@ mod host_port {
     // the host groups nothing.
     #[test]
     fn a_boot_posted_on_the_port_mounts_every_boot_trait_one_batch_per_orbital() {
-        let mut port = HostPort::new(EmbeddedServer::new(booted_schema()).unwrap());
+        let mut port = HostPort::new(EmbeddedServer::new(booted_schema(), crate::support::SCHEDULER).unwrap());
         port.post(PortIn::Boot { side: orbital_core_base::protocols::ProtocolSide::Start, entity_id: None }, 0);
         let booted: Vec<String> = drain(&mut port)
             .into_iter()
@@ -399,7 +399,7 @@ mod host_port {
     #[test]
     fn a_completion_posted_on_the_port_starts_the_event_its_call_site_routes() {
         use orbital_core_runtime::resumable::{CallRoutes, CallSite};
-        let mut port = HostPort::new(EmbeddedServer::new(booted_schema()).unwrap());
+        let mut port = HostPort::new(EmbeddedServer::new(booted_schema(), crate::support::SCHEDULER).unwrap());
         port.post(PortIn::Boot { side: orbital_core_base::protocols::ProtocolSide::Start, entity_id: None }, 0);
         drain(&mut port);
         let site = CallSite {
@@ -419,7 +419,7 @@ mod host_port {
     #[test]
     fn control_a_completion_whose_site_routes_no_event_for_its_outcome_starts_nothing() {
         use orbital_core_runtime::resumable::{CallRoutes, CallSite};
-        let mut port = HostPort::new(EmbeddedServer::new(booted_schema()).unwrap());
+        let mut port = HostPort::new(EmbeddedServer::new(booted_schema(), crate::support::SCHEDULER).unwrap());
         port.post(PortIn::Boot { side: orbital_core_base::protocols::ProtocolSide::Start, entity_id: None }, 0);
         drain(&mut port);
         let site = CallSite { orbital: None, trait_name: "Waiter".to_string(), follow_on: false, entity_id: orbital_core_runtime::process_result::RUNTIME_SINGLETON.to_string(), emit: CallRoutes::default() };
@@ -462,7 +462,7 @@ mod client_fold_order {
             }]
         }))
         .unwrap();
-        EmbeddedKernel::new(schema, "c1").unwrap()
+        EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap()
     }
 
     fn answer() -> EventResponse {
@@ -541,7 +541,7 @@ fn driver_score(k: &orbital_core_runtime::embed::EmbeddedKernel) -> Option<Value
 
 #[test]
 fn exec_tick_a_frame_seals_every_tick_s_own_writes_before_the_cascades_that_read_them() {
-    let k = orbital_core_runtime::embed::EmbeddedKernel::new(tick_pair(false, json!(["set", "@entity.score", ["+", "@entity.score", 100]])), "c").unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(tick_pair(false, json!(["set", "@entity.score", ["+", "@entity.score", 100]])), "c", crate::support::SCHEDULER).unwrap();
     k.remount(vec!["Driver".to_string(), "Rival".to_string()]).unwrap();
     k.dispatch("Driver", None, "INIT", Value::Null).unwrap();
     assert!(k.frame(0).unwrap().is_none());
@@ -557,13 +557,13 @@ fn exec_tick_a_frame_seals_every_tick_s_own_writes_before_the_cascades_that_read
 #[test]
 fn exec_tick_a_frame_orders_two_ticks_as_the_server_role_tick_path_does() {
     let surge = json!(["set", "@entity.score", 10]);
-    let frame_kernel = orbital_core_runtime::embed::EmbeddedKernel::new(tick_pair(true, surge.clone()), "c").unwrap();
+    let frame_kernel = orbital_core_runtime::embed::EmbeddedKernel::new(tick_pair(true, surge.clone()), "c", crate::support::SCHEDULER).unwrap();
     frame_kernel.remount(vec!["Driver".to_string(), "Rival".to_string()]).unwrap();
     frame_kernel.dispatch("Driver", None, "INIT", Value::Null).unwrap();
     frame_kernel.frame(0).unwrap();
     frame_kernel.frame(1000).unwrap().expect("both ticks fire");
 
-    let server = orbital_core_runtime::embed::EmbeddedKernel::new(tick_pair(true, surge), "c").unwrap();
+    let server = orbital_core_runtime::embed::EmbeddedKernel::new(tick_pair(true, surge), "c", crate::support::SCHEDULER).unwrap();
     server.remount(vec!["Driver".to_string(), "Rival".to_string()]).unwrap();
     server.dispatch("Driver", None, "INIT", Value::Null).unwrap();
     for (trait_name, tick) in [("Rival", "surge"), ("Driver", "beat")] {

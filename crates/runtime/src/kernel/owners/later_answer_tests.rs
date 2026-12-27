@@ -1,6 +1,6 @@
     use super::*;
     use crate::kernel::here_runner::tests::{calling_kernel, held_turn};
-    use crate::kernel::scheduler::here::Drained;
+    use crate::kernel::scheduler::driven::Drained;
     use crate::resumable::{GuestWorkOnce, IoRequest, PendingRequest, RequestId};
 
     type Done = crate::kernel::guest_hosting::GuestLegDone;

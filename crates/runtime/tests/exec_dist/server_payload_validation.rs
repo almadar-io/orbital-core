@@ -42,7 +42,7 @@ fn schema() -> OrbitalSchema {
 }
 
 fn send(target: Option<&str>, payload: Json) -> EventResponse {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let request = EventRequest {
         event: "SEND".to_string(),
         target_trait: target.map(str::to_string),
@@ -147,7 +147,7 @@ mod kernel_dispatch {
         let kernel = RuntimeKernel::new(
             environment,
             Arc::new(InMemoryEntityCache::new()),
-            Default::default(),
+            crate::support::config(),
         );
         kernel.register_schema(schema()).unwrap();
         kernel
@@ -207,7 +207,7 @@ fn dispatch_checks_orbital_aliases_and_entity_rows_through_named_definitions() {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()),
-        Default::default(),
+        crate::support::config(),
     );
     kernel
         .register_schema(from_json_value(&program).unwrap())
@@ -253,7 +253,7 @@ fn entity_row_kernel() -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKe
             {"name": "body", "type": "string"}
         ]}
     ]);
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::support::config());
     kernel.register_schema(from_json_value(&program).unwrap()).unwrap();
     kernel
 }
@@ -309,7 +309,7 @@ mod native_record_event_admission {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()),
-            Default::default(),
+            crate::support::config(),
         );
         kernel
             .register_schema(from_json_value(&program).unwrap())
@@ -353,7 +353,7 @@ mod native_record_event_admission {
         let unstamped = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()),
-            Default::default(),
+            crate::support::config(),
         );
         let refused = unstamped
             .register_schema(from_json_value(&(program(None, field.clone()))).unwrap());
@@ -381,16 +381,16 @@ mod native_record_event_admission {
                 "{error:?}"
             );
         };
-        refusal(EmbeddedServer::new(build(None)).err());
-        refusal(EmbeddedKernel::new(build(None), "c").err());
-        refusal(KernelBridge::new(build(None)).err());
+        refusal(EmbeddedServer::new(build(None), crate::support::SCHEDULER).err());
+        refusal(EmbeddedKernel::new(build(None), "c", crate::support::SCHEDULER).err());
+        refusal(KernelBridge::new(build(None), crate::support::SCHEDULER).err());
         refusal(Client::new(build(None), None).err());
-        let runtime = OrbitalClientRuntime::new();
+        let runtime = OrbitalClientRuntime::new(crate::support::SCHEDULER);
         assert!(matches!(
             runtime.register_schema(build(None)),
             Err(KernelError::UnresolvedProgram { program }) if program == "App"
         ));
-        let stamped = EmbeddedServer::new(build(Some(1))).expect("a stamped program runs");
+        let stamped = EmbeddedServer::new(build(Some(1)), crate::support::SCHEDULER).expect("a stamped program runs");
         let control = |stamp: Option<u32>| -> OrbitalSchema {
             let mut p = json!({
                 "name": "Control",
@@ -413,10 +413,10 @@ mod native_record_event_admission {
             Some(EntryError::ForkProgram(KernelError::UnresolvedProgram { .. }))
         ));
         assert!(stamped.fork_program(control(Some(1))).is_ok());
-        assert!(EmbeddedKernel::new(build(Some(1)), "c").is_ok());
-        assert!(KernelBridge::new(build(Some(1))).is_ok());
+        assert!(EmbeddedKernel::new(build(Some(1)), "c", crate::support::SCHEDULER).is_ok());
+        assert!(KernelBridge::new(build(Some(1)), crate::support::SCHEDULER).is_ok());
         assert!(Client::new(build(Some(1)), None).is_ok());
-        assert!(OrbitalClientRuntime::new().register_schema(build(Some(1))).is_ok());
+        assert!(OrbitalClientRuntime::new(crate::support::SCHEDULER).register_schema(build(Some(1))).is_ok());
     }
 
     #[test]
@@ -501,7 +501,7 @@ mod declared_input_admission {
             }]
         }))
         .unwrap();
-        let kernel = RuntimeKernel::new(environment, Arc::new(InMemoryEntityCache::new()), Default::default());
+        let kernel = RuntimeKernel::new(environment, Arc::new(InMemoryEntityCache::new()), crate::support::config());
         kernel.register_schema(schema).unwrap();
         kernel
     }
@@ -553,7 +553,7 @@ fn an_entity_typed_payload_row_that_breaks_its_invariant_is_refused_at_intake() 
     }))
     .unwrap();
     let run = |hours: i64| {
-        let server = EmbeddedServer::new(schema.clone()).unwrap();
+        let server = EmbeddedServer::new(schema.clone(), crate::support::SCHEDULER).unwrap();
         let request = EventRequest {
             event: "SPEND".to_string(),
             target_trait: Some("Spend".to_string()),
@@ -570,7 +570,7 @@ fn an_entity_typed_payload_row_that_breaks_its_invariant_is_refused_at_intake() 
     assert!(format!("{:?}", refused.error).contains("ORB_PAYLOAD_ROW_INVARIANT"), "{:?}", refused.error);
     assert!(run(3).success, "control: a row that keeps the invariant is admitted");
     let listed = |second: i64| {
-        let server = EmbeddedServer::new(schema.clone()).unwrap();
+        let server = EmbeddedServer::new(schema.clone(), crate::support::SCHEDULER).unwrap();
         let request = EventRequest {
             event: "SPEND".to_string(),
             target_trait: Some("Spend".to_string()),

@@ -147,7 +147,7 @@ struct Host {
 
 impl Host {
     fn new(declared: Declared, rows: &[&str]) -> Host {
-        let server = EmbeddedServer::new(program(declared)).unwrap();
+        let server = EmbeddedServer::new(program(declared), crate::support::SCHEDULER).unwrap();
         for session in ["a", "b", "c", "d"] {
             crate::support::mount_session(&server, "Main", session);
         }
@@ -450,7 +450,7 @@ impl Waiting {
     /// `calling_thread`: no scheduler thread serves the kernel's owners (EXEC-CONC-2).
     fn new(calling_thread: bool, max_age_ms: Option<u64>) -> Waiting {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
         kernel.register_schema(waiting_program(max_age_ms)).unwrap();
         let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
         let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(

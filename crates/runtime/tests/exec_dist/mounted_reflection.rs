@@ -230,7 +230,7 @@ fn a_client_kernel_answers_from_its_own_session_page_and_asks_no_server() {
 fn a_browser_embed_route_mount_records_its_page_for_the_mounted_tree() {
     let schema: orbital_core_base::schema::types::OrbitalSchema =
         from_json_value(&program()).unwrap();
-    let embedded = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap();
+    let embedded = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap();
     embedded
         .dispatch_route_mount(Some("/"), &[seed("Frame")], None, Value::Null)
         .unwrap();
@@ -342,7 +342,7 @@ fn control_a_page_that_talks_to_no_other_orbital_lists_no_linked_trait() {
 fn control_a_browser_embed_mount_with_no_route_records_no_page() {
     let schema: orbital_core_base::schema::types::OrbitalSchema =
         from_json_value(&program()).unwrap();
-    let embedded = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap();
+    let embedded = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap();
     embedded
         .dispatch_route_mount(None, &[seed("Frame")], None, Value::Null)
         .unwrap();

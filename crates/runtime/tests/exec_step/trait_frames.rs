@@ -48,7 +48,7 @@ fn kernel() -> (Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         cache.clone() as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(schema).unwrap();
     (k, cache)
@@ -198,7 +198,7 @@ fn intrinsic_kernel() -> Arc<RuntimeKernel> {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(schema).unwrap();
     k
@@ -275,7 +275,7 @@ fn external_kernel(external: bool) -> Arc<RuntimeKernel> {
     }))
     .unwrap();
     let cache = Arc::new(InMemoryEntityCache::new());
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, crate::support::config());
     k.register_schema(schema).unwrap();
     for (id, name) in [("i1", "a"), ("i2", "b"), ("i3", "c")] {
         cache.write("Item", id, &from_json_value(&json!({ "id": id, "name": name })).unwrap()).unwrap();

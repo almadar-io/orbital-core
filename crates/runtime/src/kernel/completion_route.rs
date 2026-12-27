@@ -348,7 +348,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         kernel.register_schema(schema).unwrap();
         kernel
     }
@@ -527,7 +527,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, KernelConfig::new(crate::support::SCHEDULER));
         kernel.register_schema(schema).unwrap();
         kernel
     }

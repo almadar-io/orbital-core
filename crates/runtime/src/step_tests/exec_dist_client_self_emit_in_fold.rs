@@ -45,7 +45,7 @@ fn client(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
         KernelConfig {
             environment: RuntimeEnvironment::Client,
             delegate: Some(Arc::new(ServerLegCollector::new()) as Arc<dyn EffectDelegate>),
-            ..KernelConfig::default()
+            ..KernelConfig::new(crate::support::SCHEDULER)
         },
     );
     kernel.register_schema(schema).unwrap();

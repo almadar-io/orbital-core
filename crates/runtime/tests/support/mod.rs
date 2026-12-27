@@ -4,7 +4,7 @@
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::schema::types::OrbitalSchema;
-use orbital_core_runtime::config::KernelConfig;
+use orbital_core_runtime::config::{HostScheduler, KernelConfig};
 use orbital_core_runtime::effects::executor::EffectDelegate;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::RuntimeKernel;
@@ -15,6 +15,14 @@ use std::sync::Arc;
 pub mod client;
 pub mod door;
 pub mod served;
+
+/// The scheduler every runtime test states: the calling thread, which the test drives.
+pub const SCHEDULER: HostScheduler = HostScheduler::CallingThread;
+
+/// A test kernel's config on [`SCHEDULER`].
+pub fn config() -> KernelConfig {
+    KernelConfig::new(SCHEDULER)
+}
 
 pub fn schema(value: Json) -> OrbitalSchema {
     from_json_value(&value).expect("test schema parses")
@@ -62,7 +70,7 @@ impl TestKernel {
         Self {
             environment: RuntimeEnvironment::Server,
             source: Arc::new(InMemoryEntityCache::new()),
-            config: KernelConfig::default(),
+            config: KernelConfig::new(crate::support::SCHEDULER),
         }
     }
 
@@ -72,7 +80,7 @@ impl TestKernel {
             environment: RuntimeEnvironment::Client,
             source: Arc::new(InMemoryEntityCache::new()),
             config: {
-                let mut c = KernelConfig::default();
+                let mut c = KernelConfig::new(crate::support::SCHEDULER);
                 c.environment = RuntimeEnvironment::Client;
                 c.delegate = Some(Arc::new(ServerLegCollector::new()) as Arc<dyn EffectDelegate>);
                 c

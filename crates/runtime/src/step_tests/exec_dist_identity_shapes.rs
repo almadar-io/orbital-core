@@ -185,7 +185,7 @@ fn fixture_sign_in() -> serde_json::Value {
 }
 
 fn sign_up_answers_signed_in(transitions: Vec<serde_json::Value>) {
-    let server = EmbeddedServer::new(identity_schema_with(transitions)).unwrap();
+    let server = EmbeddedServer::new(identity_schema_with(transitions), crate::support::SCHEDULER).unwrap();
     let rows = identity_rows(&[]);
     let mut tab = Client::mounted(&server, &rows, "tab-a");
     let signed_up = tab.post("SIGN_UP", json!({ "id": "user-1" }));

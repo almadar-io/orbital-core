@@ -488,7 +488,7 @@ impl crate::kernel::Turn<'_> {
             }
         };
         let route = || {
-            self.kernel().ensure_orbital_loaded(orbital).map_err(|e| RequestFailure::of("EVENT_PROCESSING_ERROR", 500, e.to_string()))?;
+            self.load_orbital(orbital).map_err(|e| RequestFailure::of("EVENT_PROCESSING_ERROR", 500, e.to_string()))?;
             self.kernel().get_orbital(orbital).ok_or_else(|| RequestFailure::of("ORBITAL_NOT_FOUND", 404, format!("Orbital not found: {orbital}")))
         };
         let routed = if caller.input { None } else { Some(route()?) };
@@ -706,6 +706,7 @@ impl crate::kernel::Turn<'_> {
             self.echo_held_states(&mut response, seed_trait, entity);
         }
         self.kernel().stamp_hops(&mut response, outcomes);
+        self.withhold_hidden(&mut response, outcomes, entity);
         self.kernel().stamp_emitted_sources(&mut response);
         response
     }

@@ -81,17 +81,17 @@ pub struct OrbitalClientRuntime {
 
 impl OrbitalClientRuntime {
     /// Create a new client runtime
-    pub fn new() -> Self {
-        Self::with_config(RuntimeConfig::default())
+    pub fn new(scheduler: crate::config::HostScheduler) -> Self {
+        Self::with_config(RuntimeConfig::default(), scheduler)
     }
 
     /// Create a new client runtime with configuration
-    pub fn with_config(config: RuntimeConfig) -> Self {
+    pub fn with_config(config: RuntimeConfig, scheduler: crate::config::HostScheduler) -> Self {
         let entity_source = Arc::new(InMemoryEntityCache::new());
         // Client connection settings (`server_url`/`offline_mode`/`debug`) live on
         // `config` and are read directly by the client; only the execution
         // environment crosses into the kernel.
-        let kernel_config = KernelConfig::for_environment(RuntimeEnvironment::Client);
+        let kernel_config = KernelConfig::for_environment(RuntimeEnvironment::Client, scheduler);
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Client, entity_source, kernel_config);
 
         Self { config, kernel }
@@ -156,12 +156,6 @@ impl OrbitalClientRuntime {
     /// Check if server delegation is enabled
     pub fn has_server(&self) -> bool {
         self.config.server_url.is_some() && !self.config.offline_mode
-    }
-}
-
-impl Default for OrbitalClientRuntime {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -230,7 +224,7 @@ mod tests {
 
     #[test]
     fn test_runtime_creation() {
-        let runtime = OrbitalClientRuntime::new();
+        let runtime = OrbitalClientRuntime::new(crate::support::SCHEDULER);
         let stats = runtime.stats();
         assert_eq!(stats.registered_schemas, 0);
         assert_eq!(stats.registered_traits, 0);
@@ -238,7 +232,7 @@ mod tests {
 
     #[test]
     fn test_schema_registration() {
-        let runtime = OrbitalClientRuntime::new();
+        let runtime = OrbitalClientRuntime::new(crate::support::SCHEDULER);
         let schema = create_test_schema();
 
         runtime.register_schema(schema).unwrap();
@@ -250,7 +244,7 @@ mod tests {
 
     #[test]
     fn test_process_event() {
-        let runtime = OrbitalClientRuntime::new();
+        let runtime = OrbitalClientRuntime::new(crate::support::SCHEDULER);
         let schema = create_test_schema();
         runtime.register_schema(schema).unwrap();
 
@@ -265,7 +259,7 @@ mod tests {
 
     #[test]
     fn test_get_state() {
-        let runtime = OrbitalClientRuntime::new();
+        let runtime = OrbitalClientRuntime::new(crate::support::SCHEDULER);
         let schema = create_test_schema();
         runtime.register_schema(schema).unwrap();
 
@@ -279,7 +273,7 @@ mod tests {
 
     #[test]
     fn test_entity_cache() {
-        let runtime = OrbitalClientRuntime::new();
+        let runtime = OrbitalClientRuntime::new(crate::support::SCHEDULER);
 
         let mut data = ValueMap::default();
         data.insert("id".into(), Value::string("test-1"));

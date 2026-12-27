@@ -369,7 +369,7 @@ fn server_progress_matches_exhaustively_and_keeps_its_wire_bytes() {
 
 #[test]
 fn a_real_server_flight_reports_the_same_status_tags_on_the_wire() {
-    let server = EmbeddedServer::new(notes_schema()).unwrap();
+    let server = EmbeddedServer::new(notes_schema(), orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
     let store = InMemoryEntityCache::new();
     let request = EventRequest {
         event: "SAVE".to_string(),
@@ -400,7 +400,7 @@ fn a_real_server_flight_reports_the_same_status_tags_on_the_wire() {
 
 #[test]
 fn server_resolve_stays_a_two_variant_match() {
-    let server = EmbeddedServer::new(tickets_schema()).unwrap();
+    let server = EmbeddedServer::new(tickets_schema(), orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
     server
         .kernel()
         .set_query_capabilities("Ticket", QueryCapabilities::full());

@@ -38,17 +38,17 @@ pub trait CallerScope: std::any::Any + Send + Sync {
 /// hears what a cascade nobody waits on did, and keeps the book of the keyed asks it deferred. The kernel drives every
 /// cascade itself (P-058 step 11, W3).
 pub trait OwnerRunner: Send + Sync {
-    /// Whether scheduler threads run the mailboxes this runner's pool holds. A runner that answers `false` has them run on the
-    /// calling thread, in the canonical order (EXEC-CONC-2).
-    fn threads(&self) -> bool {
-        true
-    }
-    /// The run queue of the calling-thread scheduler this runner runs its mailboxes on; none when scheduler threads do.
-    fn here_queue(&self) -> Option<&super::scheduler::here::HereQueue> {
+    /// The driven lane this runner's pool runs its mailboxes on (EXEC-CONC-2); `None` when scheduler threads run them.
+    fn lane(&self) -> Option<&super::scheduler::driven::DrivenLane> {
         None
     }
     /// Whether the kernel answers its steps' asks at the ask point itself: a kernel no host drives.
     fn kernel_answers(&self) -> bool {
+        false
+    }
+    /// Whether the host's own thread answers the asks of a unit a caller waits on
+    /// ([`RuntimeKernel::answer_calls_by_host`]).
+    fn host_answers_asks(&self) -> bool {
         false
     }
     /// The scope the asks of the dispatch `of` names are answered in, for as long as that dispatch lives.
@@ -131,6 +131,10 @@ impl OwnerPool {
         self.threads.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    pub(crate) fn host_answers_asks(&self) -> bool {
+        self.runner().is_some_and(|runner| runner.host_answers_asks())
+    }
+
     /// Whether this pool's program follows a controlled schedule.
     pub(crate) fn follows(&self) -> bool {
         self.follows.load(std::sync::atomic::Ordering::Acquire)
@@ -142,14 +146,14 @@ impl OwnerPool {
     }
 
     fn serve(&self, runner: std::sync::Weak<dyn OwnerRunner>) {
-        self.threads.store(runner.upgrade().is_none_or(|runner| runner.threads()), std::sync::atomic::Ordering::Release);
+        self.threads.store(runner.upgrade().is_none_or(|runner| runner.lane().is_none()), std::sync::atomic::Ordering::Release);
         *self.runner.write() = runner;
     }
 
     /// The pool's calling-thread run queue, while its runner lives and runs mailboxes there.
-    pub(crate) fn with_here_queue<R>(&self, f: impl FnOnce(&super::scheduler::here::HereQueue) -> R) -> Option<R> {
+    pub(crate) fn with_here_queue<R>(&self, f: impl FnOnce(&super::scheduler::driven::DrivenLane) -> R) -> Option<R> {
         let runner = self.runner()?;
-        runner.here_queue().map(f)
+        runner.lane().map(f)
     }
 
     /// Whether a turn of `session` waits on a call or a host ask, or its rest waits to run: the session is not quiet
@@ -195,6 +199,17 @@ impl RuntimeKernel {
         self.serve_with(super::here_runner::HereRunner::on(Some(Default::default())));
     }
 
+    /// Serve this kernel's mailboxes on the process's scheduler threads, for a host that never drains them: it is woken
+    /// ([`Self::on_landed`]) and takes. Chosen at the kernel's birth ([`crate::config::HostScheduler::Threads`]). The
+    /// threads start with the first mail, are shared by every kernel of the process and are never stopped.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn serve_on_schedulers(self: &Arc<Self>) {
+        if self.owner_runner.read().is_some() {
+            return;
+        }
+        self.serve_with(super::here_runner::HereRunner::on(None));
+    }
+
     /// Serve this guest's mailboxes on `opener`'s scheduler, named `name` there (EXEC-CONC-7): its own queue
     /// gives way to the opener's calling-thread queue, or to the scheduler threads that run the opener.
     pub(crate) fn serve_as_guest_of(self: &Arc<Self>, opener: &RuntimeKernel, name: &str) -> Result<(), KernelError> {
@@ -212,6 +227,19 @@ impl RuntimeKernel {
         };
         *self.owners.guest_name.write() = Some(Arc::from(name));
         self.serve_with(super::here_runner::HereRunner::on(queue));
+        // On scheduler threads each pool wakes its host itself: a guest's turns wake its opener's.
+        if opener.owners.threads() {
+            let (guest, opened_by) = (Arc::downgrade(&self.owners), Arc::downgrade(&opener.owners));
+            self.on_landed(Arc::new(move || {
+                let (Some(guest), Some(opened_by)) = (guest.upgrade(), opened_by.upgrade()) else { return };
+                // The opener's latch decides what its host hears; the guest's never holds a wake back.
+                guest.host.taken();
+                if let Some(program) = opened_by.program.upgrade() {
+                    program.ring_host();
+                }
+                opened_by.host.tell_until_taken();
+            }));
+        }
         Ok(())
     }
 
@@ -469,6 +497,11 @@ impl OwnerPool {
     pub(super) fn run_driver_mail(self: &Arc<Self>, kernel: &RuntimeKernel, id: &ProcessId, mail: crate::kernel::store_park::DriverMail) {
         let ProcessId::Driver(name) = id else { return };
         let turn = DriverTurn { pool: self, id };
+        // Held until what this turn decided is sent.
+        let answer = match &mail {
+            crate::kernel::store_park::DriverMail::Registered(answer) => Some(Arc::clone(answer)),
+            _ => None,
+        };
         let facts = crate::kernel::store_park::DriverFacts { max_open: kernel.io.max_open_of(name), now: kernel.clock_now(), wait: self.next_wait(), registered: kernel.program().driver_registration(name), declines: &|chain, origin| self.join_closes_cycle(chain, origin) };
         let mut sends = self.procs.with_or_new(id, |proc| proc.driver.get_or_insert_with(Default::default).take(mail, &facts));
         if let Some((asker, origin)) = sends.moved.take() {
@@ -479,6 +512,7 @@ impl OwnerPool {
             let frame = ProcessId::store_call(pass.key());
             self.mail(frame, OwnerMessage::Pass(pass));
         }
+        drop(answer);
         core::mem::forget(turn);
     }
 

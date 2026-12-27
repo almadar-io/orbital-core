@@ -42,7 +42,7 @@ fn deliveries(listener_arm_from: &str) -> usize {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(schema).unwrap();
     door::run(&k.program_turn(), "Detail", None, "INIT", Value::Null)
@@ -80,7 +80,7 @@ fn control_a_listener_of_an_unhandled_emit_also_takes_it_once() {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(schema).unwrap();
     let ran = door::run(&k.program_turn(), "Detail", None, "INIT", Value::Null)

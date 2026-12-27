@@ -386,7 +386,7 @@ pub(crate) struct OwnerPool {
     /// Which run queue this pool's mailboxes start on, so the pools of a process spread over the scheduler's queues; the
     /// pool's identity among the pools of a process.
     id: u64,
-    /// Whether scheduler threads run this pool's mailboxes; else the calling thread does ([`super::scheduler::here`]).
+    /// Whether scheduler threads run this pool's mailboxes; else the calling thread does ([`super::scheduler::driven`]).
     threads: std::sync::atomic::AtomicBool,
     /// Whether this pool's program follows a controlled schedule ([`RuntimeKernel::follow_schedule`]): set once, never
     /// taken back. It is read wherever a message is queued or passes a schedule point, so a program that follows none
@@ -422,6 +422,9 @@ mod posted_dispatch_tests;
 
 #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
 mod store_call_tests;
+
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+mod shared_row_read_tests;
 
 #[cfg(test)]
 mod due_tick_wake_tests;

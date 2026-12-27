@@ -37,7 +37,7 @@ impl Drop for LaterParked {
 type TurnBack = Box<dyn FnOnce(HostParked, Vec<crate::resumable::IoReply>) + Send>;
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-type LandingHold = Option<super::scheduler::here::Landing>;
+type LandingHold = Option<super::scheduler::driven::Landing>;
 
 /// No other thread lands an answer here, so no drain waits for one.
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
@@ -45,7 +45,7 @@ type LandingHold = Option<std::convert::Infallible>;
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 fn landing_on(pool: &OwnerPool) -> LandingHold {
-    pool.runner().and_then(|runner| super::scheduler::here::Landing::on(runner, |runner| runner.here_queue()))
+    pool.runner().and_then(|runner| super::scheduler::driven::Landing::on(runner, |runner| runner.lane()))
 }
 
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]

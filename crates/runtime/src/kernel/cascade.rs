@@ -339,6 +339,11 @@ impl RuntimeKernel {
         Arc::clone(program.facts.page_placement.get_or_init(|| Arc::new(self.build_page_placement(&program))))
     }
 
+    /// [`Self::browser_placed`] as a set, over a snapshot not published yet.
+    pub(super) fn browser_placed_in(&self, program: &super::program_snapshot::ProgramSnapshot) -> HashSet<String> {
+        self.build_page_placement(program).browser_run
+    }
+
     fn build_page_placement(&self, program: &super::program_snapshot::ProgramSnapshot) -> PagePlacement {
         let by_page: HashMap<String, HashSet<String>> =
             Self::placed_by_route_page_of(program).into_iter().map(|(page, placed)| (page, placed.into_iter().collect())).collect();
@@ -586,7 +591,7 @@ impl crate::kernel::Turn<'_> {
                 }
                 admitted
             })
-            .filter(|listener| match self.kernel().ensure_trait_loaded(&listener.trait_name) {
+            .filter(|listener| match self.load_trait(&listener.trait_name) {
                 Ok(()) => true,
                 Err(_) if self.kernel().host_reads_lazy_files() => {
                     tracing::debug!(trait_name = %listener.trait_name, "lazy listener skipped: its host reads the page's file when it opens, and none opened");
@@ -892,7 +897,7 @@ mod hop_tests {
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(crate::os_host::OsHandles::default());
         let native = Arc::new(crate::native_host::NativeHost::new(
@@ -976,7 +981,7 @@ mod hop_tests {
 
     #[test]
     fn a_loaded_listener_its_guard_refuses_is_a_refused_hop_beside_the_counted_fanout() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         let schema = from_json_value(&json!({ "name": "guarded", "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
@@ -1007,7 +1012,7 @@ mod hop_tests {
     /// EXEC-TRACE-2: a `listens` guard saying no is `declined`.
     #[test]
     fn a_listener_its_guard_leaves_out_is_a_skipped_hop_naming_the_guard() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         kernel.set_lazy_source(Arc::new(Unread));
         let listens = json!([{ "event": "PING", "triggers": "HEARD", "guard": ["=", "@payload.ok", true], "source": { "kind": "any" } }]);
         let schema = from_json_value(&json!({ "name": "App", "typeContractVersion": 1,
@@ -1063,7 +1068,7 @@ mod hop_tests {
                 { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Clock" }] }
             ] }] }))
         .unwrap();
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         kernel.register_schema(schema).unwrap();
         let setup = EventRequest { client_id: Some("tab".to_string()), mount: Some(Vec::new()), ..Default::default() };
         // On the program's own door: the client channel refuses an empty batch with no route before admitting it.

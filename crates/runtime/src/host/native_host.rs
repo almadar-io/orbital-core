@@ -683,7 +683,7 @@ pub(crate) mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             source.clone(),
-            crate::config::KernelConfig { environment: RuntimeEnvironment::Server, runtime_rows_in_kernel: true, ..Default::default() },
+            crate::config::KernelConfig { environment: RuntimeEnvironment::Server, runtime_rows_in_kernel: true, ..crate::support::config() },
         );
         kernel.register_schema(schema).unwrap();
         GuestKernel(Some(crate::kernel::GuestSession::fresh(kernel, source, None)))

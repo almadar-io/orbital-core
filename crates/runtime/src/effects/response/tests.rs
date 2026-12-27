@@ -292,6 +292,7 @@ fn empty_result(new_state: &str, executed: bool) -> ProcessEventResult {
         failure: None,
         callsite_payload: None,
         written: crate::shared_entity::SharedEntity::null(),
+        drew: None,
     }
 }
 
@@ -924,7 +925,7 @@ fn a_response_stamps_the_hops_its_outcomes_ran_and_none_for_no_outcomes() {
     let kernel = crate::kernel::RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         std::sync::Arc::new(crate::entity_source::InMemoryEntityCache::new()),
-        crate::config::KernelConfig::default(),
+        crate::support::config(),
     );
     let mut response = super::EventResponse::success("");
     response.transitions = Some(Vec::new());

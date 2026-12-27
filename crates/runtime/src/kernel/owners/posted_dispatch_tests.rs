@@ -4,7 +4,7 @@
     // Control: a host's thread running nothing in place is no opener's turn.
     #[test]
     fn control_a_thread_running_nothing_in_place_is_no_openers_turn() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::config::KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::support::config());
         let turn = kernel.program_turn();
         assert_eq!((turn.guest_opener_turn(false), turn.guest_opener_turn(true)), (Some(false), Some(false)));
     }

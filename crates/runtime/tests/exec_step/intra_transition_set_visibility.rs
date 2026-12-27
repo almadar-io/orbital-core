@@ -103,7 +103,7 @@ fn kernel_with(schema: OrbitalSchema, cache: Arc<InMemoryEntityCache>) -> std::s
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         cache as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     kernel.register_schema(schema).unwrap();
     kernel
@@ -205,7 +205,7 @@ fn control_flow_reads_the_transitions_earlier_sets() {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     kernel.register_schema(compound_schema()).unwrap();
     let outcomes = crate::support::door::run(&kernel.program_turn(), "T", None, "GO", Value::Null).unwrap();

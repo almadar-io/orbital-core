@@ -90,7 +90,7 @@
     }
 
     fn kernel() -> Arc<RuntimeKernel> {
-        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default())
+        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER))
     }
 
     /// A host that registers its guest's program on a kernel of its own and runs nothing.

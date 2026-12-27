@@ -74,7 +74,7 @@ fn program_wide_schema() -> OrbitalSchema {
 
 #[test]
 fn q2_an_unasked_tick_runs_once() {
-    let server = EmbeddedServer::new(program_wide_schema()).unwrap();
+    let server = EmbeddedServer::new(program_wide_schema(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
     server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
     server.drive_due(0);
@@ -87,7 +87,7 @@ fn q2_an_unasked_tick_runs_once() {
 // G-CROSS-1142: a session trait's tick is each holding session's own process stepping.
 #[test]
 fn a_session_traits_tick_steps_each_mounted_sessions_instance() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
     server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
     fire(&server);
@@ -100,7 +100,7 @@ fn a_session_traits_tick_steps_each_mounted_sessions_instance() {
 fn one_sessions_parked_tick_does_not_delay_another_sessions_tick() {
     let mut program = serde_json::to_value(schema()).unwrap();
     program["orbitals"][0]["traits"][0]["ticks"][0]["effects"] = json!([["emit", "PULSED", {}], ["call-service", "svc", "work", {}]]);
-    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
     server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
     fire(&server);
@@ -124,7 +124,7 @@ fn one_sessions_parked_tick_does_not_delay_another_sessions_tick() {
 fn parked_beats() -> (EmbeddedServer, [u64; 2], Vec<(u64, ServerProgress)>) {
     let mut program = serde_json::to_value(schema()).unwrap();
     program["orbitals"][0]["traits"][0]["ticks"][0]["effects"] = json!([["emit", "PULSED", {}], ["call-service", "svc", "work", {}]]);
-    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
     let streams = ["tab-1", "tab-2"].map(|tab| {
         server.mount_client(tab, "Source", vec!["Ticker".to_string()]);
         server.open_live_stream(tab, None).expect("the client opens its stream")
@@ -164,7 +164,7 @@ fn a_second_timer_beats(closed: bool) -> bool {
     late["name"] = json!("late");
     late["interval"] = json!(500);
     program["orbitals"][0]["traits"][0]["ticks"] = json!([tick, late]);
-    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
     let stream = server.open_live_stream("tab-1", None).expect("the client opens its stream");
     fire(&server);
@@ -204,7 +204,7 @@ fn control_a_session_with_its_stream_open_outlives_its_parked_beat() {
 
 #[test]
 fn an_asked_firing_answers_after_every_sessions_beat_ran() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
     server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
     let (sent, result) = server.kernel().fire_due_tick("Ticker", "beat", None);
@@ -229,7 +229,7 @@ fn asks(server: &EmbeddedServer) -> Vec<(u64, ServerProgress)> {
 fn one_sessions_parked_beat_under_an_asked_pass_does_not_hold_another_sessions_next_beat() {
     let mut program = serde_json::to_value(schema()).unwrap();
     program["orbitals"][0]["traits"][0]["ticks"][0]["effects"] = json!([["emit", "PULSED", {}], ["call-service", "svc", "work", {}]]);
-    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
     server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
     server.drive_due(0);
@@ -256,7 +256,7 @@ fn control_each_holding_session_steps_once_per_beat() {
         { "from": "idle", "to": "seen", "event": "ACTED" },
         { "from": "seen", "to": "idle", "event": "ACTED" }
     ]);
-    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
     server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
     fire(&server);
@@ -270,7 +270,7 @@ fn control_each_holding_session_steps_once_per_beat() {
 
 #[test]
 fn control_an_ended_sessions_instance_no_longer_ticks() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
     server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
     server.kernel().free_session("tab-2");
@@ -286,7 +286,7 @@ fn unheld_background_pulses(paged: bool) -> usize {
     if !paged {
         program["orbitals"][0]["pages"] = json!([]);
     }
-    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
     server.drive_due(0);
     let request = server.drive_due(10).requests.remove("Source").and_then(|mut ticks| ticks.pop()).expect("the kernel mints the due beat");
     let ServerProgress::Done(response) = server.start("Source", request).unwrap() else { panic!("the fixture asks the host for nothing") };
@@ -307,7 +307,7 @@ fn control_a_trait_no_page_lists_still_ticks_once() {
 fn background_wake(sessions: &[&str]) -> Option<u64> {
     let mut program = serde_json::to_value(schema()).unwrap();
     program["orbitals"][0]["traits"][0]["ticks"][0]["runsInBackground"] = json!(true);
-    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
     for session in sessions {
         server.mount_client(session, "Source", vec!["Ticker".to_string()]);
     }
@@ -361,7 +361,7 @@ fn q2_a_deadline_fires_as_the_program_whoever_armed_it() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let now = Arc::clone(&clock);
     let kernel = crate::support::TestKernel::server()
-        .config({ let mut c = KernelConfig::default(); c.clock = Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)); c })
+        .config({ let mut c = KernelConfig::new(crate::support::SCHEDULER); c.clock = Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)); c })
         .register(boot_timer_schema());
     crate::support::door::run(&kernel.host_turn(Some("ana")), "Desk", None, "GO", Value::Null).unwrap();
     clock.store(1_800_000_000_500, Ordering::SeqCst);
@@ -374,7 +374,7 @@ fn q2_a_deadline_fires_as_the_program_whoever_armed_it() {
 
 #[test]
 fn control_the_program_sessions_instance_is_not_the_one_that_hears_it() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab", "Source", vec!["Ticker".to_string()]);
     fire(&server);
     assert_eq!(stage_in(&server, None), "", "the program session holds no instance of a page trait, so none heard it (EXEC-ENDPOINT-3)");
@@ -382,7 +382,7 @@ fn control_the_program_sessions_instance_is_not_the_one_that_hears_it() {
 
 #[test]
 fn control_a_session_that_never_mounted_the_trait_hears_nothing() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab", "Source", vec!["Ticker".to_string()]);
     fire(&server);
     assert_eq!(stage_in(&server, Some("other")), "", "a session that never mounted the trait holds no instance, so none heard it (EXEC-ENDPOINT-3)");
@@ -405,7 +405,7 @@ fn acted_frames(server: &EmbeddedServer, clients: [&str; 2]) -> [usize; 2] {
 // A session's beat is a due tick of that session: its outcome is published to it (EXEC-DIST-9).
 #[test]
 fn a_session_ticks_emit_reaches_that_sessions_client() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
     server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
     fire(&server);
@@ -414,7 +414,7 @@ fn a_session_ticks_emit_reaches_that_sessions_client() {
 
 #[test]
 fn control_a_program_wide_ticks_emit_reaches_its_listener() {
-    let server = EmbeddedServer::new(program_wide_schema()).unwrap();
+    let server = EmbeddedServer::new(program_wide_schema(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "View", vec!["Stage".to_string()]);
     server.mount_client("tab-2", "Source", Vec::new());
     server.drive_due(0);
@@ -441,7 +441,7 @@ fn deadline_schema() -> OrbitalSchema {
 
 #[test]
 fn a_session_armed_deadline_row_ticks_emit_reaches_that_sessions_client() {
-    let server = EmbeddedServer::new(deadline_schema()).unwrap();
+    let server = EmbeddedServer::new(deadline_schema(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
     server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
     crate::support::door::run(&server.kernel().host_turn(Some("tab-1")), "Ticker", None, "ARM", Value::Null).unwrap();
@@ -459,7 +459,7 @@ fn owned_job(step_owner: Option<&str>) -> EmbeddedServer {
     if let Some(owner) = step_owner {
         ticker["config"] = json!({ "stepOwner": { "type": "string", "values": ["viewer", "program", "row"], "default": owner } });
     }
-    EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap()
+    EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap()
 }
 
 /// How often the beat ran by its own clock, over two intervals, driven only at the instants the kernel names.
@@ -515,13 +515,13 @@ fn beat_went_through_the_program(server: &EmbeddedServer) -> bool {
 // EXEC-TICK-10: a session's beat is mailed to that session; the program's process is not between them.
 #[test]
 fn a_session_traits_beat_is_no_message_of_the_program() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     assert!(!beat_went_through_the_program(&server));
     assert_eq!(stage_in(&server, Some("tab-1")), "seen");
 }
 
 #[test]
 fn control_a_program_wide_beat_is_a_message_of_the_program() {
-    let server = EmbeddedServer::new(program_wide_schema()).unwrap();
+    let server = EmbeddedServer::new(program_wide_schema(), crate::support::SCHEDULER).unwrap();
     assert!(beat_went_through_the_program(&server));
 }

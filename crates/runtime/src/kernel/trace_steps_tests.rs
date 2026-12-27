@@ -26,7 +26,7 @@ fn kernel() -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(schema).unwrap();
     kernel

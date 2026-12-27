@@ -5,6 +5,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::effects::response::{EventRequest, RequestPlace};
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
+use orbital_core_runtime::entity_source::EntitySource;
 use orbital_core_runtime::resumable::{IoAnswer, IoReply, IoRequest, PendingRequest};
 use serde_json::{json, Value as Json};
 use std::collections::HashMap;
@@ -69,9 +70,30 @@ fn program() -> OrbitalSchema {
                 on("ready", "ready", "WROTE", json!([["emit", "ROWS_WRITTEN", { "key": "@entity.key", "outcomes": "@payload.value.outcomes" }]]))
             ] } });
 
+    // A shared row of a route page, read through membership; `Mirror` is a session trait beside it.
+    let note = json!({ "name": "Note", "persistence": "runtime", "read_policy": held("channel"),
+        "access_waivers": { "create_anyone": true, "update_anyone": true }, "update_policy": true, "delete_policy": true, "fields": fields(&["id", "channel", "title"]) });
+    let desk = json!({ "name": "Desk", "linkedEntity": "Note",
+        "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [arm("GO", json!([["emit", "WORK", { "key": "@payload.key" }]]))] } });
+    let line = json!({ "name": "Line", "linkedEntity": "Note",
+        "emits": [{ "event": "SAID", "scope": "external", "payloadSchema": [] }],
+        "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            arm("WORK", json!([])),
+            arm("SHOW", json!([["render-ui", "main", { "type": "typography", "content": "@entity.title" }]])),
+            arm("WRITE", json!([["set", "@entity.channel", "c1"], ["set", "@entity.title", "news"], ["emit", "SAID", {}]])),
+            arm("NAME", json!([["set", "@entity.channel", "c1"], ["set", "@entity.title", "@payload.title"]])),
+            arm("SAVE", json!([["set", "@entity.channel", "c1"], ["set", "@entity.title", "news"], ["persist", "update", "Note", "@entity"]]))
+        ] } });
+    let mirror = json!({ "name": "Mirror", "linkedEntity": "Note",
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [arm("LOOK", json!([])), arm("SHOW", json!([["render-ui", "main", { "type": "typography", "content": "@entity.title" }]]))] } });
+
     from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [
-        { "name": "Main", "entity": message, "auxiliaryEntities": [channel, member], "traits": [chat, watcher, slow],
-          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Slow" }] }, { "name": "Home", "path": "/", "traits": [{ "ref": "Watcher" }] }] },
+        { "name": "Main", "entity": message, "auxiliaryEntities": [channel, member, note], "traits": [chat, watcher, slow, desk, line, mirror],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Slow" }] }, { "name": "Home", "path": "/", "traits": [{ "ref": "Watcher" }, { "ref": "Desk" }, { "ref": "Line" }, { "ref": "Mirror" }] }] },
+
         { "name": "Rows",
           "entity": { "name": "Flight", "persistence": "runtime", "read_policy": true,
               "access_waivers": { "create_anyone": true }, "update_policy": true, "delete_policy": true, "fields": fields(&["id", "key"]) },
@@ -89,7 +111,7 @@ struct Chat {
 impl Chat {
     /// `ann` belongs to `c1`; `bob` belongs to nothing.
     fn new() -> Chat {
-        let server = EmbeddedServer::new(program()).unwrap();
+        let server = EmbeddedServer::new(program(), crate::support::SCHEDULER).unwrap();
         identity::enable(server.kernel(), &[]);
         for who in ["ann", "bob"] {
             crate::support::mount_session(&server, "Main", who);
@@ -254,8 +276,71 @@ fn control_a_non_member_reads_no_row_on_its_open_stream() {
     assert!(!read.contains("\"x1\"") && read.contains("LATER"), "{read}");
 }
 
+/// What `who`, with row `k1` of `Line` open, reads on its stream after a program step writes the row.
+fn watched(who: &str) -> String {
+    let mut chat = Chat::new();
+    let stream = chat.server.open_live_stream(who, None).unwrap();
+    chat.server.kernel().mount_client(who, "Main", ["Line"]);
+    chat.server.kernel().note_open_for_test(who, "Line", "k1");
+    let outcomes = chat.server.kernel().detached_turn().dispatch("Line", Some("k1"), "WRITE", Value::Null).unwrap();
+    assert!(outcomes.iter().any(|(_, result)| result.executed), "{outcomes:?}");
+    pushed_to(&mut chat, stream)
+}
+
+/// What the host reads on `stream` once it has released to the streams what a watcher's turn published.
+fn pushed_to(chat: &mut Chat, stream: u64) -> String {
+    chat.run_all();
+    for item in chat.server.wake(0).relayed {
+        chat.server.live_release(&serde_json::to_string(&item).unwrap()).expect("the item is released");
+    }
+    chat.run_all();
+    read_out(&chat.server, stream)
+}
+
+#[test]
+fn a_watching_member_is_pushed_a_row_whose_read_waits_for_the_store() {
+    let read = watched("ann");
+    assert!(read.contains("news"), "{read}");
+}
+
+#[test]
+fn control_a_watching_non_member_is_pushed_nothing_of_the_row() {
+    let read = watched("bob");
+    assert!(!read.contains("news"), "{read}");
+}
+
+/// [`watched`] where `who` also holds `Mirror`, its own session's trait over the row, and the step saves the row.
+fn mirrored(who: &str) -> String {
+    let mut chat = Chat::new();
+    let stream = chat.server.open_live_stream(who, None).unwrap();
+    chat.server.kernel().mount_client(who, "Main", ["Line", "Mirror"]);
+    chat.server.kernel().note_open_for_test(who, "Line", "k1");
+    let row = from_json_value(&json!({ "id": "k1", "channel": "c1", "title": "open" })).unwrap();
+    chat.server.kernel().entity_source().write("Note", "k1", &row).unwrap();
+    chat.server.kernel().host_turn(Some(who)).dispatch("Mirror", Some("k1"), "LOOK", Value::Null).unwrap();
+    chat.run_all();
+    read_out(&chat.server, stream);
+    let outcomes = chat.server.kernel().detached_turn().dispatch("Line", Some("k1"), "SAVE", Value::Null).unwrap();
+    assert!(outcomes.iter().any(|(_, result)| result.executed && result.effect_results.iter().all(|effect| !effect.is_failed())), "{outcomes:?}");
+    pushed_to(&mut chat, stream)
+}
+
+#[test]
+fn a_watching_members_sibling_keeps_a_saved_row_whose_read_waits_for_the_store() {
+    let read = mirrored("ann");
+    assert!(read.contains("news") && read.contains("Mirror"), "{read}");
+    assert!(!read.contains(r#"del\",\"Mirror"#), "{read}");
+}
+
+#[test]
+fn control_a_watching_non_members_sibling_is_pushed_nothing_of_the_saved_row() {
+    let read = mirrored("bob");
+    assert!(!read.contains("news"), "{read}");
+}
+
 #[test]
 fn a_program_part_waiting_on_its_host_holds_up_no_answer() {
+
     let mut chat = Chat::new();
     let wait = EventRequest { event: "WAIT".to_string(), target_trait: Some("Slow".to_string()), ..Default::default() };
     // Asked in the program's process, so its ask comes under a ticket of its own; it is left unanswered.
@@ -348,6 +433,71 @@ fn a_later_requests_answer_lands_while_an_earlier_ones_rows_are_still_being_judg
     let resumed = chat.server.resume(flight, replies).expect("the read is answered");
     let (late, _) = chat.drive(resumed, false);
     assert_eq!(late.len(), 1, "request 1's answer lands after request 2's: {late:?}");
+}
+
+impl Chat {
+    /// Runs the mail and answers every ask; with `hold`, the first membership read is left unanswered and returned.
+    fn run_holding(&mut self, hold: bool) -> Option<Unanswered> {
+        let mut held = None;
+        while let Some((_, progress)) = self.server.next() {
+            let mut at = progress.expect("nothing is refused");
+            while let ServerProgress::Await { flight, requests } = at {
+                if hold && held.is_none() && reads_members(&requests) {
+                    held = Some((flight, requests));
+                    break;
+                }
+                let replies = self.replies(&requests);
+                at = self.server.resume(flight, replies).expect("the ask is answered");
+            }
+        }
+        held
+    }
+
+    /// The titles of the steps the host is now relayed, in order.
+    fn relayed_titles(&self) -> Vec<&'static str> {
+        let relayed = self.server.wake(0).relayed;
+        relayed
+            .iter()
+            .filter(|item| item.dispatch.is_some())
+            .filter_map(|item| {
+                let item = serde_json::to_string(item).unwrap();
+                ["earlier-step", "later-step"].into_iter().find(|title| item.contains(title))
+            })
+            .collect()
+    }
+}
+
+/// What `ann`, with rows `k1` and `k2` of `Line` open, is relayed for a program step on `k1` and then one on `second`,
+/// before and after the first step's membership read is answered; the second's is answered at once.
+fn pushed_while_the_first_waits(second: &str) -> (Vec<&'static str>, Vec<&'static str>) {
+    let mut chat = Chat::new();
+    chat.server.kernel().mount_client("ann", "Main", ["Line"]);
+    chat.server.kernel().note_open_for_test("ann", "Line", "k1");
+    chat.server.kernel().note_open_for_test("ann", "Line", "k2");
+    for (row, title) in [("k1", "earlier-step"), (second, "later-step")] {
+        let payload = from_json_value(&json!({ "title": title })).unwrap();
+        chat.server.kernel().detached_turn().dispatch("Line", Some(row), "NAME", payload).unwrap();
+    }
+    let (flight, requests) = chat.run_holding(true).expect("the first judgement asks the store");
+    let before = chat.relayed_titles();
+    let replies = chat.replies(&requests);
+    chat.server.resume(flight, replies).expect("the read is answered");
+    chat.run_holding(false);
+    (before, chat.relayed_titles())
+}
+
+#[test]
+fn a_rows_later_step_is_not_pushed_ahead_of_one_still_being_judged() {
+    let (before, after) = pushed_while_the_first_waits("k1");
+    assert!(before.is_empty(), "{before:?}");
+    assert_eq!(after, ["earlier-step", "later-step"]);
+}
+
+#[test]
+fn control_another_rows_step_does_not_wait_for_that_judgement() {
+    let (before, after) = pushed_while_the_first_waits("k2");
+    assert_eq!(before, ["later-step"]);
+    assert_eq!(after, ["earlier-step"]);
 }
 
 #[test]

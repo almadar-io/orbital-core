@@ -84,7 +84,7 @@ fn seen(response: &EventResponse) -> Json {
 
 #[test]
 fn g_orb_668_a_persona_switch_on_a_parameterised_page_re_runs_init_with_the_route_params_as_the_new_viewer() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let opened = start(&server, mount("tab-a", Some("/forms/7")));
     assert!(opened.success, "{:?}", opened.error);
     assert_eq!(seen(&opened), json!("7/anonymous"));
@@ -98,7 +98,7 @@ fn g_orb_668_a_persona_switch_on_a_parameterised_page_re_runs_init_with_the_rout
 
 #[test]
 fn control_a_session_that_never_opened_the_page_is_refused_the_same_re_init() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     start(&server, mount("tab-a", Some("/forms/7")));
     crate::support::mount_session(&server, "Main", "tab-b");
     start(&server, sign_in("tab-b"));

@@ -40,25 +40,23 @@ pub(crate) fn drain_posted(pool: &OwnerPool, ran: impl Fn() -> bool) -> Result<(
 
 /// [`drain_posted`] for a sender that owes its caller nothing from the drain: from inside a turn it does nothing.
 pub(crate) fn drain_if_outside_turn(pool: &OwnerPool, ran: impl Fn() -> bool) {
-    if !super::here::in_turn() {
+    if !super::in_turn() {
         // A diverged recording still refuses the next drain.
         let _ = host_wait::drain_here_until(pool, ran);
     }
 }
 
-/// Serve the scheduler until the dispatch posted under `token` lands `reply` or `on_ask` takes an ask; refused inside a turn.
+/// Serve the scheduler until the dispatch posted under `token` lands `reply` or `on_ask` takes an ask; refused inside a
+/// turn. On scheduler threads the calling thread sleeps until then, so a host whose thread must not block asks
+/// [`RuntimeKernel::notify_posted`] instead.
 pub(crate) fn drive(kernel: &RuntimeKernel, token: u64, reply: &ViewerReply, on_ask: &mut dyn FnMut(u64) -> OnAsk) -> Result<Driven, KernelError> {
     refuse_in_turn()?;
     let pool = kernel.owner_pool();
-    // A host of a kernel on scheduler threads is told only what has already landed.
-    if pool.threads() {
-        return Ok(if reply.ready() { Driven::Replied } else { Driven::Idle });
-    }
     loop {
         let slot = Arc::new(CallSlot::<Notice>::new("a posted dispatch".to_string(), None));
         let fill = Arc::clone(&slot);
         kernel.notify_posted(token, reply.landing(), Box::new(move |notice| fill.fill(Ok(notice))))?;
-        match host_wait::wait_in_place_woken(pool, "the dispatch", || slot.ready(), |wake| slot.when_ready(wake), || slot.wait_landed()) {
+        match host_wait::wait_for_notice(pool, || slot.ready(), |wake| slot.when_ready(wake), || slot.wait_landed()) {
             Ok(()) => {}
             Err(KernelError::SelfWait(_)) => return Ok(Driven::Idle),
             Err(failed) => return Err(failed),
@@ -90,7 +88,7 @@ mod tests {
     type Seen = Result<Driven, String>;
 
     fn host_answered() -> Arc<RuntimeKernel> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         kernel.answer_calls_by_host();
         kernel
     }

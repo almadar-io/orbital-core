@@ -16,7 +16,7 @@ use std::time::Duration;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-use super::here::HereQueue;
+use super::driven::DrivenLane;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 use super::Ready;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -79,7 +79,7 @@ pub(crate) enum Timer {
     /// A waiting answer's timeout: a turn of the scheduler ends the call, as its wakes are its waiter's work.
     Answer(Ready),
     /// A follow's wait ran out: it is marked and the queue's drains are woken.
-    Stall { expired: Arc<AtomicBool>, queue: Weak<HereQueue> },
+    Stall { expired: Arc<AtomicBool>, queue: Weak<DrivenLane> },
     /// A `program/dispatch { reply }` wait ran out: its route is sent to a worker.
     Reply(Weak<CallGate>),
     #[cfg(test)]

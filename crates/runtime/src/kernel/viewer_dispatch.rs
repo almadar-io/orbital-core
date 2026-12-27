@@ -585,7 +585,7 @@ mod tests {
     type Heard = Arc<Mutex<Option<(bool, Result<(), Down>)>>>;
 
     fn kernel() -> Arc<RuntimeKernel> {
-        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::config::KernelConfig::default())
+        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::support::config())
     }
 
     /// Records whether the continuation ran on a mailbox message, and how it was answered.

@@ -68,7 +68,7 @@ fn mount_beside_an_unloaded_listener(loader_mode: &str) -> Result<orbital_core_r
         }]
     }))
     .unwrap();
-    let embedded = orbital_core_runtime::embed::EmbeddedKernel::with_lazy_source(schema, "c1", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy))).unwrap();
+    let embedded = orbital_core_runtime::embed::EmbeddedKernel::with_lazy_source(schema, "c1", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy)), crate::support::SCHEDULER).unwrap();
     let seeds = embedded.route_mounts("/clients");
     assert_eq!(seeds.len(), 1, "{seeds:?}");
     embedded.dispatch_route_mount(Some("/clients"), &seeds, None, Value::Null)

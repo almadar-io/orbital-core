@@ -132,7 +132,7 @@ fn a_packed_list_persists_and_reads_back_equal() {
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use std::sync::Arc;
     let host = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(HostAnswered), KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(HostAnswered), KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(crate::support::schema(json!({
         "name": "Saver",
         "typeContractVersion": 1, "orbitals": [{

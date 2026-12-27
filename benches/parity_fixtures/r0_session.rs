@@ -35,7 +35,7 @@ impl Driver for R0Driver {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            Default::default(),
+            KernelConfig::new(orbital_core::runtime::config::HostScheduler::CallingThread),
         );
         kernel
             .register_schema(schema)

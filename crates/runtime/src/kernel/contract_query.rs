@@ -677,7 +677,7 @@ pub fn contract_query_without_program(query: ContractQuery) -> Result<serde_json
     RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         std::sync::Arc::new(crate::entity_source::InMemoryEntityCache::new()),
-        crate::config::KernelConfig::default(),
+        crate::config::KernelConfig::new(crate::config::HostScheduler::CallingThread),
     )
     .contract_query(query)
 }
@@ -720,7 +720,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "App",
@@ -789,7 +789,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "App",
@@ -858,7 +858,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "App",
@@ -902,7 +902,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "App",
@@ -937,7 +937,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "App",
@@ -1299,7 +1299,7 @@ mod tests {
                 &RuntimeKernel::new(
                     RuntimeEnvironment::Server,
                     Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-                    KernelConfig::default()
+                    KernelConfig::new(crate::support::SCHEDULER)
                 ),
                 json!({ "kind": "findInbound", "name": "hook" })
             )
@@ -1442,7 +1442,7 @@ mod tests {
         let with_identity = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "App", "typeContractVersion": 1,
@@ -1485,7 +1485,7 @@ mod tests {
         let k = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         let entity = |name: &str, access: serde_json::Value| {
             let mut entity = json!({ "name": name, "persistence": "persistent", "collection": name, "fields": [{ "name": "id", "type": "string" }] });

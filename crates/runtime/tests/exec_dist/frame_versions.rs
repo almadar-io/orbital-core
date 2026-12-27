@@ -63,7 +63,7 @@ fn held(frames: &BTreeMap<String, orbital_core_base::value::ValueMap>) -> serde_
 
 #[test]
 fn a_session_numbers_its_deltas_and_ops_are_absolute() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     let first = send(&server, request("SET_V", "tab", "v", "one"));
     let first = delta(&first);
@@ -86,7 +86,7 @@ fn a_session_numbers_its_deltas_and_ops_are_absolute() {
 
 #[test]
 fn an_empty_diff_is_no_delta_and_no_version_bump() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     send(&server, request("SET_V", "tab", "v", "one"));
     let repeat = send(&server, request("SET_V", "tab", "v", "one"));
@@ -102,7 +102,7 @@ fn an_empty_diff_is_no_delta_and_no_version_bump() {
 
 #[test]
 fn frames_since_the_current_version_is_empty_and_any_other_is_a_snapshot() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     send(&server, request("SET_V", "tab", "v", "one"));
     send(&server, request("SET_W", "tab", "w", "two"));
@@ -137,7 +137,7 @@ fn frames_since_the_current_version_is_empty_and_any_other_is_a_snapshot() {
 
 #[test]
 fn a_fork_keeps_no_record_and_its_delta_has_no_cursor() {
-    let fork = EmbeddedServer::new(schema())
+    let fork = EmbeddedServer::new(schema(), crate::support::SCHEDULER)
         .unwrap()
         .fork_session()
         .unwrap();
@@ -169,7 +169,7 @@ fn a_fork_keeps_no_record_and_its_delta_has_no_cursor() {
 
 #[test]
 fn an_ended_sessions_record_is_freed_with_it() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     let stream = server.open_session_stream("tab");
     send(&server, request("SET_V", "tab", "v", "one"));
@@ -183,7 +183,7 @@ fn an_ended_sessions_record_is_freed_with_it() {
 }
 
 fn client() -> EmbeddedKernel {
-    EmbeddedKernel::new(schema(), "tab").unwrap()
+    EmbeddedKernel::new(schema(), "tab", crate::support::SCHEDULER).unwrap()
 }
 
 fn answer(frames: FrameDelta) -> EventResponse {
@@ -374,7 +374,7 @@ fn what_a_client_paints_is_its_own_sealed_delta_of_what_the_server_wrote() {
 
 #[test]
 fn one_set_op_carries_every_frame_and_field_a_dispatch_changed() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     send(&server, request("SET_V", "tab", "v", "one"));
     let first = send(&server, request("SET_V", "tab", "v", "two"));
@@ -402,7 +402,7 @@ fn a_server_tick_writes_the_program_sessions_frame_and_no_clients_view() {
         }]
     }))
     .unwrap();
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     send(
         &server,
@@ -429,7 +429,7 @@ fn identity_client() -> EmbeddedKernel {
 }
 
 fn identity_server() -> EmbeddedServer {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     identity::enable(server.kernel(), &["role"]);
     server
 }
@@ -527,7 +527,7 @@ fn hosted_send(server: &EmbeddedServer, orbital: &str, target: &str, event: &str
 
 #[test]
 fn a_host_endpoint_orbitals_write_never_enters_the_clients_view_record() {
-    let server = EmbeddedServer::new(hosted_schema()).unwrap();
+    let server = EmbeddedServer::new(hosted_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     let first = hosted_send(&server, "Main", "Writer", "SET_V", "one");
     let first_to = delta(&first).to;
@@ -573,7 +573,7 @@ fn keyed_host_schema(host_pages: serde_json::Value, home_lists: &[&str]) -> Orbi
 }
 
 fn runner_ops(schema: OrbitalSchema) -> Vec<String> {
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     let mount = EventRequest { client_id: Some("tab".to_string()), mount: Some(Vec::new()), frames_protocol: 2, ..Default::default() };
     done(server.start("Main", mount).unwrap());
     let response = send(&server, EventRequest { frames_protocol: 2, ..request("SET_V", "tab", "v", "s1") });
@@ -675,7 +675,7 @@ fn control_a_frame_without_an_id_is_the_frame_the_traits_own_step_reads() {
 #[test]
 fn a_client_named_for_the_program_session_is_refused_and_leaves_its_records_alone() {
     for reserved in ["$program", ""] {
-        let server = EmbeddedServer::new(schema()).unwrap();
+        let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
         let program_before = server.kernel().program_turn().frames_since(0);
         let mount = EventRequest { client_id: Some(reserved.to_string()), mount: Some(Vec::new()), ..Default::default() };
         let refused = server.start("Main", mount).err().unwrap_or_else(|| panic!("a client named {reserved:?} was admitted"));
@@ -688,7 +688,7 @@ fn a_client_named_for_the_program_session_is_refused_and_leaves_its_records_alon
 
 #[test]
 fn control_an_ordinary_client_id_is_admitted_and_its_frames_are_its_own() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     let wrote = send(&server, request("SET_V", "tab", "v", "mine"));
     assert_eq!(delta(&wrote).session.as_deref(), Some("tab"));
@@ -723,7 +723,7 @@ fn set_on(frame: &str, field: &str, value: &str) -> FrameOp {
 
 #[test]
 fn g_cross_732_a_frame_of_a_lazy_page_not_loaded_here_waits_for_the_page_and_is_then_held() {
-    let k = EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy))).unwrap();
+    let k = EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy)), crate::support::SCHEDULER).unwrap();
     k.apply_server_response(&answer(versioned(0, 1, vec![set_on("LaterView", "v", "seen")])), &HashSet::new())
         .expect("the server ran the lazy page's listener; its frame is not refused");
     k.load_lazy_orbital("Later", later_program()).unwrap();
@@ -743,7 +743,7 @@ fn later_program_with_states(states: &[&str]) -> OrbitalSchema {
 }
 
 fn client_with_lazy_page() -> EmbeddedKernel {
-    EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy))).unwrap()
+    EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy)), crate::support::SCHEDULER).unwrap()
 }
 
 fn state_op(state: &str) -> FrameOp {
@@ -787,7 +787,7 @@ fn control_g_cross_1294_the_state_of_a_trait_no_page_holds_is_still_refused() {
 
 #[test]
 fn g_cross_1145_a_held_frame_that_does_not_fit_the_loaded_pages_entity_is_refused_after_the_load() {
-    let k = EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy))).unwrap();
+    let k = EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy)), crate::support::SCHEDULER).unwrap();
     k.apply_server_response(
         &answer(versioned(0, 1, vec![FrameOp::Set { frames: vec![("LaterView".into(), from_json_value(&json!({ "v": 5 })).unwrap())] }])),
         &HashSet::new(),
@@ -802,7 +802,7 @@ fn g_cross_1145_a_held_frame_that_does_not_fit_the_loaded_pages_entity_is_refuse
 
 #[test]
 fn control_g_cross_1145_a_held_frame_that_fits_the_loaded_pages_entity_is_kept() {
-    let k = EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy))).unwrap();
+    let k = EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy)), crate::support::SCHEDULER).unwrap();
     k.apply_server_response(&answer(versioned(0, 1, vec![set_on("LaterView", "v", "fits")])), &HashSet::new()).unwrap();
     k.load_lazy_orbital("Later", later_program()).unwrap();
     assert_eq!(held_later_frame(&k)["v"], json!("fits"));
@@ -810,14 +810,14 @@ fn control_g_cross_1145_a_held_frame_that_fits_the_loaded_pages_entity_is_kept()
 
 #[test]
 fn control_a_frame_no_page_of_the_program_declares_is_still_refused() {
-    let k = EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy))).unwrap();
+    let k = EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy)), crate::support::SCHEDULER).unwrap();
     let refused = k.apply_server_response(&answer(versioned(0, 1, vec![set_on("Nowhere", "v", "x")])), &HashSet::new());
     assert!(refused.is_err(), "{refused:?}");
 }
 
 #[test]
 fn a_dispatch_that_changed_nothing_answers_an_empty_delta_at_the_held_version() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     let first = send(&server, request("SET_V", "tab", "v", "one"));
     let to = delta(&first).to;

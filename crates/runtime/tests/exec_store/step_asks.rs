@@ -46,7 +46,7 @@ fn rounds() -> Vec<Vec<String>> {
 }
 
 fn rounds_of(schema: OrbitalSchema) -> Vec<Vec<String>> {
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "AlphaOrbital", "tab-a");
     let request = EventRequest {
         event: "OPEN".to_string(),

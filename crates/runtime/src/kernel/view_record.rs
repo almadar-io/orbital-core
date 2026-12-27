@@ -639,7 +639,7 @@ impl crate::kernel::Turn<'_> {
             // A client is sent the frames of the traits its page declares; a boot trait's are the program's (EXEC-DIST-8, -9).
             let viewer = self.thread_session().is_some();
             let programs = |trait_name: &str| viewer && self.kernel().program_wide(trait_name);
-            for (trait_name, outcome) in outcomes.iter().filter(|(trait_name, _)| !programs(trait_name)) {
+            for (trait_name, outcome) in outcomes.iter().filter(|(trait_name, outcome)| !programs(trait_name) && !self.step_row_hidden(trait_name, &outcome.entity_id, &outcome.entity_data)) {
                 if let Some(fields) = outcome
                     .entity_data
                     .fields()
@@ -674,8 +674,10 @@ impl crate::kernel::Turn<'_> {
             };
             self.with_session_frames(|frames| seed(frames, eid));
             // A scheduled row's frames are in its own record, not the session's.
-            let seeded = |trait_name: &str, row: &str| self.kernel().a_scheduled_row(trait_name, row) && !programs(trait_name);
-            for (trait_name, outcome) in outcomes.iter().filter(|(trait_name, outcome)| seeded(trait_name, &outcome.entity_id)) {
+            let seeded = |trait_name: &str, outcome: &ProcessEventResult| {
+                self.kernel().a_scheduled_row(trait_name, &outcome.entity_id) && !programs(trait_name) && !self.row_hidden(trait_name, &outcome.entity_id, &outcome.entity_data)
+            };
+            for (trait_name, outcome) in outcomes.iter().filter(|(trait_name, outcome)| seeded(trait_name, outcome)) {
                 self.with_frames(trait_name, &outcome.entity_id, |frames| seed(frames, &outcome.entity_id));
             }
             let mut writes: Vec<(String, FrameWrite)> = whole
@@ -683,8 +685,42 @@ impl crate::kernel::Turn<'_> {
                 .map(|(key, fields)| (key, FrameWrite::Fields(fields)))
                 .collect();
             self.push_state_writes(outcomes, &|t: &str| self.kernel().program_wide(t), &mut writes);
+            self.cut_hidden_rows(outcomes, &mut writes);
             return writes;
         }
+        let (mut written, mut gone) = self.step_writes(outcomes, true);
+        self.sibling_writes(outcomes, |_, _| true, |sibling, row, saved| self.session_copy_refused(sibling, row, saved), |sibling, row, saved| {
+            let key = self.kernel().row_frame_key(sibling, row);
+            let Some(saved) = saved.filter(|_| !self.row_hidden(sibling, row, &SharedEntity::null())) else {
+                if !gone.contains(&key) {
+                    gone.push(key);
+                }
+                return;
+            };
+            let fields = written.entry(key).or_default();
+            for (k, v) in saved.as_object().into_iter().flat_map(|saved| saved.iter()) {
+                fields.insert(k.clone(), v.clone());
+            }
+        });
+        let mut writes: Vec<(String, FrameWrite)> = written
+            .into_iter()
+            .map(|(key, fields)| (key, FrameWrite::Fields(fields)))
+            .collect();
+        let mut removed = self.take_removed_rows();
+        for frame in gone {
+            if !removed.contains(&frame) {
+                removed.push(frame);
+            }
+        }
+        writes.extend(removed.into_iter().map(|frame| (frame, FrameWrite::Removed)));
+        self.push_state_writes(outcomes, &|t: &str| self.kernel().program_wide(t), &mut writes);
+        self.cut_hidden_rows(outcomes, &mut writes);
+        writes
+    }
+
+    /// What each executed step of `outcomes` wrote, by frame key, and the frames of the rows that are gone. With `latest`
+    /// a field is sent as its frame holds it now, else as the step wrote it.
+    pub(super) fn step_writes(&self, outcomes: &[(String, ProcessEventResult)], latest: bool) -> (IndexMap<String, ValueMap>, Vec<String>) {
         let mut written: IndexMap<String, ValueMap> = IndexMap::default();
         let mut gone: Vec<String> = Vec::new();
         for (trait_name, outcome) in outcomes {
@@ -699,6 +735,9 @@ impl crate::kernel::Turn<'_> {
             let shared_slot = self.kernel().entity_is_shared(&outcome.linked_entity);
             {
                 let look = |own: bool, field: &str, wrote: &Value| -> Value {
+                    if !latest {
+                        return wrote.clone();
+                    }
                     RuntimeKernel::with_frame_key(trait_name, &outcome.linked_entity, shared_slot && !own, |frame_key| {
                         self.with_frames(trait_name, &outcome.entity_id, |frames| frames.get_at(frame_key, &outcome.entity_id).and_then(|frame| frame.get(field)).unwrap_or(wrote).clone())
                     })
@@ -733,6 +772,66 @@ impl crate::kernel::Turn<'_> {
                 }
             }
         }
+        (written, gone)
+    }
+
+    /// Bring the frames of the sibling instances `of` picks up to each row `outcomes` saved by an update, and hand each
+    /// one refreshed to `wrote` with the saved row. An instance `refused` that row keeps no frame of it and is handed
+    /// to `wrote` with none (EXEC-DIST-21).
+    pub(super) fn sibling_writes(&self, outcomes: &[(String, ProcessEventResult)], of: impl Fn(&str, &str) -> bool, refused_to: impl Fn(&str, &str, &Value) -> bool, mut wrote: impl FnMut(&str, &str, Option<&Value>)) {
+        for (row_key, entity_type, saved) in self.saved_updates(outcomes) {
+            let Some(row) = saved.as_object() else { continue };
+            let Some(id): Option<Value> = row.get("id").cloned() else { continue };
+            let defs = self.program().trait_definitions.clone();
+            for (sibling, def) in defs.iter() {
+                if def.linked_entity.as_deref() != Some(entity_type) || self.kernel().program_wide(sibling) {
+                    continue;
+                }
+                if !of(sibling, row_key) {
+                    continue;
+                }
+                let held = self
+                    .kernel()
+                    .with_instance_record(sibling, row_key, self.thread_session().as_deref(), |process| self.kernel().records.holds_state(process, sibling, row_key))
+                    .unwrap_or(false);
+                if !held {
+                    continue;
+                }
+                let shared = self.kernel().entity_is_shared(entity_type);
+                // Asked first: an entity no viewer is refused copies no row to judge.
+                let refused = self.kernel().judges(entity_type) && refused_to(sibling, row_key, saved);
+                let holds = {
+                    let mut slot: (String, String) = (String::new(), String::new());
+                    super::frames::frame_slot_into(&mut slot, sibling, entity_type, row_key, shared);
+                    let (key, eid) = (&slot.0, &slot.1);
+                    self.with_frames_mut(sibling, row_key, |frames| {
+                        let mut next = match frames.get_at(key, eid) {
+                            Some(held) if held.get("id").is_some_and(|held_id| *held_id != id) => return false,
+                            Some(held) => held.clone(),
+                            None => SharedEntity::empty_object(),
+                        };
+                        if refused {
+                            frames.remove_at(key, eid);
+                            return true;
+                        }
+                        for (k, v) in row.iter() {
+                            next.set_field(k.clone(), v.clone());
+                        }
+                        frames.insert_at(key, eid, next);
+                        true
+                    })
+                };
+                if !holds {
+                    continue;
+                }
+                wrote(sibling, row_key, Some(saved).filter(|_| !refused));
+            }
+        }
+    }
+
+    /// The rows `outcomes` saved by an update, which siblings copy: the writer's row key, the entity type, the row.
+    pub(super) fn saved_updates<'o>(&self, outcomes: &'o [(String, ProcessEventResult)]) -> Vec<(&'o str, &'o str, &'o Value)> {
+        let mut saved = Vec::new();
         for (writer, outcome) in outcomes {
             if !outcome.executed || self.kernel().program_wide(writer) {
                 continue;
@@ -742,67 +841,72 @@ impl crate::kernel::Turn<'_> {
                 if result.is_failed() {
                     continue;
                 }
-                let Some(row) = result.return_value.as_ref().and_then(Value::as_object) else { continue };
-                let Some(id): Option<Value> = row.get("id").filter(|id| !id.is_null()).cloned() else { continue };
-                let defs = self.program().trait_definitions.clone();
-                for (sibling, def) in defs.iter() {
-                    if def.linked_entity.as_deref() != Some(entity_type.as_str()) || self.kernel().program_wide(sibling) {
-                        continue;
-                    }
-                    let held = self
-                        .kernel()
-                        .with_instance_record(sibling, &outcome.entity_id, self.thread_session().as_deref(), |process| self.kernel().records.holds_state(process, sibling, &outcome.entity_id))
-                        .unwrap_or(false);
-                    if !held {
-                        continue;
-                    }
-                    let shared = self.kernel().entity_is_shared(entity_type);
-                    let holds = {
-                        let mut slot: (String, String) = (String::new(), String::new());
-                        super::frames::frame_slot_into(&mut slot, sibling, entity_type, &outcome.entity_id, shared);
-                        let (key, eid) = (&slot.0, &slot.1);
-                        self.with_frames_mut(sibling, &outcome.entity_id, |frames| {
-                            let mut next = match frames.get_at(key, eid) {
-                                Some(held) if held.get("id").is_some_and(|held_id| *held_id != id) => return false,
-                                Some(held) => held.clone(),
-                                None => SharedEntity::empty_object(),
-                            };
-                            for (k, v) in row.iter() {
-                                next.set_field(k.clone(), v.clone());
-                            }
-                            frames.insert_at(key, eid, next);
-                            true
-                        })
-                    };
-                    if !holds {
-                        continue;
-                    }
-                    let key = self.kernel().row_frame_key(sibling, &outcome.entity_id);
-                    let fields = written.entry(key).or_default();
-                    for (k, v) in row.iter() {
-                        fields.insert(k.clone(), v.clone());
-                    }
+                let Some(row) = result.return_value.as_ref() else { continue };
+                if row.as_object().and_then(|fields| fields.get("id")).is_some_and(|id| !id.is_null()) {
+                    saved.push((outcome.entity_id.as_str(), entity_type.as_str(), row));
                 }
             }
         }
-        let mut writes: Vec<(String, FrameWrite)> = written
-            .into_iter()
-            .map(|(key, fields)| (key, FrameWrite::Fields(fields)))
-            .collect();
-        let mut removed = self.take_removed_rows();
-        for frame in gone {
-            if !removed.contains(&frame) {
-                removed.push(frame);
+        saved
+    }
+
+    /// `writes` without the frames and states of the shared rows this turn's viewer may not read; a page that holds one
+    /// is told to drop it (EXEC-DIST-21).
+    fn cut_hidden_rows(&self, outcomes: &[(String, ProcessEventResult)], writes: &mut Vec<(String, FrameWrite)>) {
+        for (trait_name, outcome) in telling_steps(outcomes) {
+            if self.step_or_held_row_hidden(trait_name, &outcome.entity_id, &outcome.entity_data) {
+                self.cut_row(trait_name, &outcome.entity_id, writes);
             }
         }
-        writes.extend(removed.into_iter().map(|frame| (frame, FrameWrite::Removed)));
-        self.push_state_writes(outcomes, &|t: &str| self.kernel().program_wide(t), &mut writes);
-        writes
+    }
+
+    /// `response` to a viewer without the states and emits of the shared rows it may not read (EXEC-DIST-21). A saved
+    /// row's own notice stays: peers are sent it, and each receiver's door judges its row. `entity_id` names the row
+    /// whose held states were echoed without a step.
+    pub fn withhold_hidden(&self, response: &mut EventResponse, outcomes: &[(String, ProcessEventResult)], entity_id: Option<&str>) {
+        if self.asking_session().is_none() {
+            return;
+        }
+        if let Some(row) = entity_id {
+            response.states.retain(|trait_name, _| !self.row_hidden(trait_name, row, &SharedEntity::null()));
+        }
+        let hidden: Vec<(&str, &str)> = telling_steps(outcomes)
+            .filter(|(trait_name, outcome)| self.step_row_hidden(trait_name, &outcome.entity_id, &outcome.entity_data))
+            .map(|(trait_name, outcome)| (trait_name.as_str(), outcome.entity_id.as_str()))
+            .collect();
+        if hidden.is_empty() {
+            return;
+        }
+        tracing::debug!(target: "almadar:trace:access", rows = ?hidden, reason = super::hop::HopReason::ReadRefused.as_str(), "row states and emits withheld");
+        response.states.retain(|trait_name, _| !hidden.iter().any(|(of, _)| *of == trait_name.as_str()));
+        if let Some(hops) = response.transitions.as_mut() {
+            hops.retain(|hop| !hidden.iter().any(|(of, _)| *of == hop.trait_name.as_str()));
+        }
+        if response.transitions.as_ref().is_some_and(Vec::is_empty) {
+            response.transitions = None;
+        }
+        response.emitted_events.retain(|emitted| {
+            let Some(source) = emitted.source.as_ref() else { return true };
+            source.persist_success == Some(true)
+                || !hidden.iter().any(|(of, row)| source.r#trait.as_deref() == Some(*of) && source.instance_key.as_deref().is_none_or(|key| key == *row))
+        });
+    }
+
+    /// `writes` with every frame of `trait_name`'s `row` replaced by its removal.
+    pub(super) fn cut_row(&self, trait_name: &str, row: &str, writes: &mut Vec<(String, FrameWrite)>) {
+        tracing::debug!(target: "almadar:trace:access", trait_name, row, reason = super::hop::HopReason::ReadRefused.as_str(), "row frames withheld");
+        let frame = self.kernel().row_frame_key(trait_name, row);
+        let own = self.kernel().own_row_frame_key(trait_name, row);
+        writes.retain(|(key, _)| *key != frame && *key != own);
+        if own != frame {
+            writes.push((own, FrameWrite::Removed));
+        }
+        writes.push((frame, FrameWrite::Removed));
     }
 
     /// For a protocol 2 record only (EXEC-DIST-4): the state of each server-run trait instance a step of `outcomes` ran,
     /// keyed `Trait` or `Trait#row`, so it moves with the frames under the delta's version.
-    fn push_state_writes(&self, outcomes: &[(String, ProcessEventResult)], boot: &dyn Fn(&str) -> bool, writes: &mut Vec<(String, FrameWrite)>) {
+    pub(super) fn push_state_writes(&self, outcomes: &[(String, ProcessEventResult)], boot: &dyn Fn(&str) -> bool, writes: &mut Vec<(String, FrameWrite)>) {
         let Some(session) = self.session_key() else {
             return;
         };
@@ -839,6 +943,7 @@ impl crate::kernel::Turn<'_> {
     ) {
         let writes = self.frame_writes(outcomes, entity_id, whole_frames);
         self.seal_frames(response, writes);
+        self.withhold_hidden(response, outcomes, entity_id);
     }
 
     /// The response of a dispatch that ran `outcomes`, its frames sealed against this session's record.
@@ -869,6 +974,18 @@ pub(super) struct InboundViews {
 pub(crate) struct ByResidence<T> {
     server: T,
     browser: T,
+}
+
+/// The steps of `outcomes` that tell a viewer something of their row: the last one on each row, whose state is sent, and
+/// any earlier one that wrote or emitted. A new row is made by a step that does neither, on a row nobody owns yet.
+fn telling_steps(outcomes: &[(String, ProcessEventResult)]) -> impl Iterator<Item = &(String, ProcessEventResult)> {
+    outcomes.iter().enumerate().filter_map(|(at, step)| {
+        let (trait_name, outcome) = step;
+        let told = outcome.written_values().next().is_some()
+            || outcome.effect_results.iter().any(|result| matches!(result.effect, orbital_core_base::effect_types::Effect::Emit { .. }));
+        let last = !outcomes[at + 1..].iter().any(|(later, next)| later == trait_name && next.entity_id == outcome.entity_id);
+        (told || last).then_some(step)
+    })
 }
 
 impl<T> ByResidence<T> {
@@ -1016,13 +1133,9 @@ pub struct FramesApplied {
 impl RuntimeKernel {
     /// The trait a frame is written through and its entity type: the frame's own trait, or any trait bound to the
     /// `[shared]` entity.
-    pub(super) fn frame_home_of(&self, frame: &str) -> Option<(String, String)> {
-        self.frame_home(frame)
-    }
-
-    fn frame_home(&self, frame: &str) -> Option<(String, String)> {
+    pub(super) fn frame_home_of(program: &super::program_snapshot::ProgramSnapshot, frame: &str) -> Option<(String, String)> {
         let frame = state_instance_parts(frame).0;
-        let defs = self.program().trait_definitions.clone();
+        let defs = &program.trait_definitions;
         match frame.strip_prefix("$shared::") {
             Some(entity) => defs
                 .values()
@@ -1039,6 +1152,10 @@ impl RuntimeKernel {
                 )
             }),
         }
+    }
+
+    fn frame_home(&self, frame: &str) -> Option<(String, String)> {
+        Self::frame_home_of(&self.program(), frame)
     }
 
     /// Whether `frame` is the frame of a trait a still pending lazy orbital holds (EXEC-LOAD-2): a server that ran that
@@ -1139,7 +1256,11 @@ impl RuntimeKernel {
         if !fields.values().any(Value::is_null) {
             return Vec::new();
         }
-        let program = self.program();
+        Self::fields_unset_in(&self.program(), entity_type, fields)
+    }
+
+    /// [`Self::fields_unset_by`] by the declaration `program` holds.
+    pub(super) fn fields_unset_in(program: &super::program_snapshot::ProgramSnapshot, entity_type: &str, fields: &ValueMap) -> Vec<String> {
         let Some(definition) = program.entity_definitions.get(entity_type) else { return Vec::new() };
         definition
             .fields
@@ -1434,7 +1555,7 @@ mod fold_client_tests {
         RuntimeKernel::new(
             RuntimeEnvironment::Client,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            crate::config::KernelConfig { environment: RuntimeEnvironment::Client, ..Default::default() },
+            crate::config::KernelConfig { environment: RuntimeEnvironment::Client, ..crate::support::config() },
         )
     }
 

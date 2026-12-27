@@ -16,7 +16,7 @@
 
     /// `program/navigate { remount }` of [`program`]'s page: the failure it answers.
     fn remounted(state: serde_json::Value) -> (Option<String>, Option<String>) {
-        let guest = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let guest = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         guest.register_schema(program(state)).expect("registered");
         let initial = guest.get_initial_state("T");
         let session = GuestSession::fresh(Arc::clone(&guest), Arc::new(InMemoryEntityCache::new()), None);
@@ -41,7 +41,7 @@
 
     #[test]
     fn a_program_whose_trait_marks_no_initial_state_is_refused_at_load() {
-        let guest = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let guest = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         let refused = guest.register_schema(program(serde_json::json!({ "name": "idle" })));
         assert!(
             matches!(&refused, Err(crate::kernel::KernelError::LoadRefused(refusal)) if refusal.findings.iter().any(|finding| finding.code == "ORB_LOAD_NO_INITIAL_STATE")),

@@ -306,12 +306,16 @@ impl Held {
     }
 
     /// What a message nobody waits on did, told to whoever hears the program's own work.
-    fn report_owned(&self, kernel: Option<&RuntimeKernel>, site: &CallSite, event: &str, due_tick: bool, session: Option<&str>, result: Result<DispatchOutcomes, DispatchError>) {
+    fn report_owned(&self, kernel: Option<&RuntimeKernel>, site: &CallSite, event: &str, session: Option<&str>, result: Result<DispatchOutcomes, DispatchError>) {
         let program = self.program.upgrade();
-        // A guest's due tick's cascade goes to its outbox, the one path its viewer's pass reads.
-        if let (true, Some(sink), Ok(outcomes)) = (due_tick, program.as_deref().or(kernel).and_then(RuntimeKernel::due_sink), &result) {
+        let on = program.as_deref().or(kernel);
+        // What a guest does that nobody waits on goes to its outbox, the one path its viewer's pass reads.
+        if let (Some(sink), Ok(outcomes)) = (on.and_then(RuntimeKernel::due_sink), &result) {
             sink(outcomes);
             return;
+        }
+        if let (Some(on), Ok(outcomes)) = (on, &result) {
+            on.publish_owned(site, event, &Value::Null, outcomes, session);
         }
         if let Some(runner) = self.runner.upgrade() {
             runner.report(site, event, &Value::Null, session, result);
@@ -321,20 +325,14 @@ impl Held {
     fn report(&self, kernel: Option<&RuntimeKernel>, reply: ReplyTo, result: Result<DispatchOutcomes, DispatchError>) {
         match reply {
             ReplyTo::Owned { site, event, sender, waiter, due_tick, monitored, .. } => {
-                let (due_tick, session) = (due_tick.is_some(), due_tick.flatten().or(sender));
+                let session = due_tick.flatten().or(sender);
                 let session = session.as_deref();
                 match waiter {
                 None => {
-                    // A firing nobody asked for emits like any other step; a guest's goes to its outbox instead.
-                    if let (true, Ok(outcomes), Some(on)) = (due_tick, &result, self.program.upgrade().as_deref().or(kernel)) {
-                        if on.due_sink().is_none() {
-                            on.publish_asked_tick(&site, &event, outcomes, session);
-                        }
-                    }
                     if monitored {
                         self.tell_monitors(kernel, &site, &result);
                     }
-                    self.report_owned(kernel, &site, &event, due_tick, session, result)
+                    self.report_owned(kernel, &site, &event, session, result)
                 }
                 Some(waiter) if !waiter.report => waiter.reply.send(result),
                 Some(waiter) => {
@@ -350,13 +348,7 @@ impl Held {
                             (Err(error), Err(heard))
                         }
                     };
-                    // Only a tick a program asked for has a reporting waiter; a guest's goes to its outbox instead.
-                    if let (Ok(outcomes), Some(on)) = (&heard, self.program.upgrade().as_deref().or(kernel)) {
-                        if on.due_sink().is_none() {
-                            on.publish_asked_tick(&site, &event, outcomes, session);
-                        }
-                    }
-                    self.report_owned(kernel, &site, &event, due_tick, session, heard);
+                    self.report_owned(kernel, &site, &event, session, heard);
                     waiter.reply.send(answer);
                 }
                 }
@@ -374,6 +366,9 @@ impl Held {
             ReplyTo::Called(called) => called.finish(result),
             #[cfg(not(target_arch = "wasm32"))]
             ReplyTo::Completion(end) => {
+                if let (Some(on), Ok(outcomes)) = (self.program.upgrade().as_deref().or(kernel), &result) {
+                    on.publish_owned(&end.site, &end.route.event, &end.route.payload, outcomes, end.client_id.as_deref());
+                }
                 if let Some(runner) = self.runner.upgrade() {
                     runner.report(&end.site, &end.route.event, &end.route.payload, end.client_id.as_deref(), result);
                 }
@@ -652,6 +647,9 @@ impl RuntimeKernel {
             #[cfg(not(target_arch = "wasm32"))]
             Some(ReplyTo::Completion(mut end)) => match message.carrying(self.turn(Arc::clone(&end.context))).finish_route(&end.site, &end.key, &mut end.route, result) {
                 RouteEnd::Done(result) => {
+                    if let Ok(outcomes) = &result {
+                        self.publish_owned(&end.site, &end.route.event, &end.route.payload, outcomes, end.client_id.as_deref());
+                    }
                     runner.report(&end.site, &end.route.event, &end.route.payload, end.client_id.as_deref(), result);
                     drop(held);
                     drop(end);
@@ -723,9 +721,33 @@ mod tests {
         }
     }
 
+    fn outbox_heard(result: Result<DispatchOutcomes, DispatchError>) -> usize {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::support::config());
+        let heard: Arc<Mutex<usize>> = Arc::default();
+        let seen = Arc::clone(&heard);
+        kernel.set_due_sink(Some(Arc::new(move |_: &DispatchOutcomes| *seen.lock() += 1)));
+        let runner: Arc<dyn OwnerRunner> = Arc::new(Hears::default());
+        let site = CallSite { orbital: None, trait_name: "Painter".to_string(), follow_on: true, entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(), emit: Default::default() };
+        let mut held = kernel.held(&runner, ReplyTo::Owned { site, event: "PING".to_string(), sender: None, waiter: None, due_tick: None, monitored: false, _ticket: None }, HeldScope::Runner(Box::new(NoAsks)), None);
+        let reply = held.reply.take().expect("the held reply");
+        held.report(Some(&*kernel), reply, result);
+        let count = *heard.lock();
+        count
+    }
+
+    #[test]
+    fn a_guests_mailed_message_nobody_waits_on_reaches_its_outbox() {
+        assert_eq!(outbox_heard(Ok(Vec::new())), 1);
+    }
+
+    #[test]
+    fn control_a_failed_mailed_message_puts_nothing_in_the_outbox() {
+        assert_eq!(outbox_heard(Err(DispatchError::Kernel(KernelError::Internal("refused".to_string())))), 0);
+    }
+
     #[test]
     fn a_failed_asked_tick_gives_its_asker_the_original_error_kind() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::config::KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::support::config());
         let hears = Arc::new(Hears::default());
         let runner: Arc<dyn OwnerRunner> = Arc::clone(&hears) as Arc<dyn OwnerRunner>;
         let (reply, waiting) = kernel.owner_pool().viewer_dispatches_reply_to();

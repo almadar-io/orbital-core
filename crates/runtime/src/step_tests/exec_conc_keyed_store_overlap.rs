@@ -170,7 +170,7 @@ fn harness(schema: OrbitalSchema, gate: Arc<Gate>) -> (Arc<RuntimeKernel>, Arc<K
     let config = orbital_core_runtime::config::KernelConfig {
         substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered)
             as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>),
-        ..Default::default()
+        ..crate::support::config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(
@@ -303,7 +303,7 @@ fn answered_in_place(keyed: bool) -> DispatchOutcomes {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     kernel
         .register_schema(from_json_value(&schema).unwrap())
@@ -449,7 +449,7 @@ fn driver_answered_in_place(mounted: bool) -> DispatchOutcomes {
         .push(json!({ "from": "ready", "to": "ready", "event": "INIT", "effects": [] }));
     let config = orbital_core_runtime::config::KernelConfig {
         substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>),
-        ..Default::default()
+        ..crate::support::config()
     };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
     kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
@@ -491,7 +491,7 @@ fn control_a_viewer_pages_delivery_to_a_trait_awaiting_its_init_is_still_held() 
             { "from": "idle", "to": "idle", "event": "INIT", "effects": [] },
             { "from": "idle", "to": "idle", "event": "SEEN", "effects": [] }] } }));
     schema["orbitals"][1]["pages"][0]["traits"].as_array_mut().unwrap().push(json!({ "ref": "Watcher" }));
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
     kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
     let rows = InMemoryEntityCache::new();
     let seen = |mounted: bool| {

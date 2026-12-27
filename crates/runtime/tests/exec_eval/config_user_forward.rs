@@ -25,7 +25,7 @@ fn server() -> EmbeddedServer {
         }]
     }))
     .unwrap();
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     identity::enable(server.kernel(), &["role", "tier"]);
     server
 }

@@ -40,7 +40,7 @@ fn kernel() -> std::sync::Arc<RuntimeKernel> {
     }))
     .unwrap();
     let cache = Arc::new(InMemoryEntityCache::new());
-    let k = RuntimeKernel::new(RuntimeEnvironment::Client, cache as Arc<dyn EntitySource>, KernelConfig::for_environment(RuntimeEnvironment::Client));
+    let k = RuntimeKernel::new(RuntimeEnvironment::Client, cache as Arc<dyn EntitySource>, KernelConfig::for_environment(RuntimeEnvironment::Client, crate::support::SCHEDULER));
     k.register_schema(schema).unwrap();
     for t in ["Viewer", "Driver"] {
         k.program_turn().dispatch_with_server_leg("Main", t, None, "INIT", Value::Null, None).unwrap();

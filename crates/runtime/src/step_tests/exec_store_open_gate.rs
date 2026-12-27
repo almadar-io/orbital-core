@@ -118,7 +118,7 @@ fn asks(count: usize, most_open: usize) -> Asks {
 }
 
 fn asks_of(schema: OrbitalSchema, count: usize) -> Asks {
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     let sessions: Vec<String> = (0..count).map(|n| format!("tab-{n}")).collect();
     for session in &sessions {
         crate::support::mount_session(&server, "Main", session);

@@ -1294,7 +1294,7 @@ mod run_identity_tests {
     fn asking_page() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
         let config = crate::config::KernelConfig {
             service_handler: Some(Arc::new(HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
-            ..Default::default()
+            ..crate::support::config()
         };
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -1432,7 +1432,7 @@ mod run_identity_tests {
             "entity": { "name": "Person", "persistence": "persistent", "identity": true, "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "role", "type": "string" }] },
             "traits": [], "pages": [] }));
-        let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+        let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
         server.start("Home", EventRequest { client_id: Some("ana".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
         let kernel = server.kernel();
         let session = kernel.host_turn(Some("ana")).session_key().expect("not reserved");
@@ -1505,7 +1505,7 @@ mod run_identity_tests {
                 "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] }] }))
             .unwrap();
             let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-            let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+            let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
             kernel.register_schema(schema).unwrap();
             let handles = Arc::new(crate::os_host::OsHandles::default());
             let native = Arc::new(crate::native_host::NativeHost::new(
@@ -1616,7 +1616,7 @@ mod run_identity_tests {
                   "entity": { "name": "Person", "persistence": "persistent", "identity": true, "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
                       "fields": [{ "name": "id", "type": "string" }, { "name": "role", "type": "string" }, { "name": "seenRole", "type": "string" }] },
                   "traits": [], "pages": [] }] });
-            let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+            let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
             server.start("Home", EventRequest { client_id: Some("ana".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
             server
         }
@@ -1856,7 +1856,7 @@ mod run_identity_tests {
             "entity": { "name": "Person", "persistence": "persistent", "identity": true, "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "role", "type": "string" }] },
             "traits": [], "pages": [] }));
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
         kernel.register_schema(from_json_value(&program).unwrap()).unwrap();
         let session = kernel.host_turn(Some("ana")).session_key().expect("not reserved");
         kernel.records.set_identity(&session, super::IdentityBinding::Subject { subject: Arc::from("u1"), user: None });
@@ -1984,7 +1984,7 @@ mod run_identity_tests {
         person["identity"] = json!(true);
         let mut note = open("Note", json!([{ "name": "id", "type": "string" }]));
         note["create_policy"] = json!(["!=", "@user.role", "x"]);
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
         kernel
             .register_schema(from_json_value(&json!({ "name": "doors", "typeContractVersion": 1, "orbitals": [
                 { "name": "Home",
@@ -2132,7 +2132,7 @@ mod run_identity_tests {
 
     #[test]
     fn control_c35_a_runtime_identity_row_is_built_from_claims() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         kernel
             .register_schema(from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
                 "name": "People",
@@ -2242,7 +2242,7 @@ mod run_identity_tests {
                           ["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "u1", "role": "admin" } }]] }] } }],
               "pages": [] }] });
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
         kernel.register_schema(from_json_value(&program).unwrap()).unwrap();
         let session = kernel.host_turn(Some("ana")).session_key().expect("not reserved");
         kernel.records.set_identity(&session, super::IdentityBinding::Subject { subject: Arc::from("u1"), user });
@@ -2330,7 +2330,7 @@ mod run_identity_tests {
             .unwrap();
             let config = crate::config::KernelConfig {
                 service_handler: Some(Arc::new(HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
-                ..Default::default()
+                ..crate::support::config()
             };
             let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
             let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -2429,7 +2429,7 @@ mod unbound_viewer_tests {
     fn a_client_holding_a_credential_reads_no_role_until_the_identity_frame() {
         use crate::kernel::page_circuit::HostCredential;
         let role = |credential| {
-            let kernel = RuntimeKernel::new(RuntimeEnvironment::Client, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+            let kernel = RuntimeKernel::new(RuntimeEnvironment::Client, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
             kernel
                 .register_schema(from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
                     "name": "People",
@@ -2452,7 +2452,7 @@ mod unbound_viewer_tests {
     }
 
     fn kernel() -> Arc<RuntimeKernel> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         kernel
             .register_schema(from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
                 "name": "People",
@@ -2498,7 +2498,7 @@ mod unbound_viewer_tests {
     /// `OUT` signs out the session its payload names; `OUT_HERE` names none. A refusal's kind lands in `kind`.
     fn signer(grants: serde_json::Value) -> Arc<RuntimeKernel> {
         let routes = || json!({ "emit": { "success": "OUT_OK", "failure": "OUT_FAIL" } });
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         kernel
             .register_schema(from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
                 "name": "People",
@@ -2579,7 +2579,7 @@ mod unbound_viewer_tests {
             page["protocol"] = json!(protocol);
             page["path"] = json!("");
         }
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         kernel
             .register_schema(from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
                 "name": "People",
@@ -2737,7 +2737,7 @@ mod refusal_log_tests {
     }
 
     fn refused_sign_in(emit: Option<FetchEmit>) -> Vec<tracing::Level> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         kernel
             .register_schema(
                 from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
@@ -2799,7 +2799,7 @@ mod refusal_log_tests {
     }
 
     fn mirrored(store: Arc<dyn EntitySource>) -> (Option<FrameIdentity>, Vec<tracing::Level>) {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
         kernel
             .register_schema(
                 from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
@@ -2836,7 +2836,7 @@ mod refusal_log_tests {
 
     /// The payload of the event a sign-in of `u1` over `store` routes to.
     fn signed_in_payload(store: Arc<dyn EntitySource>) -> (String, Value) {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
         kernel
             .register_schema(
                 from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
@@ -2963,7 +2963,7 @@ mod session_beat_authority_tests {
         }))
         .unwrap();
         let cache = Arc::new(InMemoryEntityCache::new());
-        let server = EmbeddedServer::with_source(program, cache.clone() as Arc<dyn EntitySource>).unwrap();
+        let server = EmbeddedServer::with_source(program, cache.clone() as Arc<dyn EntitySource>, crate::config::HostScheduler::CallingThread).unwrap();
         server.mount_client("ana", "Main", vec!["Writer".to_string()]);
         {
             let turn = server.kernel().program_turn();

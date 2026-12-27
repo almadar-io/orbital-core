@@ -49,7 +49,7 @@ fn kernel() -> std::sync::Arc<RuntimeKernel> {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(schema()).unwrap();
     k
@@ -92,7 +92,7 @@ fn dispatch_each_runs_every_discovered_trait_and_only_those() {
 }
 
 fn server() -> EmbeddedServer {
-    EmbeddedServer::new(schema()).unwrap()
+    EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap()
 }
 
 fn start(server: &EmbeddedServer, request: EventRequest) -> EventResponse {
@@ -185,7 +185,7 @@ fn an_untargeted_request_nothing_handles_is_a_no_dispatchable_traits_rejection()
 #[test]
 fn the_in_process_bridge_discovers_handlers_for_an_untargeted_event() {
     use orbital_core_runtime::client::bridge::{KernelBridge, ServerBridge};
-    let bridge = KernelBridge::new(schema()).unwrap();
+    let bridge = KernelBridge::new(schema(), crate::support::SCHEDULER).unwrap();
     let response = bridge
         .send_event_with_options("Main", "GO", None, None, Value::Null)
         .unwrap();
@@ -209,7 +209,7 @@ fn the_in_process_bridge_discovers_handlers_for_an_untargeted_event() {
 #[test]
 fn control_the_in_process_bridge_runs_a_named_trait_alone() {
     use orbital_core_runtime::client::bridge::{KernelBridge, ServerBridge};
-    let bridge = KernelBridge::new(schema()).unwrap();
+    let bridge = KernelBridge::new(schema(), crate::support::SCHEDULER).unwrap();
     let response = bridge
         .send_event_with_options("Main", "GO", None, Some("Third"), Value::Null)
         .unwrap();

@@ -820,7 +820,7 @@ static NEXT_KERNEL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 impl RuntimeKernel {
     /// A new kernel for `environment` over `entity_source`, behind the `Arc` every host holds and served from the start
     /// (P-058 W19b): every kernel has its processes' mailboxes and a scheduler, so nothing it runs runs where it was
-    /// asked. A host that drives threads installs them over the calling-thread runner ([`Self::serve_here`]).
+    /// asked. Which threads run its turns is `config.scheduler`.
     pub fn new(
         environment: RuntimeEnvironment,
         entity_source: Arc<dyn EntitySource>,
@@ -829,9 +829,9 @@ impl RuntimeKernel {
         Self::assemble(environment, entity_source, config).served()
     }
 
-    /// This kernel behind the `Arc` every host holds, knowing that `Arc` and served by the calling-thread runner from the
-    /// start ([`Self::serve_here`]): a host's entry to a kernel no host drives is a message to its own Program mailbox,
-    /// with nothing for the host or the entry to install (EXEC-CONC-2).
+    /// This kernel behind the `Arc` every host holds, knowing that `Arc` and served from the start on the scheduler its
+    /// config states: a host's entry is a message to its own Program mailbox, with nothing for the host or the entry to
+    /// install (EXEC-CONC-2).
     fn served(self) -> Arc<Self> {
         let kernel = Arc::new_cyclic(|own| {
             *self.self_ref.write() = Some(own.clone());
@@ -840,7 +840,11 @@ impl RuntimeKernel {
             kernel
         });
         kernel.introspect.set_owner(Arc::downgrade(&kernel));
-        kernel.serve_here();
+        match kernel.config().scheduler {
+            crate::config::HostScheduler::CallingThread => kernel.serve_here(),
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            crate::config::HostScheduler::Threads => kernel.serve_on_schedulers(),
+        }
         kernel
     }
 
@@ -1465,7 +1469,7 @@ mod framed_answer;
 mod keyed_rows;
 mod step_effects;
 mod host_effects;
-mod drawing;
+pub(crate) mod drawing;
 mod repaint;
 mod viewer_scope;
 mod row_gate;
@@ -1792,7 +1796,7 @@ mod failure_names_tests {
     use std::sync::Arc;
 
     fn client() -> Arc<RuntimeKernel> {
-        RuntimeKernel::new(RuntimeEnvironment::Client, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
+        RuntimeKernel::new(RuntimeEnvironment::Client, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER))
     }
 
     #[test]

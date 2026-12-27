@@ -50,7 +50,7 @@ fn sched_program(grants: Json) -> OrbitalSchema {
 }
 
 fn sched_kernel(grants: Json) -> Arc<RuntimeKernel> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(sched_program(grants)).expect("the program registers");
     kernel.serve_here();
     kernel

@@ -17,7 +17,7 @@ fn kernel() -> std::sync::Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(schema()).unwrap();
     kernel
@@ -87,7 +87,7 @@ fn answered_by_page(effect: serde_json::Value, rows: serde_json::Value) -> Vec<S
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
     let rows: Vec<Value> = from_json_value(&rows).unwrap();
@@ -175,7 +175,7 @@ fn a_host_seed_whose_row_contradicts_its_entity_is_refused_and_writes_nothing() 
     let mut runtime = serde_json::to_value(schema()).unwrap();
     runtime["orbitals"][0]["entity"]["persistence"] = json!("runtime");
     let server =
-        orbital_core_runtime::embed::EmbeddedServer::new(from_json_value(&runtime).unwrap())
+        orbital_core_runtime::embed::EmbeddedServer::new(from_json_value(&runtime).unwrap(), crate::support::SCHEDULER)
             .unwrap();
     let rows = |v: serde_json::Value| -> Vec<Value> { from_json_value(&v).unwrap() };
     let refused = server.seed_rows(
@@ -198,7 +198,7 @@ fn a_host_seed_whose_row_contradicts_its_entity_is_refused_and_writes_nothing() 
 
 fn stamped_kernel() -> (Arc<InMemoryEntityCache>, Arc<RuntimeKernel>) {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel
         .register_schema(
             from_json_value(&json!({

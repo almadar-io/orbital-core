@@ -560,7 +560,7 @@ mod admission_tests {
     use orbital_core_base::effect_types::RuntimeEnvironment;
 
     fn kernel() -> Arc<RuntimeKernel> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
             "name": "App", "typeContractVersion": 1, "orbitals": [{
                 "name": "Main",

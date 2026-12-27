@@ -54,7 +54,7 @@ fn clock_kernel(grants: Json) -> (Arc<RuntimeKernel>, Arc<AtomicU64>) {
 fn clock_kernel_over(grants: Json, cache: Arc<InMemoryEntityCache>) -> (Arc<RuntimeKernel>, Arc<AtomicU64>) {
     let now = Arc::new(AtomicU64::new(START));
     let seen = Arc::clone(&now);
-    let mut config = KernelConfig::default();
+    let mut config = KernelConfig::new(crate::support::SCHEDULER);
     config.clock = Some(Arc::new(move || seen.load(Ordering::SeqCst) as f64));
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, config);
     kernel.register_schema(clock_program(grants)).expect("the program registers");
@@ -349,7 +349,7 @@ mod guest_armed {
             "orbitals": [{ "name": "Main", "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [{ "name": "Opener", "linkedEntity": "Run", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": transitions } }] }] }))
         .unwrap();
-        let mut config = KernelConfig::default();
+        let mut config = KernelConfig::new(crate::support::SCHEDULER);
         config.clock = Some(clock);
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
         kernel.register_schema(program).expect("the opener registers");

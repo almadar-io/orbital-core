@@ -48,7 +48,7 @@
     }
 
     fn guest_stating(source: Arc<dyn EntitySource>, create: Option<serde_json::Value>, update: Option<serde_json::Value>) -> Arc<RuntimeKernel> {
-        let guest = RuntimeKernel::new(RuntimeEnvironment::Server, source, KernelConfig::default());
+        let guest = RuntimeKernel::new(RuntimeEnvironment::Server, source, KernelConfig::new(crate::support::SCHEDULER));
         let mut program = serde_json::json!({ "name": "g", "typeContractVersion": 1, "orbitals": [{
             "name": "Notes",
             "entity": { "name": "DiaryNote", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }, { "name": "text", "type": "string" }] },

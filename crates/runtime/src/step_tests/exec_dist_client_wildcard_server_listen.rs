@@ -177,7 +177,7 @@ fn mount_seed(t: &str) -> orbital_core_runtime::effects::MountSeed {
 
 fn mounted_desk_posts(server_source: serde_json::Value) -> Vec<(String, Option<String>)> {
     let k =
-        orbital_core_runtime::embed::EmbeddedKernel::new(held_schema(server_source), "c1").unwrap();
+        orbital_core_runtime::embed::EmbeddedKernel::new(held_schema(server_source), "c1", crate::support::SCHEDULER).unwrap();
     k.mount(vec!["Board".to_string(), "Desk".to_string()]).unwrap();
     let mount = k
         .dispatch_mount(
@@ -238,7 +238,7 @@ fn fold_schema(server_source: serde_json::Value) -> OrbitalSchema {
 }
 
 fn folded_legs(server_source: serde_json::Value) -> Vec<(String, Option<String>)> {
-    let k = orbital_core_runtime::embed::EmbeddedKernel::new(fold_schema(server_source), "c1").unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(fold_schema(server_source), "c1", crate::support::SCHEDULER).unwrap();
     k.mount(vec!["Desk".to_string()]).unwrap();
     let answer = orbital_core_runtime::effects::response::EventResponse {
         success: true,
@@ -281,7 +281,7 @@ fn wizard_server() -> orbital_core_runtime::embed::EmbeddedServer {
                     "transitions": [{ "from": "second", "to": "done", "event": "NEXT" }] } }] }]
     }))
     .unwrap();
-    orbital_core_runtime::embed::EmbeddedServer::new(schema).unwrap()
+    orbital_core_runtime::embed::EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
 }
 
 fn carried_step(from: &str, event: &str) -> orbital_core_runtime::effects::response::TraitFrom {
@@ -343,7 +343,7 @@ fn direct_fold_legs(direct: bool) -> Vec<(String, Option<String>)> {
         }]
     }))
     .unwrap();
-    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap();
     k.mount(vec!["Desk".to_string()]).unwrap();
     let answer = orbital_core_runtime::effects::response::EventResponse {
         success: true,
@@ -394,7 +394,7 @@ fn viewer_guard_legs(guarded: bool, dispatch: &str) -> Vec<(String, Option<Strin
                       { "name": "Home", "path": "/home", "traits": [] }] }]
     }))
     .unwrap();
-    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap();
     let wire = k.dispatch("SignedIn", None, "INIT", Value::Null).unwrap();
     wire.server_legs.iter().map(|r| (r.leg.event.clone(), r.leg.target_trait.clone())).collect()
 }
@@ -445,7 +445,7 @@ fn viewer_guard_listener_legs_with(guarded: bool, keeper: Option<&str>) -> Vec<(
             "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Dock" }, { "ref": "Keeper" }] }] }]
     }))
     .unwrap();
-    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap();
     let wire = k.dispatch("Dock", None, "TYPE", Value::Null).unwrap();
     wire.server_legs.iter().map(|r| (r.leg.event.clone(), r.leg.target_trait.clone())).collect()
 }
@@ -487,7 +487,7 @@ fn viewer_guard_navigations(guarded: bool, dispatch: &str) -> (Vec<String>, Vec<
                       { "name": "Welcome", "path": "/welcome", "traits": [] }] }]
     }))
     .unwrap();
-    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap();
     let wire = k.dispatch("SignedIn", None, "INIT", Value::Null).unwrap();
     let navigated = navigated_by(&wire.response);
     let legs = wire.server_legs.iter().map(|r| (r.leg.event.clone(), r.leg.target_trait.clone())).collect();
@@ -543,7 +543,7 @@ fn viewer_guard_listener_navigations(guarded: bool, keeper: Option<&str>) -> (Ve
                       { "name": "Signin", "path": "/signin", "traits": [] }] }]
     }))
     .unwrap();
-    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap();
     let wire = k.dispatch("Dock", None, "TYPE", Value::Null).unwrap();
     let navigated = navigated_by(&wire.response);
     let legs = wire.server_legs.iter().map(|r| (r.leg.event.clone(), r.leg.target_trait.clone())).collect();
@@ -691,7 +691,7 @@ fn composer_send_legs(intrinsic_draft: bool, emit: bool) -> Vec<(String, Option<
             "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Composer" }, { "ref": "Persistor" }] }] }]
     }))
     .unwrap();
-    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap();
     let wire = k.dispatch("Composer", None, "SEND", Value::Null).unwrap();
     wire.server_legs.iter().map(|r| (r.leg.event.clone(), r.leg.target_trait.clone())).collect()
 }
@@ -743,7 +743,7 @@ fn lazy_chat_send_legs() -> Vec<(String, Option<String>)> {
             "pages": [{ "name": "Chat", "path": "/chat", "traits": [{ "ref": "Composer" }, { "ref": "Persistor" }] }] }]
     }))
     .unwrap();
-    let k = orbital_core_runtime::embed::EmbeddedKernel::new(base, "c1").unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(base, "c1", crate::support::SCHEDULER).unwrap();
     k.register_lazy(chat).unwrap();
     let wire = k.dispatch("Composer", None, "SEND", Value::Null).unwrap();
     wire.server_legs.iter().map(|r| (r.leg.event.clone(), r.leg.target_trait.clone())).collect()
@@ -773,7 +773,7 @@ fn mounted_board_legs(asker: &str) -> Vec<String> {
     }))
     .unwrap();
     schema.metadata = stated.metadata;
-    let k = orbital_core_runtime::embed::EmbeddedKernel::new(with_the_listening_orbital_as_a_shell(schema), "c1").unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(with_the_listening_orbital_as_a_shell(schema), "c1", crate::support::SCHEDULER).unwrap();
     k.mount(vec!["Board".to_string()]).unwrap();
     let mount = k.dispatch_mount(&[mount_seed("Board")], None, Value::Null).unwrap();
     mount.legs.iter().flat_map(|l| l.leg.mount.iter().flatten().map(|s| s.r#trait.clone())).chain(mount.hops.iter().filter_map(|h| h.leg.target_trait.clone())).collect()
@@ -890,7 +890,7 @@ fn keyed_program(effects: serde_json::Value, listens: serde_json::Value) -> Orbi
 fn rows_stepped(browser: OrbitalSchema, served: OrbitalSchema) -> (usize, Vec<Option<String>>) {
     let kernel = crate::support::TestKernel::client().register(browser);
     let legs = kernel.program_turn().dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1")).unwrap().server_legs;
-    let host = crate::embed::EmbeddedServer::new(served).unwrap();
+    let host = crate::embed::EmbeddedServer::new(served, crate::support::SCHEDULER).unwrap();
     host.start("Dash", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
     let mut stepped = Vec::new();
     for leg in &legs {
@@ -968,7 +968,7 @@ fn a_posted_message_that_names_a_server_trait_as_its_sender_steps_no_row_of_a_li
     let mut leg = browser.program_turn().dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1")).unwrap().server_legs.remove(0);
     let source = &mut leg.delivery.as_mut().unwrap().source;
     (source.r#trait, source.orbital) = (Some("Facade".to_string()), Some("Social".to_string()));
-    let host = crate::embed::EmbeddedServer::new(keyed_schema(true, Some("@payload.key"))).unwrap();
+    let host = crate::embed::EmbeddedServer::new(keyed_schema(true, Some("@payload.key")), crate::support::SCHEDULER).unwrap();
     host.start("Social", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
     let _ = host.start("Social", leg);
     assert_ne!(host.kernel().program_turn().get_state("Facade", Some("k1")).map(|held| held.current_state.to_string()).as_deref(), Some("touched"));
@@ -982,7 +982,7 @@ fn two_messages_a_folded_step_sends_to_one_server_listener_are_two_legs() {
         let grid = &mut schema["orbitals"][0]["traits"][0];
         grid["listens"] = json!([{ "event": "MAP_RESULT", "triggers": "LOAD", "source": { "kind": "any" } }]);
         grid["stateMachine"]["transitions"][0]["effects"] = json!([["emit", "ASK_TOUCH", { "key": "k1" }], ["emit", "ASK_TOUCH", { "key": "k2" }]]);
-        let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(from_json_value(&schema).unwrap(), "c1").unwrap();
+        let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(from_json_value(&schema).unwrap(), "c1", crate::support::SCHEDULER).unwrap();
         kernel.mount(vec!["Grid".to_string()]).unwrap();
         let answer = orbital_core_runtime::effects::response::EventResponse {
             success: true,
@@ -1007,7 +1007,7 @@ fn a_posted_message_steps_the_row_the_hosts_listen_names() {
     let legs = browser.program_turn().dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1")).unwrap().server_legs;
     assert_eq!(legs.len(), 1);
     assert!(legs[0].entity_id.is_none() && legs[0].traits.is_none() && legs[0].entity_by_trait.is_none(), "{:?}", legs[0]);
-    let host = crate::embed::EmbeddedServer::new(keyed_schema(true, Some("@payload.key"))).unwrap();
+    let host = crate::embed::EmbeddedServer::new(keyed_schema(true, Some("@payload.key")), crate::support::SCHEDULER).unwrap();
     host.start("Social", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
     let crate::embed::ServerProgress::Done(answer) = host.start("Social", legs[0].clone()).unwrap() else { panic!("no host ask") };
     let stepped: Vec<_> = answer.transitions.iter().flatten().filter(|hop| hop.trait_name == "Facade").collect();
@@ -1046,7 +1046,7 @@ fn a_step_posted_only_for_browser_rows_still_sends_its_message_to_the_server() {
     let legs = kernel.program_turn().dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1")).unwrap().server_legs;
     assert_eq!((legs.len(), sent_to_facade(legs.iter())), (2, 1), "{legs:?}");
 
-    let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(storing_schema(), "c1").unwrap();
+    let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(storing_schema(), "c1", crate::support::SCHEDULER).unwrap();
     kernel.mount(vec!["Grid".to_string()]).unwrap();
     let answer = orbital_core_runtime::effects::response::EventResponse {
         success: true,
@@ -1072,7 +1072,7 @@ fn a_posted_message_whose_sent_payload_breaks_its_senders_declaration_is_refused
     let browser = crate::support::TestKernel::client().register(schema.clone());
     let leg = browser.program_turn().dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1")).unwrap().server_legs.remove(0);
     let sent = |text: serde_json::Value| {
-        let host = crate::embed::EmbeddedServer::new(schema.clone()).unwrap();
+        let host = crate::embed::EmbeddedServer::new(schema.clone(), crate::support::SCHEDULER).unwrap();
         host.start("Social", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
         let mut leg = leg.clone();
         let record = leg.delivery.as_mut().unwrap();
@@ -1110,7 +1110,7 @@ fn a_listeners_step_the_server_replays_starts_from_the_state_the_browser_left() 
     let turn = browser.program_turn();
     assert!(turn.dispatch_with_server_leg("Dash", "Pane", None, "OPEN", Value::Null, Some("c1")).unwrap().server_legs.is_empty());
     let legs = turn.dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1")).unwrap().server_legs;
-    let host = crate::embed::EmbeddedServer::new(served).unwrap();
+    let host = crate::embed::EmbeddedServer::new(served, crate::support::SCHEDULER).unwrap();
     host.start("Dash", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
     let mut stepped = 0;
     for leg in &legs {
@@ -1150,7 +1150,7 @@ fn a_message_of_the_next_step_of_a_posted_step_is_delivered_once() {
 fn a_message_of_the_next_step_of_a_folded_posted_step_is_delivered_once() {
     for off_client in [true, false] {
         let (browser, served) = continuing_schema(off_client);
-        let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(browser, "c1").unwrap();
+        let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(browser, "c1", crate::support::SCHEDULER).unwrap();
         kernel.mount(vec!["Grid".to_string()]).unwrap();
         let answer = orbital_core_runtime::effects::response::EventResponse {
             success: true,
@@ -1164,7 +1164,7 @@ fn a_message_of_the_next_step_of_a_folded_posted_step_is_delivered_once() {
             ..Default::default()
         };
         let legs = kernel.apply_server_response(&answer, &std::collections::HashSet::new()).unwrap().server_legs;
-        let host = crate::embed::EmbeddedServer::new(served).unwrap();
+        let host = crate::embed::EmbeddedServer::new(served, crate::support::SCHEDULER).unwrap();
         host.start("Dash", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
         let mut stepped = 0;
         for leg in legs.iter().map(|r| &r.leg) {
@@ -1191,7 +1191,7 @@ fn passed_on(kept: bool, key: Option<&str>) -> (usize, usize) {
     let press = orbital_core_base::json_value::from_json_value(&json!({ "key": "k1" })).unwrap();
     let browser = crate::support::TestKernel::client().register(pressed_schema(kept, key));
     let legs = browser.program_turn().dispatch_with_server_leg("Dash", "Grid", None, "ASK_TOUCH", press, Some("c1")).unwrap().server_legs;
-    let host = crate::embed::EmbeddedServer::new(pressed_schema(true, key)).unwrap();
+    let host = crate::embed::EmbeddedServer::new(pressed_schema(true, key), crate::support::SCHEDULER).unwrap();
     host.start("Dash", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
     let mut stepped = 0;
     for leg in &legs {
@@ -1222,7 +1222,7 @@ fn passed_on_edited(edit: impl Fn(&mut serde_json::Value)) -> Vec<String> {
     let press = orbital_core_base::json_value::from_json_value(&json!({ "key": "k1" })).unwrap();
     let browser = crate::support::TestKernel::client().register(program(true));
     let legs = browser.program_turn().dispatch_with_server_leg("Dash", "Grid", None, "ASK_TOUCH", press, Some("c1")).unwrap().server_legs;
-    let host = crate::embed::EmbeddedServer::new(program(true)).unwrap();
+    let host = crate::embed::EmbeddedServer::new(program(true), crate::support::SCHEDULER).unwrap();
     host.start("Dash", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
     let mut stepped = Vec::new();
     for leg in legs {
@@ -1269,7 +1269,7 @@ fn control_a_guarded_browser_listeners_posted_step_runs_on_the_host() {
     let browser = crate::support::TestKernel::client().register(program.clone());
     let legs = browser.program_turn().dispatch_with_server_leg("Dash", "Grid", None, "ASK_TOUCH", press, Some("c1")).unwrap().server_legs;
     assert_eq!(legs.iter().map(|leg| (leg.event.as_str(), leg.target_trait.as_deref())).collect::<Vec<_>>(), [("TOUCH", Some("Facade"))]);
-    let host = crate::embed::EmbeddedServer::new(program).unwrap();
+    let host = crate::embed::EmbeddedServer::new(program, crate::support::SCHEDULER).unwrap();
     host.start("Dash", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
     let crate::embed::ServerProgress::Done(answer) = host.start_client("Social", legs[0].clone()).unwrap() else { panic!("no host ask") };
     assert_eq!(answer.transitions.iter().flatten().filter(|hop| hop.trait_name == "Facade").count(), 1, "{answer:?}");
@@ -1285,7 +1285,7 @@ fn a_passed_on_press_that_names_a_row_is_judged_by_the_listens_guard() {
     let browser = crate::support::TestKernel::client().register(program.clone());
     let legs = browser.program_turn().dispatch_with_server_leg("Dash", "Grid", Some("r1"), "ASK_TOUCH", press, Some("c1")).unwrap().server_legs;
     assert_eq!(legs.iter().map(|leg| leg.entity_id.as_deref()).collect::<Vec<_>>(), [Some("r1")]);
-    let host = crate::embed::EmbeddedServer::new(program).unwrap();
+    let host = crate::embed::EmbeddedServer::new(program, crate::support::SCHEDULER).unwrap();
     host.start("Dash", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
     let crate::embed::ServerProgress::Done(answer) = host.start_client("Social", legs[0].clone()).unwrap() else { panic!("no host ask") };
     assert_eq!(answer.transitions.iter().flatten().filter(|hop| hop.trait_name == "Facade").count(), 0);
@@ -1325,7 +1325,7 @@ fn guarded_on_a_stored_row(ready: bool) -> (Vec<String>, Vec<String>) {
     let press = orbital_core_base::json_value::from_json_value(&json!({ "key": "k1" })).unwrap();
     let browser = crate::support::TestKernel::client().register(program.clone());
     let legs = browser.program_turn().dispatch_with_server_leg("Dash", "Grid", Some("r1"), "ASK_TOUCH", press, Some("c1")).unwrap().server_legs;
-    let host = crate::embed::EmbeddedServer::new(program).unwrap();
+    let host = crate::embed::EmbeddedServer::new(program, crate::support::SCHEDULER).unwrap();
     host.start("Dash", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
     let mut asked = Vec::new();
     let mut progress = host.start_client("Social", legs[0].clone()).unwrap();
@@ -1390,7 +1390,7 @@ fn answer_to_the_button(schema: serde_json::Value) -> Result<usize, String> {
 }
 
 fn sent_as(program: OrbitalSchema, request: crate::effects::response::EventRequest) -> Result<usize, String> {
-    let host = crate::embed::EmbeddedServer::new(program).unwrap();
+    let host = crate::embed::EmbeddedServer::new(program, crate::support::SCHEDULER).unwrap();
     host.start("Dash", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
     match host.start_client("Social", request).map_err(|refused| refused.to_string())? {
         crate::embed::ServerProgress::Done(answer) if answer.success => Ok(answer.transitions.iter().flatten().filter(|hop| hop.trait_name == "Facade").count()),

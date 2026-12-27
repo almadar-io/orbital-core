@@ -32,7 +32,7 @@ fn counter(budget: u64) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { step_budget: budget, ..KernelConfig::default() },
+        KernelConfig { step_budget: budget, ..KernelConfig::new(crate::support::SCHEDULER) },
     );
     kernel.register_schema(schema).unwrap();
     kernel
@@ -158,7 +158,7 @@ fn delivered(budget: u64, n: i64, guard: Option<serde_json::Value>, key: Option<
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { step_budget: budget, ..KernelConfig::default() },
+        KernelConfig { step_budget: budget, ..KernelConfig::new(crate::support::SCHEDULER) },
     );
     kernel.register_schema(schema).unwrap();
     kernel.program_turn().dispatch("Sender", None, "GO", items(n)).unwrap()
@@ -242,7 +242,7 @@ fn spend(config: KernelConfig, n: i64) -> Option<String> {
 }
 
 fn served() -> KernelConfig {
-    KernelConfig::for_role(crate::config::KernelRole::Served)
+    KernelConfig::for_role(crate::config::KernelRole::Served, crate::support::SCHEDULER)
 }
 
 #[test]
@@ -258,9 +258,9 @@ fn control_a_served_kernel_runs_a_unit_under_ten_million_steps() {
 
 #[test]
 fn control_a_default_kernel_runs_the_unit_a_served_one_fails() {
-    assert_eq!(KernelConfig::default().step_budget, crate::config::COMMAND_LINE_STEP_BUDGET);
-    assert_eq!(KernelConfig::for_role(crate::config::KernelRole::CommandLine).step_budget, KernelConfig::default().step_budget);
-    assert_eq!(spend(KernelConfig::default(), 10_000_001), None);
+    assert_eq!(KernelConfig::new(crate::support::SCHEDULER).step_budget, crate::config::COMMAND_LINE_STEP_BUDGET);
+    assert_eq!(KernelConfig::for_role(crate::config::KernelRole::CommandLine, crate::support::SCHEDULER).step_budget, KernelConfig::new(crate::support::SCHEDULER).step_budget);
+    assert_eq!(spend(KernelConfig::new(crate::support::SCHEDULER), 10_000_001), None);
 }
 
 fn tally_page(budget: u64) -> Arc<RuntimeKernel> {
@@ -275,7 +275,7 @@ fn tally_page(budget: u64) -> Arc<RuntimeKernel> {
         "pages": [{ "name": "HomePage", "path": "/", "traits": [{ "ref": "Page" }] }] }] }))
     .unwrap();
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, KernelConfig { step_budget: budget, ..KernelConfig::default() });
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, KernelConfig { step_budget: budget, ..KernelConfig::new(crate::support::SCHEDULER) });
     kernel.register_schema(schema).unwrap();
     write_items(&kernel, 3);
     kernel
@@ -386,7 +386,7 @@ fn a_trait_is_handed_to_the_island_compiler_once_on_its_first_step_and_registrat
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(schema).unwrap();
     assert_eq!(compiler.0.load(std::sync::atomic::Ordering::SeqCst), 0, "registration compiles nothing");

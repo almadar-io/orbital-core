@@ -33,7 +33,7 @@ fn program() -> OrbitalSchema {
 
 /// The browser kernel of a page that has a server.
 fn with_server(schema: OrbitalSchema) -> EmbeddedKernel {
-    EmbeddedKernel::with_halves(schema, "tab", None, ProgramHalves::Split).unwrap()
+    EmbeddedKernel::with_halves(schema, "tab", None, ProgramHalves::Split, crate::support::SCHEDULER).unwrap()
 }
 
 /// Where a host that routes by residence sends a leg (`residence-transport.ts` `route`).
@@ -59,7 +59,7 @@ fn an_owner_decided_leg_with_no_data_effect_runs_on_the_server() {
 fn a_host_that_routes_by_residence_delivers_the_owner_decided_leg_to_the_server_kernel() {
     let leg = owner_decided_leg();
     assert!(reaches_the_server(&leg), "a residence router runs a browser leg in-process: {leg:?}");
-    let host = EmbeddedServer::new(program()).unwrap();
+    let host = EmbeddedServer::new(program(), crate::support::SCHEDULER).unwrap();
     host.set_stateful(false);
     crate::support::mount_session(&host, "Setup", "tab");
     let ServerProgress::Done(answer) = host.start("Setup", leg).unwrap() else {
@@ -103,7 +103,7 @@ fn a_dispatch_that_saves_browser_rows_and_reaches_a_host_owned_trait_posts_a_leg
         [(Some("Page"), Some(LegResidence::Browser)), (Some("Fit"), Some(LegResidence::Server))],
         "the draft runs against the browser store, Fit's step where its state's owner is"
     );
-    let host = EmbeddedServer::new(drafting_program()).unwrap();
+    let host = EmbeddedServer::new(drafting_program(), crate::support::SCHEDULER).unwrap();
     host.set_stateful(false);
     crate::support::mount_session(&host, "Setup", "tab");
     let to_server: Vec<EventRequest> = wire.server_legs.iter().map(|posted| posted.leg.clone()).filter(reaches_the_server).collect();
@@ -131,7 +131,7 @@ fn control_a_leg_whose_own_effects_mix_browser_rows_and_server_work_is_still_ref
         }]
     }))
     .unwrap();
-    let wire = EmbeddedKernel::new(program, "tab").unwrap().dispatch("Editor", None, "SAVE", Value::Null).unwrap();
+    let wire = EmbeddedKernel::new(program, "tab", crate::support::SCHEDULER).unwrap().dispatch("Editor", None, "SAVE", Value::Null).unwrap();
     assert!(wire.server_legs.is_empty(), "one leg cannot run in both places: {:?}", wire.server_legs);
     assert!(wire.response.error.as_deref().is_some_and(|e| e.starts_with("residence: one dispatch of Editor on SAVE")), "{:?}", wire.response.error);
 }
@@ -150,7 +150,7 @@ fn control_a_leg_whose_effects_touch_only_browser_rows_stays_in_the_browser() {
         }]
     }))
     .unwrap();
-    let browser = EmbeddedKernel::new(program, "tab").unwrap();
+    let browser = EmbeddedKernel::new(program, "tab", crate::support::SCHEDULER).unwrap();
     let wire = browser.dispatch("Editor", None, "SAVE", Value::Null).unwrap();
     assert_eq!(wire.server_legs.len(), 1, "the persist leaves as a leg");
     assert_eq!(wire.server_legs[0].leg.residence, Some(LegResidence::Browser), "browser-stored rows run against the browser store");
@@ -171,7 +171,7 @@ fn every_leg_a_client_kernel_posts_names_its_residence() {
 /// A static page: no server runs a half, and its rows may be the browser's.
 #[test]
 fn with_no_server_an_owner_decided_leg_names_no_place_so_the_page_runs_it() {
-    let page = EmbeddedKernel::new(drafting_program(), "tab").unwrap();
+    let page = EmbeddedKernel::new(drafting_program(), "tab", crate::support::SCHEDULER).unwrap();
     let wire = page.dispatch("Page", None, "CHECK", Value::Null).unwrap();
     let placed: Vec<(Option<&str>, Option<LegResidence>)> =
         wire.server_legs.iter().map(|posted| (posted.leg.target_trait.as_deref(), posted.leg.residence)).collect();
@@ -192,7 +192,7 @@ fn control_with_no_server_a_leg_that_needs_server_rows_still_names_the_server() 
         }]
     }))
     .unwrap();
-    let wire = EmbeddedKernel::new(program, "tab").unwrap().dispatch("Editor", None, "SAVE", Value::Null).unwrap();
+    let wire = EmbeddedKernel::new(program, "tab", crate::support::SCHEDULER).unwrap().dispatch("Editor", None, "SAVE", Value::Null).unwrap();
     assert_eq!(wire.server_legs[0].leg.residence, Some(LegResidence::Server), "a page with no server must hear that it cannot save");
 }
 
@@ -210,7 +210,7 @@ fn started_with(effects: serde_json::Value) -> Option<LegResidence> {
         }]
     }))
     .unwrap();
-    let wire = EmbeddedKernel::new(program, "tab").unwrap().dispatch("Machine", None, "INIT", Value::Null).unwrap();
+    let wire = EmbeddedKernel::new(program, "tab", crate::support::SCHEDULER).unwrap().dispatch("Machine", None, "INIT", Value::Null).unwrap();
     assert_eq!(wire.server_legs.len(), 1);
     wire.server_legs[0].leg.residence
 }
@@ -247,7 +247,7 @@ fn with_no_server_a_step_whose_emit_reaches_server_rows_names_the_server() {
             }]
         }))
         .unwrap();
-        let wire = EmbeddedKernel::new(program, "tab").unwrap().dispatch("Fit", None, "INIT", Value::Null).unwrap();
+        let wire = EmbeddedKernel::new(program, "tab", crate::support::SCHEDULER).unwrap().dispatch("Fit", None, "INIT", Value::Null).unwrap();
         wire.server_legs[0].leg.residence
     };
     assert_eq!(with_saver("FITTED"), Some(LegResidence::Server));
@@ -272,7 +272,7 @@ fn with_no_server_a_step_heard_by_a_server_trait_of_a_page_not_loaded_yet_names_
                     "listens": [{ "event": event, "triggers": "SAVE", "source": { "kind": "trait", "trait": "Fit" } }] }] }]
         }))
         .unwrap();
-        let wire = EmbeddedKernel::new(program, "tab").unwrap().dispatch("Fit", None, "INIT", Value::Null).unwrap();
+        let wire = EmbeddedKernel::new(program, "tab", crate::support::SCHEDULER).unwrap().dispatch("Fit", None, "INIT", Value::Null).unwrap();
         wire.server_legs[0].leg.residence
     };
     assert_eq!(heard_as("FITTED", "persistedAwaited"), Some(LegResidence::Server));

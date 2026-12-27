@@ -135,7 +135,7 @@ fn start(trait_name: &str) -> EventRequest {
 
 #[test]
 fn runtime_singleton_and_literal_singleton_row_keep_distinct_frames() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     support::mount_session(&server, "Board", "tab-1");
     start_done(&server, EventRequest { client_id: Some("tab-1".to_string()), ..start("Scoped") });
     let held = |entity: Option<&str>| {
@@ -155,14 +155,14 @@ fn emitted(response: &EventResponse) -> Vec<&str> {
 
 #[test]
 fn a_background_tick_fires_with_no_client_mounted() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let response = drive(&server, minted_tick(&server, "Background"), &["a"]);
     assert_eq!(emitted(&response), ["BG_PULSE"]);
 }
 
 #[test]
 fn an_unmounted_trait_s_tick_is_paused() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let response = drive(&server, tick("Scoped", None), &["a"]);
     assert!(emitted(&response).is_empty());
     assert!(response.success);
@@ -199,7 +199,7 @@ fn start_done(server: &EmbeddedServer, request: EventRequest) -> EventResponse {
 
 #[test]
 fn mounting_the_trait_starts_its_tick_and_unmounting_pauses_it_again() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "Board", vec!["Scoped".to_string()]);
     assert_eq!(
         emitted(&drive(&server, minted_tick(&server, "Scoped"), &["a"])),
@@ -211,14 +211,14 @@ fn mounting_the_trait_starts_its_tick_and_unmounting_pauses_it_again() {
 
 #[test]
 fn control_mounting_another_trait_does_not_start_this_tick() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "Board", vec!["Background".to_string()]);
     assert!(emitted(&drive(&server, tick("Scoped", None), &["a"])).is_empty());
 }
 
 #[test]
 fn a_mount_request_enters_the_ledger_and_an_unmount_request_leaves_it() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     start_done(&server, mount_request("tab-1", "Scoped"));
     assert_eq!(emitted(&drive(&server, minted_tick(&server, "Scoped"), &["a"])), ["SCOPED_PULSE"]);
     let left = start_done(&server, unmount_request("tab-1", "Scoped"));
@@ -229,7 +229,7 @@ fn a_mount_request_enters_the_ledger_and_an_unmount_request_leaves_it() {
 // EXEC-TICK-6: a page's traits leave in one release per orbital.
 #[test]
 fn one_unmount_request_releases_every_trait_it_names() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     start_done(&server, mount_request("tab-1", "Scoped"));
     start_done(&server, mount_request("tab-1", "InRunning"));
     let left = start_done(&server, release_request("tab-1", &["Scoped", "InRunning"]));
@@ -240,7 +240,7 @@ fn one_unmount_request_releases_every_trait_it_names() {
 
 #[test]
 fn control_an_unmount_request_releases_only_the_traits_it_names() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     start_done(&server, mount_request("tab-1", "Scoped"));
     start_done(&server, mount_request("tab-1", "InRunning"));
     start_done(&server, release_request("tab-1", &["Scoped"]));
@@ -250,7 +250,7 @@ fn control_an_unmount_request_releases_only_the_traits_it_names() {
 
 #[test]
 fn an_unmount_request_that_names_its_trait_as_the_target_is_refused_and_releases_nothing() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     start_done(&server, mount_request("tab-1", "Scoped"));
     let refused = start_done(&server, EventRequest {
         event: UNMOUNT_EVENT.to_string(),
@@ -297,7 +297,7 @@ fn passed(server: &EmbeddedServer) -> Vec<String> {
 }
 
 fn split_server() -> EmbeddedServer {
-    EmbeddedServer::with_halves(placed(), ProgramHalves::Split, None).unwrap()
+    EmbeddedServer::with_halves(placed(), ProgramHalves::Split, orbital_core_runtime::config::HostScheduler::CallingThread, None).unwrap()
 }
 
 // EXEC-TICK-3: a tick is fired by the one kernel that steps its trait.
@@ -312,7 +312,7 @@ fn a_split_server_leaves_a_route_placed_client_traits_tick_to_the_browser() {
 
 #[test]
 fn control_a_whole_program_server_fires_server_and_client_ticks() {
-    let names = passed(&EmbeddedServer::new(placed()).unwrap());
+    let names = passed(&EmbeddedServer::new(placed(), crate::support::SCHEDULER).unwrap());
     for name in ["Browser", "Headless", "Server"] {
         assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
     }
@@ -337,7 +337,7 @@ fn a_split_server_answers_a_posted_client_tick_without_running_it_whoever_asks()
 
 /// The ticks of `Browser` and `Mounted` a browser's kernel over [`placed`] runs while its page holds both.
 fn browser_runs(halves: ProgramHalves) -> (bool, bool) {
-    let mut config = KernelConfig::default();
+    let mut config = KernelConfig::new(crate::support::SCHEDULER);
     config.environment = RuntimeEnvironment::Client;
     config.halves = halves;
     let kernel = support::TestKernel::client().config(config).register(placed());
@@ -358,7 +358,7 @@ fn control_a_whole_program_browser_kernel_fires_both() {
 // EXEC-TICK-6: the kernel keeps who has mounted what; a tick fires while some client holds its trait.
 #[test]
 fn a_trait_two_clients_mounted_ticks_until_the_last_one_leaves() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     start_done(&server, mount_request("tab-1", "Scoped"));
     start_done(&server, mount_request("tab-2", "Scoped"));
     start_done(&server, unmount_request("tab-1", "Scoped"));
@@ -369,7 +369,7 @@ fn a_trait_two_clients_mounted_ticks_until_the_last_one_leaves() {
 
 #[test]
 fn releasing_a_client_unmounts_everything_it_held_and_only_its_own() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "Board", vec!["Scoped".to_string(), "InRunning".to_string()]);
     server.mount_client("tab-2", "Board", vec!["InRunning".to_string()]);
     server.release_client("tab-1");
@@ -381,7 +381,7 @@ fn releasing_a_client_unmounts_everything_it_held_and_only_its_own() {
 
 #[test]
 fn a_mount_naming_no_client_is_no_clients_and_a_forked_session_keeps_the_ledger() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let mut boot = mount_request("x", "Scoped");
     boot.client_id = None;
     start_done(&server, boot);
@@ -393,7 +393,7 @@ fn a_mount_naming_no_client_is_no_clients_and_a_forked_session_keeps_the_ledger(
 
 #[test]
 fn the_tick_pass_names_the_declaring_orbital() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "Board", vec!["Scoped".to_string()]);
     let fired = server.tick_pass(0);
     assert!(fired.is_empty(), "the first pass only captures the phase");
@@ -432,7 +432,7 @@ fn relay_server() -> EmbeddedServer {
         }]
     }))
     .unwrap();
-    EmbeddedServer::new(schema).unwrap()
+    EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
 }
 
 fn posted(target: &str, event: &str, source: &str) -> EventRequest {
@@ -499,7 +499,7 @@ fn due_tick_relayed_when_only(admitted: &str) -> usize {
     }))
     .unwrap();
     schema.orbitals.extend(support::identity::program(&[]).orbitals);
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     for client in ["ana", "bo"] {
         let signed = support::identity::sign_in_server(&server, client, client, json!({}));
         assert!(signed.success, "{:?}", signed.error);
@@ -540,7 +540,7 @@ fn due_tick_relayed_over_rows(admitted: &str) -> usize {
         }]
     }))
     .unwrap();
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     server.seed_rows("Cell", &[row("a"), row("b")]).unwrap();
     let due = minted_tick(&server, "Pulse");
     server.tick_pause();
@@ -597,7 +597,7 @@ fn control_c50_a_ticks_listened_emit_reaches_the_peer() {
         }]
     }))
     .unwrap();
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     start_done(&server, mount_request("peer", "Watcher"));
     let response = drive(&server, minted_tick(&server, "Mover"), &[]);
     let items = server.kernel().live_items_of(&response, None);
@@ -610,7 +610,7 @@ fn control_c50_a_ticks_listened_emit_reaches_the_peer() {
 // Control: a request with no tick opens no window and names no wake.
 #[test]
 fn control_an_unstamped_request_names_no_wake() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.tick_pause();
     post(&server, start("Scoped"));
     assert_eq!(server.next_wake_in_ms(0), None);
@@ -618,34 +618,34 @@ fn control_an_unstamped_request_names_no_wake() {
 
 #[test]
 fn a_tick_over_a_runtime_entity_with_no_rows_runs_once_on_the_singleton_frame() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let response = drive(&server, minted_tick(&server, "Background"), &[]);
     assert_eq!(emitted(&response), ["BG_PULSE"]);
 }
 
 #[test]
 fn control_a_runtime_entity_with_rows_ticks_once_per_row_and_not_also_on_the_singleton() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let response = drive(&server, minted_tick(&server, "Background"), &["a", "b"]);
     assert_eq!(emitted(&response), ["BG_PULSE", "BG_PULSE"]);
 }
 
 #[test]
 fn control_an_unmounted_trait_s_tick_stays_paused_when_the_entity_has_no_rows() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     assert!(emitted(&drive(&server, tick("Scoped", None), &[])).is_empty());
 }
 
 #[test]
 fn a_tick_runs_over_every_row_of_its_entity() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let response = drive(&server, minted_tick(&server, "Background"), &["a", "b", "c"]);
     assert_eq!(emitted(&response), ["BG_PULSE", "BG_PULSE", "BG_PULSE"]);
 }
 
 #[test]
 fn an_entity_id_runs_the_tick_for_that_row_alone() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let response = drive(&server, tick("Background", Some("b")), &["a", "b", "c"]);
     assert_eq!(emitted(&response), ["BG_PULSE"]);
 }
@@ -661,13 +661,13 @@ fn edge_a_tick_over_a_persistent_entity_with_no_rows_fires_nothing() {
         }]
     }))
     .unwrap();
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     assert!(emitted(&drive(&server, minted_tick(&server, "Background"), &[])).is_empty());
 }
 
 #[test]
 fn a_tick_runs_only_in_a_listed_state() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let due = minted_ticks(&server);
     assert!(!due.iter().any(|request| request.run_tick.as_ref().is_some_and(|tick| tick.trait_name == "InRunning")), "idle: no tick is due: {due:?}");
     assert!(emitted(&drive(&server, tick("InRunning", None), &["a"])).is_empty(), "a posted one is judged when it runs");
@@ -679,7 +679,7 @@ fn a_tick_runs_only_in_a_listed_state() {
 
 #[test]
 fn control_an_empty_applies_to_list_runs_in_every_state() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     assert_eq!(
         emitted(&drive(&server, minted_tick(&server, "EmptyList"), &["a"])),
         ["EMPTY_PULSE"]
@@ -688,7 +688,7 @@ fn control_an_empty_applies_to_list_runs_in_every_state() {
 
 #[test]
 fn a_tick_the_trait_does_not_declare_is_an_inert_rejection() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let mut request = tick("Background", None);
     request.run_tick = Some(RunTick {
         trait_name: "Background".to_string(),
@@ -745,7 +745,7 @@ mod unfired_step_render {
     }
 
     fn mounted() -> EmbeddedServer {
-        let server = EmbeddedServer::new(painter()).unwrap();
+        let server = EmbeddedServer::new(painter(), crate::support::SCHEDULER).unwrap();
         support::mount_session(&server, "Board", "tab-1");
         server
     }
@@ -844,7 +844,7 @@ mod guarded_on_a_client_set_field {
 
     #[test]
     fn a_boot_traits_background_tick_sees_the_field_a_viewers_delivery_from_another_trait_set() {
-        let server = EmbeddedServer::new(meter()).unwrap();
+        let server = EmbeddedServer::new(meter(), crate::support::SCHEDULER).unwrap();
         drive_rows(&server, super::mount_request("tab-1", "Meter"));
         let started = EventRequest {
             event: "STATS_START".to_string(),
@@ -861,7 +861,7 @@ mod guarded_on_a_client_set_field {
 
     #[test]
     fn control_a_program_owned_background_tick_sees_the_field_a_program_dispatch_set() {
-        let server = EmbeddedServer::new(meter()).unwrap();
+        let server = EmbeddedServer::new(meter(), crate::support::SCHEDULER).unwrap();
         let started = EventRequest {
             event: "STATS_START".to_string(),
             target_trait: Some("Meter".to_string()),
@@ -886,7 +886,7 @@ fn a_shared_trait_use_ticks_as_its_flat_twin_does() {
         }]
     }))
     .unwrap();
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     let ticks = minted_ticks(&server);
     for used in ["First", "Second"] {
         assert_eq!(emitted(&drive(&server, named_tick(&ticks, used), &["a"])), ["BG_PULSE"], "{used}");
@@ -897,7 +897,7 @@ fn a_shared_trait_use_ticks_as_its_flat_twin_does() {
 // and again can log which tick holds it.
 #[test]
 fn a_declared_tick_due_now_is_named_as_the_zero_wake() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let kernel = server.kernel();
     let sources = kernel.zero_wake_sources(1_000);
     assert!(sources.iter().any(|s| s.contains("interval tick") && s.contains(".beat")), "the uncaptured tick is named: {sources:?}");

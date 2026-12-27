@@ -157,7 +157,7 @@ fn start(server: &EmbeddedServer, client: &str, trait_name: &str, event: &str, a
 // The embedded server a JS host drives in place: two clients' legs interleaved by the host.
 #[test]
 fn two_clients_legs_interleaved_on_the_embedded_server_each_reach_their_own_body() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Level", "tab-a");
     mount_session(&server, "Level", "tab-b");
     start(&server, "tab-a", "Seeder", "INIT", &["Body"]);

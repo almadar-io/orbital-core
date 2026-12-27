@@ -2,7 +2,7 @@
 //! serve they all end in ([`super::serve::serve_until`]) refuses a caller inside a turn ([`outside_turn`]), and only this
 //! module can sleep on a call's [`Bell`].
 
-use super::here::{Drained, HereQueue};
+use super::driven::{Drained, DrivenLane};
 use super::serve::{serve_until, OnIdle, Served};
 use crate::kernel::call::Down;
 use crate::kernel::call::{CallSlot, Callee, State, Wake};
@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 /// Refuses `what` from inside a turn, which waits for nothing: it parks and resumes through its mailbox (EXEC-CONC-9a).
 pub(crate) fn outside_turn(what: &str) -> Result<(), KernelError> {
-    if super::here::in_turn() {
+    if super::in_turn() {
         return Err(KernelError::SelfWait(format!("{what} was entered from inside a turn")));
     }
     Ok(())
@@ -126,12 +126,40 @@ pub(in crate::kernel) fn wait_for_reply<T>(pool: Option<&Arc<OwnerPool>>, slot: 
         wait_on_host(pool, || slot.ready(), |wake| slot.when_ready(wake), || slot.wait_landed())?;
     } else if let Some(pool) = pool {
         // The drains are woken as a registration on a landed slot would wake them, with nothing boxed.
-        let _ = pool.with_here_queue(HereQueue::wake);
+        let _ = pool.with_here_queue(DrivenLane::wake);
     }
     Ok(slot.wait())
 }
 
+/// Held by every message one registration sends an owner; the last holder let go, run or dropped unrun, answers.
+pub(crate) struct OwnersAnswer(Arc<CallSlot<()>>);
+
+impl OwnersAnswer {
+    /// The holder the messages share, and the slot it answers.
+    pub(in crate::kernel) fn pair() -> (Arc<Self>, Arc<CallSlot<()>>) {
+        let slot = Arc::new(CallSlot::new("the owners' answer to a registration".to_string(), None));
+        (Arc::new(OwnersAnswer(Arc::clone(&slot))), slot)
+    }
+}
+
+impl Drop for OwnersAnswer {
+    fn drop(&mut self) {
+        self.0.fill(Ok(()));
+    }
+}
+
 impl RuntimeKernel {
+    /// Wait for [`OwnersAnswer`], running the calling-thread scheduler meanwhile; a wait nothing runnable can end is
+    /// refused, never slept on. A turn waits for nothing: what it sent runs ahead of each owner's other mail.
+    pub(in crate::kernel) fn wait_for_owners(&self, answered: &Arc<CallSlot<()>>) -> Result<(), KernelError> {
+        if answered.ready() || super::in_turn() {
+            return Ok(());
+        }
+        // An owner's judgement makes no ask, so the thread that answers asks may block for it.
+        let what = "the owners' answer to a registration";
+        wait_woken(self.owner_pool(), OnIdle::Hears(what), what, || answered.ready(), |wake| answered.when_ready(wake), || answered.wait_landed())
+    }
+
     /// What `start` tells its callback, waited for as a host waits for a reply: refused inside a turn unless it is
     /// already there, and the calling-thread scheduler is served meanwhile.
     pub fn told_to_host<T: Send + 'static>(&self, start: impl FnOnce(Box<dyn FnOnce(T) + Send>)) -> Result<T, KernelError> {
@@ -157,8 +185,8 @@ pub(crate) fn drain_here_until(pool: &OwnerPool, ran: impl Fn() -> bool) -> Resu
 /// A wait no turn can park for. A reply already in is taken. The calling-thread scheduler runs what is runnable until
 /// `ready`, and a reply nothing runnable can land is a wait on itself, refused; a host's thread, which serves no
 /// mailbox, blocks in `block` (EXEC-CONC-2). A scheduler thread never reaches it: every turn parks on a reply.
-fn wait_in_place(pool: Option<&OwnerPool>, what: &str, ready: impl Fn() -> bool, block: impl FnOnce()) -> Result<(), KernelError> {
-    if serve_until(pool, &ready, OnIdle::Refuse(what))? == Served::Idle {
+fn wait_in_place(pool: Option<&OwnerPool>, on_idle: OnIdle<'_>, ready: impl Fn() -> bool, block: impl FnOnce()) -> Result<(), KernelError> {
+    if serve_until(pool, &ready, on_idle)? == Served::Idle {
         block();
     }
     Ok(())
@@ -177,7 +205,7 @@ pub(crate) fn queue_wake(pool: &Arc<OwnerPool>) -> Wake {
     Box::new(move || {
         if let Some(pool) = pool.upgrade() {
             // No calling-thread queue is no drain to wake.
-            let _ = pool.with_here_queue(HereQueue::wake);
+            let _ = pool.with_here_queue(DrivenLane::wake);
         }
     })
 }
@@ -185,6 +213,15 @@ pub(crate) fn queue_wake(pool: &Arc<OwnerPool>) -> Wake {
 /// [`wait_in_place`] whose drain also wakes when what `wake_by` watches is filled off any turn. The calling-thread
 /// scheduler first runs what is runnable without sleeping, and the wake is registered only for a reply still out.
 pub(super) fn wait_in_place_woken(pool: &Arc<OwnerPool>, what: &str, ready: impl Fn() -> bool, wake_by: impl FnOnce(Wake), block: impl FnOnce()) -> Result<(), KernelError> {
+    wait_woken(pool, OnIdle::Refuse(what), what, ready, wake_by, block)
+}
+
+/// [`wait_in_place_woken`] for a drive, whose reply an ask also ends.
+pub(super) fn wait_for_notice(pool: &Arc<OwnerPool>, ready: impl Fn() -> bool, wake_by: impl FnOnce(Wake), block: impl FnOnce()) -> Result<(), KernelError> {
+    wait_woken(pool, OnIdle::Hears("the dispatch"), "the dispatch", ready, wake_by, block)
+}
+
+fn wait_woken(pool: &Arc<OwnerPool>, on_idle: OnIdle<'_>, what: &str, ready: impl Fn() -> bool, wake_by: impl FnOnce(Wake), block: impl FnOnce()) -> Result<(), KernelError> {
     outside_turn(what)?;
     if ready() {
         return Ok(());
@@ -193,7 +230,7 @@ pub(super) fn wait_in_place_woken(pool: &Arc<OwnerPool>, what: &str, ready: impl
         return Ok(());
     }
     wake_by(queue_wake(pool));
-    wait_in_place(Some(pool), what, ready, block)
+    wait_in_place(Some(pool), on_idle, ready, block)
 }
 
 /// [`wait_in_place`] for a reply a host's own thread may still land (a dispatch's, a deferred ask's completion closing a
@@ -418,7 +455,7 @@ mod tests {
     use std::time::Duration;
 
     fn kernel() -> Arc<RuntimeKernel> {
-        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default())
+        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER))
     }
 
     /// `cond`, telling `seen` after each look. A wait looks once on entry and once under the queue's lock; after the
@@ -524,7 +561,7 @@ mod tests {
         let lineage = Arc::new(MountLineage::default());
         let ticket: LineageTicket = lineage.ticket();
         // A raw run held elsewhere: the queue has something to sleep on.
-        let hold = pool.with_here_queue(HereQueue::held).expect("a calling-thread queue");
+        let hold = pool.with_here_queue(DrivenLane::held).expect("a calling-thread queue");
         let (seen, looks) = mpsc::channel();
         let (told, done) = mpsc::channel();
         let (waiting, awaited) = (Arc::clone(&pool), Arc::clone(&lineage));
@@ -543,7 +580,7 @@ mod tests {
         let kernel = kernel();
         let pool = Arc::clone(kernel.owner_pool());
         let child = Arc::new(CallSlot::<()>::new("a child".to_string(), None));
-        let hold = pool.with_here_queue(HereQueue::held).expect("a calling-thread queue");
+        let hold = pool.with_here_queue(DrivenLane::held).expect("a calling-thread queue");
         let (seen, looks) = mpsc::channel();
         let (told, done) = mpsc::channel();
         let (waiting, awaited) = (Arc::clone(&pool), Arc::clone(&child));
@@ -566,7 +603,7 @@ mod tests {
         let pool = Arc::clone(kernel.owner_pool());
         let slot = Arc::new(CallSlot::<()>::new("the probe".to_string(), None));
         // A raw run held elsewhere: a drain that missed the answer would sleep on it.
-        let hold = pool.with_here_queue(HereQueue::held).expect("a calling-thread queue");
+        let hold = pool.with_here_queue(DrivenLane::held).expect("a calling-thread queue");
         let (told, done) = mpsc::channel();
         let (waiting, awaited) = (Arc::clone(&pool), Arc::clone(&slot));
         std::thread::spawn(move || {
@@ -708,7 +745,7 @@ mod tests {
         let pool = kernel.owner_pool();
         let slot = Arc::new(CallSlot::<()>::new("the probe".to_string(), None));
         pool.with_here_queue(|queue| queue.offer(Arc::new(Fills(Arc::clone(&slot))))).expect("a calling-thread queue");
-        let waited = wait_in_place(Some(pool), "the probe", || slot.ready(), || panic!("a calling-thread wait blocked"));
+        let waited = wait_in_place(Some(pool), OnIdle::Refuse("the probe"), || slot.ready(), || panic!("a calling-thread wait blocked"));
         assert!(waited.is_ok(), "{waited:?}");
         assert!(slot.ready());
     }
@@ -716,7 +753,7 @@ mod tests {
     #[test]
     fn control_a_wait_in_place_with_nothing_runnable_on_the_calling_thread_scheduler_is_refused() {
         let kernel = kernel();
-        let waited = wait_in_place(Some(kernel.owner_pool()), "the probe", || false, || panic!("a calling-thread wait blocked"));
+        let waited = wait_in_place(Some(kernel.owner_pool()), OnIdle::Refuse("the probe"), || false, || panic!("a calling-thread wait blocked"));
         assert!(waited.is_err_and(|error| error.to_string().contains("wait on itself")));
     }
 
@@ -727,9 +764,46 @@ mod tests {
         kernel.serve_owners(Arc::downgrade(&runner));
         let pool = kernel.owner_pool();
         let mut blocked = false;
-        wait_in_place(Some(pool), "the probe", || false, || blocked = true).unwrap();
+        wait_in_place(Some(pool), OnIdle::Refuse("the probe"), || false, || blocked = true).unwrap();
         assert!(blocked, "a host thread did not block for a reply that was not in");
-        wait_in_place(Some(pool), "the probe", || true, || panic!("blocked for a reply already in")).unwrap();
+        wait_in_place(Some(pool), OnIdle::Refuse("the probe"), || true, || panic!("blocked for a reply already in")).unwrap();
+    }
+
+    fn on_schedulers_answered_by_host() -> Arc<RuntimeKernel> {
+        // Chosen at birth: `kernel()` is served on the calling thread, which `serve_on_schedulers` never replaces.
+        let config = KernelConfig { scheduler: crate::config::HostScheduler::Threads, ..KernelConfig::new(crate::support::SCHEDULER) };
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), config);
+        kernel.answer_calls_by_host();
+        kernel
+    }
+
+    #[test]
+    fn a_thread_that_answers_the_asks_is_refused_a_wait_on_scheduler_threads() {
+        let kernel = on_schedulers_answered_by_host();
+        let waited = wait_in_place(Some(kernel.owner_pool()), OnIdle::Refuse("the probe"), || false, || panic!("the answering thread blocked"));
+        let error = waited.expect_err("the wait was taken").to_string();
+        assert!(error.contains("answers the kernel's asks"), "{error}");
+    }
+
+    #[test]
+    fn a_registration_waits_for_its_owners_on_the_thread_that_answers_asks() {
+        let kernel = on_schedulers_answered_by_host();
+        let (answer, answered) = OwnersAnswer::pair();
+        let owner = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(answer);
+        });
+        kernel.wait_for_owners(&answered).expect("the wait for the owners was refused");
+        assert!(answered.ready());
+        owner.join().unwrap();
+    }
+
+    #[test]
+    fn control_its_drive_still_blocks_since_an_ask_wakes_it() {
+        let kernel = on_schedulers_answered_by_host();
+        let mut blocked = false;
+        wait_for_notice(kernel.owner_pool(), || false, |_| {}, || blocked = true).unwrap();
+        assert!(blocked);
     }
 
     #[test]
@@ -738,7 +812,7 @@ mod tests {
         let pool = kernel.owner_pool();
         assert!(!pool.threads());
         let slot: CallSlot<()> = CallSlot::default();
-        let waited = wait_in_place(Some(pool), "the call", || slot.ready(), || panic!("a calling-thread wait blocked"));
+        let waited = wait_in_place(Some(pool), OnIdle::Refuse("the call"), || slot.ready(), || panic!("a calling-thread wait blocked"));
         let error = waited.expect_err("the wait was answered").to_string();
         assert!(error.contains("wait on itself"), "{error}");
         assert_eq!(slot.reply(), None, "a reply was read that never landed");

@@ -64,7 +64,7 @@ fn run_answering(event: &str, target: &str, create: IoAnswer) -> EventResponse {
 
 // A verifier asks for each hop's effects; a plain host does not (P-049).
 fn run_with(event: &str, target: &str, create: IoAnswer, hop_effects: bool) -> EventResponse {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.set_hop_effects(hop_effects);
     let request = EventRequest {
         event: event.to_string(),
@@ -184,7 +184,7 @@ mod runtime_rows {
     }
 
     fn go(schema: OrbitalSchema) -> (EventResponse, Vec<IoRequest>) {
-        let server = EmbeddedServer::new(schema).unwrap();
+        let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
         let request = EventRequest { event: "GO".to_string(), target_trait: Some("Src".to_string()), ..Default::default() };
         let mut seen = Vec::new();
         let mut progress = server.start("Main", request).unwrap();
@@ -231,7 +231,7 @@ mod runtime_rows {
 
     #[test]
     fn a_runtime_create_is_kept_in_the_kernel_and_asks_nothing() {
-        let server = EmbeddedServer::new(schema_with_runtime_saver()).unwrap();
+        let server = EmbeddedServer::new(schema_with_runtime_saver(), crate::support::SCHEDULER).unwrap();
         server.set_hop_effects(true);
         let request = EventRequest { event: "SAVE".to_string(), target_trait: Some("Saver".to_string()), ..Default::default() };
         let ServerProgress::Done(response) = server.start("Main", request).unwrap() else { panic!("a runtime create asked the host") };
@@ -252,7 +252,7 @@ mod whole_orbital_states {
 
     #[test]
     fn a_trait_that_has_not_mounted_reports_its_initial_state() {
-        let server = EmbeddedServer::new(schema()).unwrap();
+        let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
         for name in ["Bridge", "Saver", "Shell"] {
             assert_eq!(server.get_state(name, None), "idle", "{name} holds its initial state before anything touched it");
         }
@@ -260,7 +260,7 @@ mod whole_orbital_states {
 
     #[test]
     fn control_an_unknown_trait_has_no_state() {
-        let server = EmbeddedServer::new(schema()).unwrap();
+        let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
         assert_eq!(server.get_state("NoSuchTrait", None), "");
     }
 

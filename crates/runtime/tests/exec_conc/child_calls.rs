@@ -150,7 +150,7 @@ fn ordered_program(at_once: bool) -> OrbitalSchema {
 
 fn served_with(program: OrbitalSchema) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let mut config = orbital_core_runtime::config::KernelConfig::default();
+    let mut config = crate::support::config();
     config.service_handler = Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>);
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(program).unwrap();
@@ -290,7 +290,7 @@ fn second_child_answered_first() -> DispatchOutcomes {
 /// `GO` of [`ordered_program`] on a kernel no host serves owners for, its drivers answering in their own step: each child
 /// runs to its end in turn.
 fn unserved() -> DispatchOutcomes {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
     kernel.register_schema(ordered_program(true)).unwrap();
     let rows = InMemoryEntityCache::new();
     let _ = rows;

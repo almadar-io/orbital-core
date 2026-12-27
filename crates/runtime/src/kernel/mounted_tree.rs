@@ -165,6 +165,7 @@ impl crate::kernel::Turn<'_> {
             return;
         };
         self.leave_page_for(&session, page);
+        self.kernel().forget_open(&session);
         let opened = super::dispatch_scope::SessionPage {
             page: Arc::from(page),
             route: Arc::from(route),

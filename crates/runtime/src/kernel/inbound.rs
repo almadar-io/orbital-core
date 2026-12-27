@@ -580,7 +580,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "CalendarApp",
@@ -621,7 +621,7 @@ mod tests {
 
     fn ledger_kernel() -> (Arc<InMemoryEntityCache>, Arc<RuntimeKernel>) {
         let cache = Arc::new(InMemoryEntityCache::new());
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "LedgerApp", "inbound": ["billing"], "typeContractVersion": 1, "orbitals": [{
                 "name": "Bills",
@@ -664,7 +664,7 @@ mod tests {
 
     fn open_plan_kernel(writer_is_program: bool) -> (Arc<InMemoryEntityCache>, Arc<RuntimeKernel>) {
         let cache = Arc::new(InMemoryEntityCache::new());
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
         let access = if writer_is_program {
             json!({ "access_waivers": { "create_server": "written by the program trait" } })
         } else {
@@ -710,7 +710,7 @@ mod tests {
     #[test]
     fn a_program_owned_hook_handler_has_no_authority_for_an_unnamed_delivery() {
         let cache = Arc::new(InMemoryEntityCache::new());
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "OwnedApp", "inbound": ["billing"], "typeContractVersion": 1, "orbitals": [{
                 "name": "Bills",
@@ -800,7 +800,7 @@ mod tests {
     }
 
     fn late_kernel() -> Arc<RuntimeKernel> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "LateApp", "inbound": ["late"], "typeContractVersion": 1, "orbitals": [{
                 "name": "Late",
@@ -864,7 +864,7 @@ mod tests {
     }
 
     fn retry_kernel() -> Arc<RuntimeKernel> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "RetryApp", "inbound": ["late"], "typeContractVersion": 1, "orbitals": [{
                 "name": "Late",
@@ -952,7 +952,7 @@ mod tests {
         let wait = kernel.await_inbound(&route);
         let _ticket = wait.lineage().ticket();
         let queue = kernel.here_runner.get().and_then(|runner| runner.shared_queue()).expect("a calling-thread kernel");
-        let _landing = crate::kernel::scheduler::here::Landing::on(queue, |queue| Some(&**queue)).expect("counted");
+        let _landing = crate::kernel::scheduler::driven::Landing::on(queue, |queue| Some(&**queue)).expect("counted");
         let (told, heard) = std::sync::mpsc::channel();
         std::thread::spawn(move || told.send(wait.answer(&outcomes, || false, Some(std::time::Duration::from_millis(100)))));
         let answer = heard.recv_timeout(std::time::Duration::from_secs(5)).expect("the timeout was not honoured");
@@ -1414,7 +1414,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "LoopApp",

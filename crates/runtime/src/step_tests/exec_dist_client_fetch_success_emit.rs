@@ -69,7 +69,7 @@ fn server(schema: OrbitalSchema) -> std::sync::Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         cache as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(schema).unwrap();
     kernel
@@ -83,7 +83,7 @@ fn client(schema: OrbitalSchema) -> std::sync::Arc<RuntimeKernel> {
         KernelConfig {
             environment: RuntimeEnvironment::Client,
             delegate: Some(collector as Arc<dyn EffectDelegate>),
-            ..KernelConfig::default()
+            ..KernelConfig::new(crate::support::SCHEDULER)
         },
     );
     kernel.register_schema(schema).unwrap();

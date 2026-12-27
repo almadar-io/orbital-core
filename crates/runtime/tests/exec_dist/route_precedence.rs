@@ -17,7 +17,7 @@ fn kernel() -> orbital_core_runtime::embed::EmbeddedKernel {
             ] }]
     }))
     .unwrap();
-    orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap()
+    orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap()
 }
 
 fn mounted(route: &str) -> (Option<String>, Vec<String>) {

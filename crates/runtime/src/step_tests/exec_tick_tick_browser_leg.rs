@@ -49,7 +49,7 @@ fn kernel_of(effects: Json) -> Arc<RuntimeKernel> {
         KernelConfig {
             environment: RuntimeEnvironment::Client,
             delegate: Some(collector as Arc<dyn EffectDelegate>),
-            ..KernelConfig::default()
+            ..KernelConfig::new(crate::support::SCHEDULER)
         },
     );
     kernel.register_schema(schema).unwrap();

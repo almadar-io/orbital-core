@@ -5,7 +5,7 @@ use crate::support::client::Client;
 
 /// A core started on the kernel's first page, settled.
 fn opened(schema: OrbitalSchema) -> ClientCore {
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     core.start(None);
     core.run_blocking();
     core
@@ -65,7 +65,7 @@ fn client_render_ui_schema() -> OrbitalSchema {
 #[test]
 fn client_core_drives_render_through_client_kernel() {
     let schema = client_render_ui_schema();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     assert!(
         core.bridge().is_none(),
         "a core built with no bridge has none"
@@ -89,7 +89,7 @@ fn client_core_drives_render_through_client_kernel() {
 #[test]
 fn split_control_paints_the_local_response_before_server_settlement() {
     let schema = client_render_ui_schema();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     let mut payload = ValueMap::default();
     payload.insert("title".into(), Value::string("Immediate"));
     core.post_control("SHOW", Some("RenderTrait"), Value::object(payload))
@@ -158,7 +158,7 @@ fn main_titles(core: &ClientCore) -> Vec<String> {
 #[test]
 fn peer_main_writers_stack_in_first_write_order_and_clear_per_source() {
     let schema = peer_main_schema();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     core.drive_blocking("SHOW_FIRST", Some("First"), Value::Null);
     core.drive_blocking("SHOW_SECOND", Some("Second"), Value::Null);
     assert_eq!(main_titles(&core), ["first", "second"]);
@@ -183,7 +183,7 @@ fn peer_main_writers_stack_in_first_write_order_and_clear_per_source() {
 #[test]
 fn control_an_embedded_trait_never_writes_main_but_stays_spliceable() {
     let schema = peer_main_schema();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     core.init_all_traits_blocking();
     assert!(core.is_embedded("Child"), "the port's mount names the embedded traits");
     core.drive_blocking("SHOW_FIRST", Some("First"), Value::Null);
@@ -222,7 +222,7 @@ fn awaiting(trait_name: &str, event: &str, from: &str) -> crate::kernel::Awaitin
 }
 
 fn skeleton_core() -> ClientCore {
-    let mut core = ClientCore::new(peer_main_schema(), None);
+    let mut core = ClientCore::new(peer_main_schema(), None, crate::support::SCHEDULER);
     core.init_all_traits_blocking();
     core.set_await_renders(vec![
         await_row("Second", "LOAD", "idle", "Second", "main"),
@@ -355,7 +355,7 @@ fn a_native_host_has_several_legs_open_and_answers_them_in_any_order() {
         }]
     }))
     .unwrap();
-    let mut core = ClientCore::new(schema, Some(Arc::new(Accepts)));
+    let mut core = ClientCore::new(schema, Some(Arc::new(Accepts)), crate::support::SCHEDULER);
     core.run_blocking();
     for _ in 0..3 {
         core.post_control("SAVE", Some("Saver"), Value::Null).unwrap();
@@ -620,7 +620,7 @@ fn dispatch_response_does_not_carry_emits_the_cascade_delivered() {
 #[test]
 fn process_response_never_replays_a_delivered_emit() {
     let schema = emit_listener_schema();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     core.drive_blocking("INIT", Some("Emitter"), Value::Null);
     core.drive_blocking("INIT", Some("Listener"), Value::Null);
     core.drive_blocking("GO", Some("Emitter"), Value::Null);
@@ -655,7 +655,7 @@ fn an_emitter_handling_its_own_emit_runs_it_once() {
             "effects": [["set", "@entity.count", ["+", ["default", "@entity.count", 0], 100]]] }),
         );
     let schema: OrbitalSchema = from_json_value(&schema).unwrap();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     core.drive_blocking("INIT", Some("Emitter"), Value::Null);
     core.drive_blocking("INIT", Some("Listener"), Value::Null);
     core.drive_blocking("GO", Some("Emitter"), Value::Null);
@@ -693,7 +693,7 @@ fn peer_buttons_schema() -> OrbitalSchema {
 #[test]
 fn a_control_dispatches_as_the_trait_that_rendered_it() {
     let schema = peer_buttons_schema();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     core.init_all_traits_blocking();
     assert_eq!(core.current_trait_name, "First");
     core.dispatch_control("CLICK", Some("Second"), Value::Null);
@@ -796,7 +796,7 @@ fn navigate_to_ranks_the_route_across_every_orbital() {
 #[test]
 fn a_refused_dispatch_is_reported() {
     let schema = peer_buttons_schema();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     core.drive_blocking("CLICK", Some("NoSuchTrait"), Value::Null);
     assert!(matches!(core.status_message, Some((_, true))));
     core.status_message = None;
@@ -966,7 +966,7 @@ fn navigate_back_returns_to_the_previous_page() {
 #[test]
 fn a_navigate_to_the_open_page_with_the_same_params_mounts_nothing() {
     let schema = routed_schema();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     go(&mut core, "/notes/42", None);
     core.take_painted();
     go(&mut core, "/notes/42", None);
@@ -1027,7 +1027,7 @@ fn kernel_core(ticks: serde_json::Value) -> ClientCore {
 #[test]
 fn a_frame_tick_runs_through_the_kernel_frame_on_every_host_frame() {
     let ticks = serde_json::json!([{ "name": "f", "interval": "frame", "effects": [["log", "tick"]] }]);
-    let twin = crate::embed::EmbeddedKernel::new(ticking_schema(ticks.clone()), "twin").unwrap();
+    let twin = crate::embed::EmbeddedKernel::new(ticking_schema(ticks.clone()), "twin", crate::support::SCHEDULER).unwrap();
     twin.remount(vec!["T".to_string()]).unwrap();
     let wire = twin
         .frame(0)
@@ -1080,7 +1080,7 @@ fn control_an_interval_tick_waits_out_its_interval_a_tickless_orbital_runs_nothi
     assert!(!tickless.drive_ticks_blocking());
     let mut bare = ClientCore::new(
         ticking_schema(serde_json::json!([{ "name": "f", "interval": "frame", "effects": [["log", "tick"]] }])),
-        None,
+        None, crate::support::SCHEDULER
     );
     assert!(
         !bare.drive_ticks_blocking(),
@@ -1171,7 +1171,7 @@ fn control_a_client_hosts_refusal_fires_the_failure_route_with_error_kind_and_ke
 
 #[test]
 fn host_asks_preserve_order_args_and_kernel_completion_for_the_client_host() {
-    let mut core = ClientCore::new(render_ui_schema(), None);
+    let mut core = ClientCore::new(render_ui_schema(), None, crate::support::SCHEDULER);
     let completion = HostAskCompletion {
         trait_name: "RenderTrait".into(),
         entity_id: Some("row-1".into()),
@@ -1211,7 +1211,7 @@ fn host_asks_preserve_order_args_and_kernel_completion_for_the_client_host() {
 #[test]
 fn host_completion_returns_to_its_authored_trait() {
     let schema = client_render_ui_schema();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     let completion = HostAskCompletion {
         trait_name: "RenderTrait".into(),
         success: Some("SHOW".into()),
@@ -1236,7 +1236,7 @@ fn host_completion_returns_to_its_authored_trait() {
 #[test]
 fn a_page_mount_opens_the_concrete_path_of_its_page() {
     let schema = routed_schema();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     go(&mut core, "/notes/42", None);
     assert_eq!(
         core.page_path.as_deref(),
@@ -1256,7 +1256,7 @@ fn a_page_mount_opens_the_concrete_path_of_its_page() {
 
 #[test]
 fn control_a_pattern_without_params_is_its_own_route() {
-    let mut core = ClientCore::new(routed_schema(), None);
+    let mut core = ClientCore::new(routed_schema(), None, crate::support::SCHEDULER);
     go(&mut core, "/notes", None);
     assert_eq!(core.page_path.as_deref(), Some("/notes"));
     assert_eq!(core.current_page.as_deref(), Some("ListPage"));
@@ -1382,7 +1382,7 @@ fn init_response(rejections: serde_json::Value) -> EventResponse {
 #[test]
 fn a_trait_whose_init_fails_to_start_paints_the_mount_error() {
     let schema = peer_buttons_schema();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     core.process_response(
         "INIT",
         Some("First".to_string()),
@@ -1415,7 +1415,7 @@ fn a_trait_whose_init_fails_to_start_paints_the_mount_error() {
 #[test]
 fn a_clean_init_and_a_failed_later_event_keep_no_mount_error() {
     let schema = peer_buttons_schema();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     core.process_response(
         "INIT",
         Some("First".to_string()),
@@ -1437,7 +1437,7 @@ fn a_clean_init_and_a_failed_later_event_keep_no_mount_error() {
 #[test]
 fn a_server_answers_emit_is_not_requeued_for_the_client() {
     let schema = peer_buttons_schema();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     let answer = |emitter: &str| -> EventResponse {
         from_json_value(&(serde_json::json!({
             "success": true,
@@ -1456,7 +1456,7 @@ fn a_server_answers_emit_is_not_requeued_for_the_client() {
 #[test]
 fn a_refused_mount_names_the_trait_the_kernel_named() {
     let schema = peer_buttons_schema();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     core.begin_mount(vec!["First".to_string(), "Missing".to_string()]);
     let seed = |name: &str| crate::effects::response::MountSeed {
         r#trait: name.into(),
@@ -1471,7 +1471,7 @@ fn a_refused_mount_names_the_trait_the_kernel_named() {
 
 #[test]
 fn control_a_mount_failure_naming_no_trait_names_the_entering_ones() {
-    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    let mut core = ClientCore::new(peer_buttons_schema(), None, crate::support::SCHEDULER);
     core.begin_mount(vec!["First".to_string(), "Second".to_string()]);
     core.fail_mount(None, "unreachable".to_string());
     assert_eq!(core.mount_fault.expect("kept").trait_name, "First, Second");
@@ -1609,7 +1609,7 @@ mod host_feed {
     /// [`heard`] counts it instead of waiting for a second one.
     fn window_of(schema: OrbitalSchema, frame: &'static str, active: Option<&str>) -> (ClientCore, bool) {
         let bridge: Arc<dyn crate::client::bridge::ServerBridge> = Arc::new(SyncServerBridge::new(host(frame)));
-        let mut core = ClientCore::new(schema, Some(bridge));
+        let mut core = ClientCore::new(schema, Some(bridge), crate::support::SCHEDULER);
         if let Some(active) = active {
             core.set_active_trait(active);
         }
@@ -1724,7 +1724,7 @@ fn navigating_to_a_lazy_page_loads_its_program_once_and_enters_its_page() {
     let schema = schema_with_a_lazy_blog();
     let source = Arc::new(BlogFile(std::sync::atomic::AtomicUsize::new(0)));
     let lazy: Arc<dyn crate::LazySource> = source.clone();
-    let mut core = ClientCore::reading(schema, None, Some(lazy), crate::config::ProgramHalves::Whole);
+    let mut core = ClientCore::reading(schema, None, Some(lazy), crate::config::ProgramHalves::Whole, crate::support::SCHEDULER);
     core.start(None);
     core.run_blocking();
     go(&mut core, "/blog", None);
@@ -1786,9 +1786,9 @@ fn count_of(kernel: &ClientKernel, trait_name: &str) -> Option<f64> {
 #[test]
 fn a_settled_mount_never_queues_the_emits_its_cascade_delivered() {
     let schema = emit_on_init_schema();
-    let server = crate::client::bridge::KernelBridge::new(schema.clone()).unwrap();
+    let server = crate::client::bridge::KernelBridge::new(schema.clone(), crate::support::SCHEDULER).unwrap();
     let bridge: Arc<dyn crate::client::bridge::ServerBridge> = Arc::new(server);
-    let mut core = ClientCore::new(schema, Some(bridge));
+    let mut core = ClientCore::new(schema, Some(bridge), crate::support::SCHEDULER);
     core.start(None);
     core.run_blocking();
     assert!(core.pending_events.is_empty(), "queued replay: {:?}", core.pending_events);
@@ -1820,7 +1820,7 @@ fn a_failed_query_navigate_with_no_page_keeps_the_steps_paint_and_control_report
         }]
     }))
     .unwrap();
-    let mut core = ClientCore::new(schema, None);
+    let mut core = ClientCore::new(schema, None, crate::support::SCHEDULER);
     core.init_all_traits_blocking();
     core.drive_blocking("VIEW", Some("Drawer"), Value::object(ValueMap::default()));
     let drawer = core.ui_slots.get("drawer").map(Vec::len).unwrap_or(0);
@@ -1977,7 +1977,7 @@ fn two_trait_schema(first: &str, second: &str) -> OrbitalSchema {
 
 #[test]
 fn a_refused_program_surface_fails_the_report_by_name() {
-    let mut core = ClientCore::new(two_trait_schema("Gate", "Gate"), None);
+    let mut core = ClientCore::new(two_trait_schema("Gate", "Gate"), None, crate::support::SCHEDULER);
     assert!(core.kernel().is_some(), "the kernel takes the program");
     core.report_presence(&[("Gate", false)]);
     core.run_blocking();
@@ -1987,7 +1987,7 @@ fn a_refused_program_surface_fails_the_report_by_name() {
 
 #[test]
 fn control_an_answered_program_surface_takes_the_report() {
-    let mut core = ClientCore::new(two_trait_schema("Gate", "Lock"), None);
+    let mut core = ClientCore::new(two_trait_schema("Gate", "Lock"), None, crate::support::SCHEDULER);
     core.report_presence(&[("Gate", false)]);
     core.run_blocking();
     assert_eq!(core.status_message, None);
@@ -1998,7 +1998,7 @@ fn control_an_answered_program_surface_takes_the_report() {
 fn process_response_holds_the_kernels_rows_not_copies() {
     let mut raw = serde_json::to_value(client_render_ui_schema()).unwrap();
     raw["orbitals"][0]["entity"]["persistence"] = serde_json::json!("runtime");
-    let mut core = ClientCore::new(from_json_value(&raw).unwrap(), None);
+    let mut core = ClientCore::new(from_json_value(&raw).unwrap(), None, crate::support::SCHEDULER);
     let row = from_json_value(&serde_json::json!({ "id": "n1" })).unwrap();
     core.kernel().unwrap().seed("Note", vec![row]).unwrap();
     core.process_response("SHOW", None, EventResponse { success: true, ..Default::default() });
@@ -2008,7 +2008,7 @@ fn process_response_holds_the_kernels_rows_not_copies() {
 
 #[test]
 fn control_a_responses_rows_the_kernel_does_not_hold_are_cached() {
-    let mut core = ClientCore::new(client_render_ui_schema(), None);
+    let mut core = ClientCore::new(client_render_ui_schema(), None, crate::support::SCHEDULER);
     let row: Value = from_json_value(&serde_json::json!({ "id": "t1" })).unwrap();
     let data = [("Task".to_string(), vec![row.clone()])].into_iter().collect();
     core.process_response("SHOW", None, EventResponse { success: true, data: Some(data), ..Default::default() });
@@ -2018,7 +2018,7 @@ fn control_a_responses_rows_the_kernel_does_not_hold_are_cached() {
 
 #[test]
 fn a_controls_payload_id_addresses_no_row() {
-    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    let mut core = ClientCore::new(peer_buttons_schema(), None, crate::support::SCHEDULER);
     core.init_all_traits_blocking();
     let payload = from_json_str("{\"id\":\"r1\",\"row\":{\"id\":\"r1\"},\"data\":{\"id\":\"r1\"}}").unwrap();
     core.dispatch_control("CLICK", Some("Second"), payload);
@@ -2027,7 +2027,7 @@ fn a_controls_payload_id_addresses_no_row() {
 
 #[test]
 fn control_a_controls_payload_entity_id_addresses_its_row() {
-    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    let mut core = ClientCore::new(peer_buttons_schema(), None, crate::support::SCHEDULER);
     core.init_all_traits_blocking();
     core.dispatch_control("CLICK", Some("Second"), from_json_str("{\"entityId\":\"r1\"}").unwrap());
     let kernel = core.kernel().unwrap();
@@ -2039,7 +2039,7 @@ fn control_a_controls_payload_entity_id_addresses_its_row() {
 fn a_sourceless_control_with_no_active_trait_is_refused_not_sent_to_a_made_up_one() {
     let mut value = serde_json::to_value(peer_buttons_schema()).unwrap();
     value["orbitals"][0]["traits"] = serde_json::json!([]);
-    let mut core = ClientCore::new(from_json_value(&value).unwrap(), None);
+    let mut core = ClientCore::new(from_json_value(&value).unwrap(), None, crate::support::SCHEDULER);
     assert_eq!(core.current_trait_name, "");
     assert_eq!(core.post_control("CLICK", None, Value::Null), None);
     assert_eq!(core.status_message, Some(("Error: CLICK: no trait is active to dispatch it to".to_string(), true)));
@@ -2047,7 +2047,7 @@ fn a_sourceless_control_with_no_active_trait_is_refused_not_sent_to_a_made_up_on
 
 #[test]
 fn control_a_control_with_a_source_is_posted() {
-    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    let mut core = ClientCore::new(peer_buttons_schema(), None, crate::support::SCHEDULER);
     assert!(core.post_control("CLICK", Some("First"), Value::Null).is_some());
 }
 
@@ -2094,7 +2094,7 @@ fn control_a_trait_the_open_page_embeds_never_writes_main() {
 
 #[test]
 fn a_failure_with_no_text_carries_the_kernels_rejection_code() {
-    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    let mut core = ClientCore::new(peer_buttons_schema(), None, crate::support::SCHEDULER);
     let response = from_json_value(&serde_json::json!({ "success": false, "rejections": [{ "code": "no-dispatchable-traits" }] })).unwrap();
     core.process_response("CLICK", None, response);
     assert_eq!(core.status_message, Some(("no-dispatchable-traits".to_string(), true)));
@@ -2102,21 +2102,21 @@ fn a_failure_with_no_text_carries_the_kernels_rejection_code() {
 
 #[test]
 fn control_a_failure_with_text_carries_the_text() {
-    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    let mut core = ClientCore::new(peer_buttons_schema(), None, crate::support::SCHEDULER);
     core.process_response("CLICK", None, EventResponse::error("refused here"));
     assert_eq!(core.status_message, Some(("refused here".to_string(), true)));
 }
 
 #[test]
 fn a_repaint_failure_with_no_text_carries_the_kernels_code() {
-    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    let mut core = ClientCore::new(peer_buttons_schema(), None, crate::support::SCHEDULER);
     core.process_response("CLICK", None, init_response(serde_json::json!([{ "code": "repaint-failed", "slot": "main" }])));
     assert_eq!(core.slot_faults.get("main").map(String::as_str), Some("repaint-failed"));
 }
 
 #[test]
 fn control_a_repaint_failure_with_text_carries_the_text() {
-    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    let mut core = ClientCore::new(peer_buttons_schema(), None, crate::support::SCHEDULER);
     core.process_response("CLICK", None, init_response(serde_json::json!([{ "code": "repaint-failed", "slot": "main", "error": "boom" }])));
     assert_eq!(core.slot_faults.get("main").map(String::as_str), Some("boom"));
 }

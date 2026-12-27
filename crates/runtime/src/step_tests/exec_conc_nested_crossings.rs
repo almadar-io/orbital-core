@@ -52,7 +52,7 @@ fn program() -> OrbitalSchema {
 fn config() -> orbital_core_runtime::config::KernelConfig {
     orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
-        ..Default::default()
+        ..crate::support::config()
     }
 }
 

@@ -38,7 +38,7 @@ fn with_rows(kernel: &RuntimeKernel) {
 
 fn served() -> (Arc<RuntimeKernel>, Arc<KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
     kernel.register_schema(program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -81,7 +81,7 @@ fn a_host_threads_resolve_on_a_served_program_steps_no_owners_state_and_answers_
     with_rows(&kernel);
     let signed_out = resolved_from_a_host(&kernel, None);
     let in_session = resolved_from_a_host(&kernel, Some("viewer-r"));
-    let alone = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    let alone = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
     alone.register_schema(program()).unwrap();
     with_rows(&alone);
     let unserved = alone.program_turn().resolve_rows(&reference()).unwrap();
@@ -94,7 +94,7 @@ fn a_host_threads_resolve_on_a_served_program_steps_no_owners_state_and_answers_
 // (EXEC-CONC-0's ticket queue) and answers the same page, in a session too; no owner pool is made for it.
 #[test]
 fn control_an_unserved_resolve_answers_the_same_page_and_makes_no_owners() {
-    let alone = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    let alone = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
     alone.register_schema(program()).unwrap();
     with_rows(&alone);
     let signed_out = resolved_from_a_host(&alone, None);
@@ -129,7 +129,7 @@ fn resolve_naming_theirs(grants: serde_json::Value) -> (String, Vec<String>) {
     }] }))
     .unwrap();
     let asked = Arc::new(AskedOps::default());
-    let mut config = KernelConfig::default();
+    let mut config = KernelConfig::new(crate::support::SCHEDULER);
     config.substrate_handler = Some(asked.clone() as Arc<dyn SubstrateHandler>);
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
     kernel.register_schema(program).unwrap();

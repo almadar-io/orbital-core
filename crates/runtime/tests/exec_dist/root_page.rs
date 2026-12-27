@@ -33,7 +33,7 @@ fn marked() -> Value {
 }
 
 fn open(pages: Value, route: &str) -> PageCircuit {
-    EmbeddedKernel::new(schema(pages), "c1").unwrap().page_circuit(None, Some(route)).unwrap()
+    EmbeddedKernel::new(schema(pages), "c1", crate::support::SCHEDULER).unwrap().page_circuit(None, Some(route)).unwrap()
 }
 
 fn mounted(circuit: &PageCircuit) -> Vec<String> {
@@ -81,7 +81,7 @@ fn the_root_opens_the_opening_page_and_not_the_not_found_page() {
 fn a_visitor_refused_by_the_opening_page_is_answered_as_on_that_page() {
     let server = EmbeddedServer::new(schema(json!([
         { "name": "Home", "path": "/home", "isInitial": true, "access": "authenticated", "traits": [{ "ref": "B" }] }
-    ])))
+    ])), crate::support::SCHEDULER)
     .unwrap();
     let root = server.page_circuit(None, Some("/")).unwrap();
     let direct = server.page_circuit(None, Some("/home")).unwrap();
@@ -99,7 +99,7 @@ fn a_parameterised_opening_page_keeps_the_root_address() {
 
 #[test]
 fn an_address_bar_at_the_root_is_replaced_by_the_opened_pages_path() {
-    let port = ClientPort::new(schema(marked()), "tab-a").unwrap();
+    let port = ClientPort::new(schema(marked()), "tab-a", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Location { path: "/".into() });
     port.run(0);
@@ -149,7 +149,7 @@ fn pages_answered(port: &ClientPort) -> Vec<(String, String, bool)> {
 
 #[test]
 fn the_root_while_the_opening_page_is_open_replaces_the_address() {
-    let port = ClientPort::new(schema(marked()), "tab-a").unwrap();
+    let port = ClientPort::new(schema(marked()), "tab-a", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Location { path: "/home".into() });
     port.run(0);
@@ -161,7 +161,7 @@ fn the_root_while_the_opening_page_is_open_replaces_the_address() {
 
 #[test]
 fn the_root_lists_the_opening_pages_mounts() {
-    let kernel = EmbeddedKernel::new(schema(marked()), "c1").unwrap();
+    let kernel = EmbeddedKernel::new(schema(marked()), "c1", crate::support::SCHEDULER).unwrap();
     let traits: Vec<String> = kernel.route_mounts("/").into_iter().map(|seed| seed.r#trait).collect();
     assert_eq!(traits, ["B"]);
     assert!(kernel.route_mounts("/nope").is_empty());

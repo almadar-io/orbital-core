@@ -28,7 +28,7 @@ fn program(effects: Value) -> Value {
 
 fn kernel(effects: Value) -> EmbeddedKernel {
     let schema: OrbitalSchema = from_json_value(&program(effects)).unwrap();
-    let k = EmbeddedKernel::new(schema, "tab-1").unwrap();
+    let k = EmbeddedKernel::new(schema, "tab-1", crate::support::SCHEDULER).unwrap();
     k.remount(vec!["Editor".to_string()]).unwrap();
     k
 }
@@ -74,7 +74,7 @@ fn paged(effects: Value, gate: Value) -> OrbitalSchema {
 
 /// A split page's kernel with `/` entered, whether its host stated a store kernel, and what its mount posts there.
 fn entered(effects: Value, stated: bool) -> (EmbeddedKernel, Vec<(String, EventRequest)>) {
-    let browser = EmbeddedKernel::with_halves(paged(effects, json!({})), "tab-1", None, ProgramHalves::Split).unwrap();
+    let browser = EmbeddedKernel::with_halves(paged(effects, json!({})), "tab-1", None, ProgramHalves::Split, crate::support::SCHEDULER).unwrap();
     if stated {
         browser.state_browser_store();
     }
@@ -110,7 +110,7 @@ fn mounts(server: &EmbeddedServer, orbital: &str, mount: EventRequest) {
 fn written(halves: ProgramHalves, gate: Value) -> usize {
     let (browser, to_store) = entered(note(), true);
     assert_eq!(to_store.len(), 1, "the page mounts once in the store");
-    let server = EmbeddedServer::with_halves(paged(note(), gate), halves, None).unwrap();
+    let server = EmbeddedServer::with_halves(paged(note(), gate), halves, orbital_core_runtime::config::HostScheduler::CallingThread, None).unwrap();
     for (orbital, mount) in to_store {
         mounts(&server, &orbital, mount);
     }
@@ -146,7 +146,7 @@ fn the_store_kernel_does_not_judge_again_a_tick_the_browser_fired() {
 fn control_a_serving_kernel_judges_a_posted_tick() {
     let written = |gate: Value| {
         let (browser, _) = entered(note(), true);
-        let server = EmbeddedServer::with_halves(paged(note(), gate), ProgramHalves::Whole, None).unwrap();
+        let server = EmbeddedServer::with_halves(paged(note(), gate), ProgramHalves::Whole, orbital_core_runtime::config::HostScheduler::CallingThread, None).unwrap();
         mounts(&server, "Main", EventRequest { route: Some("/".to_string()), mount: Some(Vec::new()), client_id: Some("tab-1".to_string()), ..Default::default() });
         writes(&server, &browser)
     };
@@ -176,7 +176,7 @@ fn keyed_frame_fires(go: bool) -> bool {
             "ticks": [{ "name": "beat", "interval": "frame", "appliesTo": ["busy"], "effects": [["set", "@entity.n", 1]] }]
         }]
     }] });
-    let browser = EmbeddedKernel::new(from_json_value(&schema).unwrap(), "tab-1").unwrap();
+    let browser = EmbeddedKernel::new(from_json_value(&schema).unwrap(), "tab-1", crate::support::SCHEDULER).unwrap();
     browser.remount(vec!["Keyed".to_string()]).unwrap();
     if go {
         browser.dispatch("Keyed", None, "GO", orbital_core_base::value::Value::Null).unwrap();
@@ -189,6 +189,58 @@ fn keyed_frame_fires(go: bool) -> bool {
 fn a_browsers_frame_ticks_the_instance_of_a_keyed_trait_it_steps() {
     assert!(keyed_frame_fires(true));
     assert!(!keyed_frame_fires(false), "control: out of its state it is not due");
+}
+
+/// The server legs of the frame that fires what `Waker` armed for `target`, whose `WORK` runs `work`, and the state
+/// `target` then stands in here. `Host` has no `dispatch: client`, so the server steps it.
+fn armed_frame(target: &str, work: Value) -> (Vec<String>, String) {
+    let machine = |transitions: Value| json!({ "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }], "transitions": transitions });
+    let work_arm = json!({ "from": "idle", "to": "done", "event": "WORK", "effects": work });
+    let arm = json!({ "from": "idle", "to": "idle", "event": "ARM", "effects": [["clock/submit",
+        [{ "arm": { "key": "nudge", "at": 1, "trait": target, "event": "WORK" } }], { "emit": { "success": "ARMED", "failure": "REFUSED" } }]] });
+    let answered = [json!({ "from": "idle", "to": "idle", "event": "ARMED" }), json!({ "from": "idle", "to": "idle", "event": "REFUSED" })];
+    let schema = json!({ "name": "App", "typeContractVersion": 1,
+        "osGrants": { "clock": [{ "target": "deadline", "kinds": ["arm"] }] },
+        "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Draft", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "saved", "type": "number" }] },
+            "auxiliaryEntities": [{ "name": "Log", "persistence": "persistent", "collection": "log", "create_policy": true,
+                "fields": [{ "name": "id", "type": "string" }] }],
+            "traits": [
+                { "name": "Waker", "linkedEntity": "Draft", "dispatch": "client", "stateMachine": machine(json!([arm, answered[0], answered[1], work_arm])) },
+                { "name": "Host", "linkedEntity": "Draft", "stateMachine": machine(json!([work_arm])) }
+            ]
+        }]
+    });
+    let browser = EmbeddedKernel::new(from_json_value(&schema).unwrap(), "tab-1", crate::support::SCHEDULER).unwrap();
+    browser.remount(vec!["Waker".to_string(), "Host".to_string()]).unwrap();
+    browser.dispatch("Waker", None, "ARM", orbital_core_base::value::Value::Null).unwrap();
+    let frame = frame_json(&browser);
+    let legs = frame["dispatches"].as_array().expect("dispatches").iter()
+        .flat_map(|dispatch| dispatch["serverLegs"].as_array().expect("serverLegs"))
+        .map(|routed| routed["leg"]["event"].as_str().expect("event").to_string())
+        .collect();
+    (legs, browser.get_state(target, None))
+}
+
+fn logs() -> Value {
+    json!([["persist", "create", "Log", {}]])
+}
+
+// EXEC-TICK-3: a due armed event is the browser's own dispatch of it, so its server work leaves as a leg.
+#[test]
+fn an_armed_events_server_work_leaves_the_browsers_frame_as_a_leg() {
+    assert_eq!(armed_frame("Waker", logs()), (vec!["WORK".to_string()], "done".to_string()));
+}
+
+#[test]
+fn an_armed_event_of_a_trait_the_server_runs_is_posted_and_not_stepped_in_the_browser() {
+    assert_eq!(armed_frame("Host", logs()), (vec!["WORK".to_string()], "idle".to_string()));
+}
+
+#[test]
+fn control_an_armed_event_with_no_server_work_posts_no_leg() {
+    assert_eq!(armed_frame("Waker", json!([["set", "@entity.saved", 1]])), (Vec::new(), "done".to_string()));
 }
 
 #[test]

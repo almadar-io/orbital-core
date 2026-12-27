@@ -208,7 +208,7 @@ mod tests {
                 "pages": [{ "name": "Device", "path": "", "protocol": "boot", "traits": [{ "ref": "Waiter" }] }] }]
         }))
         .unwrap();
-        HostPort::new(EmbeddedServer::new(schema).unwrap())
+        HostPort::new(EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap())
     }
 
     // G-ORBITAL-CORE-485: posting and taking are exclusive, so no second poster can drain ahead of a ticket's record.
@@ -238,7 +238,7 @@ mod tests {
                         "transitions": [{ "from": "idle", "to": "idle", "event": "HIT", "effects": [["persist", "create", "Note", { "title": "x" }, { "emit": { "success": "NOTE_SAVED" } }]] }] } }],
                 "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Target" }] }] }] }))
         .unwrap();
-        HostPort::new(EmbeddedServer::new(schema).unwrap())
+        HostPort::new(EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap())
     }
 
     /// `GO`, then at most three wakes while the kernel names an immediate one: the relayed events and the last instant.
@@ -316,7 +316,7 @@ mod tests {
                             { "from": "idle", "to": "denied", "event": "DENIED" }] } }],
                 "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }] }] }))
         .unwrap();
-        HostPort::new(EmbeddedServer::new(schema).unwrap())
+        HostPort::new(EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap())
     }
 
     /// Answer the one deferred call the port asks for, then post its completion.

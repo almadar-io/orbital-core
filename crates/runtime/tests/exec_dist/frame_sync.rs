@@ -228,7 +228,7 @@ fn parked_writer() -> OrbitalSchema {
 
 #[test]
 fn a_parked_dispatchs_seal_sends_the_value_its_frame_holds_now() {
-    let host = EmbeddedServer::new(parked_writer()).unwrap();
+    let host = EmbeddedServer::new(parked_writer(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&host, "Main", "tab");
     let (flight, requests) = match host.start("Main", to("tab", "Writer", "GO", json!({}))).unwrap() {
         ServerProgress::Await { flight, requests } => (flight, requests),
@@ -256,7 +256,7 @@ fn a_parked_dispatchs_seal_sends_the_value_its_frame_holds_now() {
 /// missed, merged from the record's log.
 #[test]
 fn an_out_of_order_push_costs_the_missing_deltas_not_a_snapshot() {
-    let host = EmbeddedServer::new(writer()).unwrap();
+    let host = EmbeddedServer::new(writer(), crate::support::SCHEDULER).unwrap();
     mount_v2(&host, "Main", "tab");
     let first = write(&host, "v", "one");
     write(&host, "w", "two");
@@ -274,7 +274,7 @@ fn an_out_of_order_push_costs_the_missing_deltas_not_a_snapshot() {
 
 #[test]
 fn a_client_behind_the_log_gets_one_snapshot() {
-    let host = EmbeddedServer::new(writer()).unwrap();
+    let host = EmbeddedServer::new(writer(), crate::support::SCHEDULER).unwrap();
     mount_v2(&host, "Main", "tab");
     for n in 0..80 {
         write(&host, "v", &format!("v{n}"));
@@ -287,7 +287,7 @@ fn a_client_behind_the_log_gets_one_snapshot() {
 
 #[test]
 fn every_delta_to_a_protocol_2_client_names_its_records_epoch_and_a_new_record_has_another() {
-    let host = EmbeddedServer::new(writer()).unwrap();
+    let host = EmbeddedServer::new(writer(), crate::support::SCHEDULER).unwrap();
     mount_v2(&host, "Main", "tab");
     let stream = host.open_session_stream("tab");
     let one = write(&host, "v", "one");
@@ -300,7 +300,7 @@ fn every_delta_to_a_protocol_2_client_names_its_records_epoch_and_a_new_record_h
     let revived = write(&host, "v", "three");
     assert!(delta(&revived).is_snapshot(), "a revived session's record starts from nothing: {:?}", revived.frames);
     assert_ne!(epoch_of(delta(&revived)), epoch_of(delta(&one)), "a revived session is a new incarnation");
-    let restarted = EmbeddedServer::new(writer()).unwrap();
+    let restarted = EmbeddedServer::new(writer(), crate::support::SCHEDULER).unwrap();
     restarted.kernel().set_frames_boot(epoch_of(delta(&one)).boot + 1);
     mount_v2(&restarted, "Main", "tab");
     let after = write(&restarted, "v", "one");
@@ -311,7 +311,7 @@ fn every_delta_to_a_protocol_2_client_names_its_records_epoch_and_a_new_record_h
 #[test]
 fn two_kernels_given_one_boot_number_their_records_alike() {
     let epoch = |boot| {
-        let host = EmbeddedServer::new(writer()).unwrap();
+        let host = EmbeddedServer::new(writer(), crate::support::SCHEDULER).unwrap();
         host.kernel().set_frames_boot(boot);
         mount_v2(&host, "Main", "tab");
         epoch_of(delta(&write(&host, "v", "one")))
@@ -322,7 +322,7 @@ fn two_kernels_given_one_boot_number_their_records_alike() {
 
 #[test]
 fn a_client_naming_another_epoch_is_sent_a_snapshot() {
-    let host = EmbeddedServer::new(writer()).unwrap();
+    let host = EmbeddedServer::new(writer(), crate::support::SCHEDULER).unwrap();
     mount_v2(&host, "Main", "tab");
     let one = write(&host, "v", "one");
     write(&host, "v", "two");
@@ -339,7 +339,7 @@ fn a_client_naming_another_epoch_is_sent_a_snapshot() {
 /// and a client behind the record is sent the snapshot.
 #[test]
 fn a_protocol_1_client_receives_todays_wire() {
-    let host = EmbeddedServer::new(writer()).unwrap();
+    let host = EmbeddedServer::new(writer(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&host, "Main", "tab");
     write(&host, "v", "one");
     let second = write(&host, "v", "two");
@@ -363,7 +363,7 @@ fn table(host: &EmbeddedServer, name: &str) -> u64 {
 
 #[test]
 fn an_ended_session_leaves_no_log() {
-    let host = EmbeddedServer::new(writer()).unwrap();
+    let host = EmbeddedServer::new(writer(), crate::support::SCHEDULER).unwrap();
     mount_v2(&host, "Main", "tab");
     let stream = host.open_session_stream("tab");
     write(&host, "v", "one");
@@ -404,10 +404,10 @@ fn shared_doc() -> OrbitalSchema {
 }
 
 fn shared_pair() -> (EmbeddedServer, EmbeddedKernel) {
-    let host = EmbeddedServer::new(shared_doc()).unwrap();
+    let host = EmbeddedServer::new(shared_doc(), crate::support::SCHEDULER).unwrap();
     host.set_stateful(true);
     crate::support::mount_session(&host, "Main", "tab");
-    (host, EmbeddedKernel::new(shared_doc(), "tab").unwrap())
+    (host, EmbeddedKernel::new(shared_doc(), "tab", crate::support::SCHEDULER).unwrap())
 }
 
 fn edit(client: &EmbeddedKernel, draft: &str) {
@@ -445,10 +445,10 @@ fn publishing() -> OrbitalSchema {
 
 /// The host closes the panel twice; between the two the client opens it on its own, or does not.
 fn close_panel_twice(opened: Option<&str>) -> (EventResponse, EmbeddedServer, EmbeddedKernel) {
-    let host = EmbeddedServer::new(publishing()).unwrap();
+    let host = EmbeddedServer::new(publishing(), crate::support::SCHEDULER).unwrap();
     host.set_stateful(true);
     crate::support::mount_session(&host, "Main", "tab");
-    let client = EmbeddedKernel::new(publishing(), "tab").unwrap();
+    let client = EmbeddedKernel::new(publishing(), "tab", crate::support::SCHEDULER).unwrap();
     let close = |client: &EmbeddedKernel| {
         let wire = client.dispatch("Publisher", None, "CLOSE", Value::Null).unwrap();
         let posted = legs_of(client, &wire);
@@ -489,10 +489,10 @@ fn a_host_write_equal_to_what_the_client_holds_is_not_sent_again() {
 /// The host closes the panel, then resets it; the second leg carries the client's copy of `Publisher`'s frame, without `panel`
 /// when `without_panel`. Answers the second close.
 fn second_close_carrying(without_panel: bool) -> EventResponse {
-    let host = EmbeddedServer::new(publishing()).unwrap();
+    let host = EmbeddedServer::new(publishing(), crate::support::SCHEDULER).unwrap();
     host.set_stateful(true);
     crate::support::mount_session(&host, "Main", "tab");
-    let client = EmbeddedKernel::new(publishing(), "tab").unwrap();
+    let client = EmbeddedKernel::new(publishing(), "tab", crate::support::SCHEDULER).unwrap();
     let mut answers = Vec::new();
     for event in ["CLOSE", "RESET"] {
         let wire = client.dispatch("Publisher", None, event, Value::Null).unwrap();
@@ -531,7 +531,7 @@ fn control_a_host_write_equal_to_the_value_the_carried_copy_holds_is_not_sent_ag
 
 #[test]
 fn control_a_host_write_of_an_unchanged_field_is_not_sent_again() {
-    let host = EmbeddedServer::new(writer()).unwrap();
+    let host = EmbeddedServer::new(writer(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&host, "Main", "tab");
     write(&host, "v", "a");
     let same = write(&host, "v", "a");
@@ -576,7 +576,7 @@ fn ran_init(answer: &EventResponse) -> bool {
 
 #[test]
 fn an_inline_embed_that_listens_to_a_save_runs_its_load_again_when_the_save_is_emitted() {
-    let host = EmbeddedServer::new(embedded_list()).unwrap();
+    let host = EmbeddedServer::new(embedded_list(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&host, "Main", "tab");
     let answer = run(&host, "Main", to("tab", "Saver", "SAVE", json!({})));
     assert!(ran_init(&answer), "the embed did not reload on the save: {:?}", answer.transitions);
@@ -584,7 +584,7 @@ fn an_inline_embed_that_listens_to_a_save_runs_its_load_again_when_the_save_is_e
 
 #[test]
 fn control_an_unrelated_emit_does_not_run_the_inline_embeds_load() {
-    let host = EmbeddedServer::new(embedded_list()).unwrap();
+    let host = EmbeddedServer::new(embedded_list(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&host, "Main", "tab");
     let answer = run(&host, "Main", to("tab", "Saver", "POKE", json!({})));
     assert!(!ran_init(&answer), "an emit the embed does not listen to reloaded it: {:?}", answer.transitions);
@@ -616,9 +616,9 @@ fn flow() -> OrbitalSchema {
 /// `state` op is sent to protocol 2 only.
 #[test]
 fn a_push_sealed_before_an_answer_but_folded_after_it_does_not_move_a_server_traits_state_back() {
-    let host = EmbeddedServer::new(flow()).unwrap();
+    let host = EmbeddedServer::new(flow(), crate::support::SCHEDULER).unwrap();
     mount_v2(&host, "Main", "tab");
-    let client = EmbeddedKernel::new(flow(), "tab").unwrap();
+    let client = EmbeddedKernel::new(flow(), "tab", crate::support::SCHEDULER).unwrap();
     let push = run(&host, "Main", to("tab", "Flow", "MODEL_DONE", json!({})));
     let answer = run(&host, "Main", to("tab", "Flow", "APPROVE", json!({})));
     assert_eq!(held(&host, "tab", "Flow").0, "approved", "control: the host approved");
@@ -659,14 +659,14 @@ fn control_a_client_trait_holds_its_state_in_the_browser_and_posts_nothing() {
 
 #[test]
 fn a_delta_of_a_previous_incarnation_is_not_applied_to_the_new_one() {
-    let old = EmbeddedServer::new(writer()).unwrap();
+    let old = EmbeddedServer::new(writer(), crate::support::SCHEDULER).unwrap();
     old.kernel().set_frames_boot(1);
     mount_v2(&old, "Main", "tab");
-    let client = EmbeddedKernel::new(writer(), "tab").unwrap();
+    let client = EmbeddedKernel::new(writer(), "tab", crate::support::SCHEDULER).unwrap();
     fold_push(&client, &old, "Main", &write(&old, "v", "one"));
     let late = write(&old, "v", "two");
     assert_eq!((delta(&late).from, delta(&late).to), (1, 2));
-    let restarted = EmbeddedServer::new(writer()).unwrap();
+    let restarted = EmbeddedServer::new(writer(), crate::support::SCHEDULER).unwrap();
     restarted.kernel().set_frames_boot(2);
     mount_v2(&restarted, "Main", "tab");
     let fresh = write(&restarted, "w", "x");
@@ -683,9 +683,9 @@ fn a_delta_of_a_previous_incarnation_is_not_applied_to_the_new_one() {
 
 #[test]
 fn a_client_folding_a_parked_dispatchs_late_seal_shows_what_the_host_holds() {
-    let host = EmbeddedServer::new(parked_writer()).unwrap();
+    let host = EmbeddedServer::new(parked_writer(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&host, "Main", "tab");
-    let client = EmbeddedKernel::new(parked_writer(), "tab").unwrap();
+    let client = EmbeddedKernel::new(parked_writer(), "tab", crate::support::SCHEDULER).unwrap();
     let (flight, requests) = match host.start("Main", to("tab", "Writer", "GO", json!({}))).unwrap() {
         ServerProgress::Await { flight, requests } => (flight, requests),
         _ => panic!("GO parks on its keyed call"),
@@ -734,7 +734,7 @@ fn rendered(wire: &DispatchWire) -> Json {
 }
 
 fn load_then_show(program_field: Json, value: Json) {
-    let client = EmbeddedKernel::new(viewer(program_field), "c").unwrap();
+    let client = EmbeddedKernel::new(viewer(program_field), "c", crate::support::SCHEDULER).unwrap();
     let load = client.dispatch("Viewer", None, "LOAD", from_json_value(&json!({ "program": value })).unwrap()).unwrap();
     assert!(load.flight.is_none(), "control: a `[client]` step that owes nothing opens no flight");
     assert_eq!(rendered(&load), value, "control: LOAD renders what it set");
@@ -849,11 +849,11 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let host = EmbeddedServer::new(sync_program()).unwrap();
+        let host = EmbeddedServer::new(sync_program(), crate::support::SCHEDULER).unwrap();
         host.set_stateful(true);
         host.kernel().set_frames_boot(1);
         mount_v2(&host, "Main", "tab");
-        let client = EmbeddedKernel::new(sync_program(), "tab").unwrap();
+        let client = EmbeddedKernel::new(sync_program(), "tab", crate::support::SCHEDULER).unwrap();
         mount_client(&host, &client, &["Log", "Counter"]);
         Self { host, client, network: Vec::new(), delivered: Vec::new(), seen_seq: 0.0, restarted: false }
     }
@@ -918,7 +918,7 @@ impl World {
     }
 
     fn restart(&mut self) {
-        let host = EmbeddedServer::new(sync_program()).unwrap();
+        let host = EmbeddedServer::new(sync_program(), crate::support::SCHEDULER).unwrap();
         host.set_stateful(true);
         host.kernel().set_frames_boot(2);
         self.host = host;

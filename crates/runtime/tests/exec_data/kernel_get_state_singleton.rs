@@ -12,7 +12,7 @@ fn kernel(slug: &str) -> EmbeddedKernel {
         .join(format!("{slug}.json"));
     let schema: OrbitalSchema =
         from_json_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    EmbeddedKernel::new(schema, "c").unwrap()
+    EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).unwrap()
 }
 
 #[test]

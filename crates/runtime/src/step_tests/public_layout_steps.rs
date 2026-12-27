@@ -84,7 +84,7 @@ fn replies(store: &InMemoryEntityCache, requests: &[PendingRequest]) -> Vec<IoRe
 
 #[test]
 fn progress_awaits_with_an_unboxed_continuation_and_resumes_by_value() {
-    let server = EmbeddedServer::new(notes_schema()).unwrap();
+    let server = EmbeddedServer::new(notes_schema(), crate::support::SCHEDULER).unwrap();
     let store = InMemoryEntityCache::new();
     let mut progress: Progress<DispatchOutcomes> = server
         .kernel()
@@ -135,7 +135,7 @@ fn tickets_ref() -> RowSetRef {
 
 #[test]
 fn resolve_progress_awaits_with_an_unboxed_continuation_and_resumes_by_value() {
-    let server = EmbeddedServer::new(tickets_schema()).unwrap();
+    let server = EmbeddedServer::new(tickets_schema(), crate::support::SCHEDULER).unwrap();
     server
         .kernel()
         .set_query_capabilities("Ticket", QueryCapabilities::full());

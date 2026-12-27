@@ -52,7 +52,7 @@ fn schema() -> OrbitalSchema {
 }
 
 fn served() -> EmbeddedServer {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     identity::enable(server.kernel(), &[]);
     crate::support::mount_session(&server, "Shop", "tab");
     server
@@ -165,7 +165,7 @@ fn vault_served() -> EmbeddedServer {
         }]
     }))
     .expect("the fixture parses");
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     identity::enable(server.kernel(), &[]);
     crate::support::mount_session(&server, "Shop", "tab");
     server
@@ -280,7 +280,7 @@ fn knock_served() -> EmbeddedServer {
         }]
     }))
     .expect("the fixture parses");
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     identity::enable(server.kernel(), &[]);
     crate::support::mount_session(&server, "Shop", "tab");
     server
@@ -359,7 +359,7 @@ fn ticking_vault() -> EmbeddedServer {
         }]
     }))
     .expect("the fixture parses");
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     identity::enable(server.kernel(), &[]);
     // A staff member holds the page open, so the tick is one this server runs (EXEC-TICK-6).
     crate::support::mount_session(&server, "Shop", "staff");
@@ -426,7 +426,7 @@ fn armed_vault() -> EmbeddedServer {
         }]
     }))
     .expect("the fixture parses");
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     server.set_stateful(true);
     identity::enable(server.kernel(), &[]);
     crate::support::mount_session(&server, "Shop", "tab");
@@ -635,7 +635,7 @@ fn control_a_visitor_opens_a_public_page_whose_seed_emits_to_a_restricted_listen
         .expect("the fixture parses")
     };
     for topology in [HostTopology::CarriesCircuitState, HostTopology::HoldsCircuitState] {
-        let server = EmbeddedServer::new(program()).unwrap();
+        let server = EmbeddedServer::new(program(), crate::support::SCHEDULER).unwrap();
         server.set_stateful(matches!(topology, HostTopology::HoldsCircuitState));
         identity::enable(server.kernel(), &[]);
         let door = Arc::new(ClientDoor { server, topology, posts: Mutex::new(Vec::new()) });
@@ -687,7 +687,7 @@ fn lazy_staff() -> EmbeddedServer {
         "lazyPages": [{ "path": "/staff", "name": "Staff", "access": "authenticated", "orbital": "Late", "orbRef": "lazy/Late.orb", "places": ["Clerk", "Vault"], "traits": [{ "name": "Clerk", "dispatchMode": "persistedAwaited", "embeds": [] }] }]
     }))
     .expect("the fixture parses");
-    let server = EmbeddedServer::with_lazy_source(schema, Some(std::sync::Arc::new(LateStaffPage))).unwrap();
+    let server = EmbeddedServer::with_halves(schema, orbital_core_runtime::config::ProgramHalves::Whole, orbital_core_runtime::config::HostScheduler::CallingThread, Some(std::sync::Arc::new(LateStaffPage))).unwrap();
     identity::enable(server.kernel(), &[]);
     crate::support::mount_session(&server, "Shop", "tab");
     server
@@ -746,7 +746,7 @@ fn a_visitor_cannot_step_a_trait_a_restricted_page_not_loaded_yet_only_embeds() 
         "lazyPages": [{ "path": "/staff", "name": "Staff", "access": "authenticated", "orbital": "Late", "orbRef": "lazy/Late.orb", "places": ["Clerk"], "traits": [{ "name": "Clerk", "dispatchMode": "persistedAwaited", "embeds": ["Vault"] }] }]
     }))
     .expect("the fixture parses");
-    let server = EmbeddedServer::with_lazy_source(schema, Some(std::sync::Arc::new(LateStaffEmbed))).unwrap();
+    let server = EmbeddedServer::with_halves(schema, orbital_core_runtime::config::ProgramHalves::Whole, orbital_core_runtime::config::HostScheduler::CallingThread, Some(std::sync::Arc::new(LateStaffEmbed))).unwrap();
     identity::enable(server.kernel(), &[]);
     crate::support::mount_session(&server, "Shop", "tab");
     let answered = open_safe(&server);
@@ -807,7 +807,7 @@ fn chained(traits: Vec<serde_json::Value>, pages: Vec<serde_json::Value>, lazy_p
         "lazyPages": lazy
     }))
     .expect("the fixture parses");
-    let server = EmbeddedServer::with_lazy_source(schema, Some(std::sync::Arc::new(Unread))).unwrap();
+    let server = EmbeddedServer::with_halves(schema, orbital_core_runtime::config::ProgramHalves::Whole, orbital_core_runtime::config::HostScheduler::CallingThread, Some(std::sync::Arc::new(Unread))).unwrap();
     identity::enable(server.kernel(), &[]);
     crate::support::mount_session(&server, "Shop", "tab");
     server
@@ -929,7 +929,7 @@ fn stub(orbital: &str, path: &str, trait_name: &str) -> serde_json::Value {
 }
 
 fn registration(lazy_pages: Vec<serde_json::Value>) -> Result<(), String> {
-    EmbeddedServer::with_lazy_source(safe_with(lazy_pages), Some(std::sync::Arc::new(Unread))).map(|_| ()).map_err(|e| format!("{e:?}"))
+    EmbeddedServer::with_halves(safe_with(lazy_pages), orbital_core_runtime::config::ProgramHalves::Whole, orbital_core_runtime::config::HostScheduler::CallingThread, Some(std::sync::Arc::new(Unread))).map(|_| ()).map_err(|e| format!("{e:?}"))
 }
 
 #[test]
@@ -962,7 +962,7 @@ fn staffed(access: &str) -> OrbitalSchema {
 }
 
 fn reregistered(access: &str) -> EmbeddedServer {
-    let server = EmbeddedServer::with_lazy_source(staffed("public"), Some(std::sync::Arc::new(Unread))).unwrap();
+    let server = EmbeddedServer::with_halves(staffed("public"), orbital_core_runtime::config::ProgramHalves::Whole, orbital_core_runtime::config::HostScheduler::CallingThread, Some(std::sync::Arc::new(Unread))).unwrap();
     identity::enable(server.kernel(), &[]);
     crate::support::mount_session(&server, "Shop", "tab");
     server.kernel().reregister_schema(staffed(access)).expect("the program registers again");

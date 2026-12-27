@@ -37,7 +37,7 @@ fn schema(dispatch: &str) -> OrbitalSchema {
 fn server() -> Arc<RuntimeKernel> {
     let cache = Arc::new(InMemoryEntityCache::new());
     cache.write("Item", "i-1", &from_json_value(&json!({ "id": "i-1" })).unwrap()).unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema("server")).unwrap();
     kernel
 }
@@ -47,7 +47,7 @@ fn client() -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Client,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector as Arc<dyn EffectDelegate>), ..KernelConfig::default() },
+        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector as Arc<dyn EffectDelegate>), ..KernelConfig::new(crate::support::SCHEDULER) },
     );
     kernel.register_schema(schema("client")).unwrap();
     kernel

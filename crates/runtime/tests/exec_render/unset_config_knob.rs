@@ -36,7 +36,7 @@ fn response(config: Json, slot: &str, props: Json) -> EventResponse {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Client,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(schema).unwrap();
     let outcomes = run(&k.program_turn(), "T", None, "INIT", Value::Null).unwrap();

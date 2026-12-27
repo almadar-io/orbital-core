@@ -21,7 +21,7 @@ const EPOCH: (u64, u32) = (1, 1);
 
 fn kernel() -> Arc<RuntimeKernel> {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    RuntimeKernel::new(RuntimeEnvironment::Server, store, KernelConfig::default())
+    RuntimeKernel::new(RuntimeEnvironment::Server, store, KernelConfig::new(crate::support::SCHEDULER))
 }
 
 fn push(epoch: (u64, u32), from: u64, to: u64) -> LiveBroadcastItem {
@@ -189,7 +189,7 @@ impl Transport {
     }
 
     fn of(program: OrbitalSchema) -> Self {
-        let port = ClientPort::reading_lazy(program.clone(), "tab", None, ProgramHalves::Split).unwrap();
+        let port = ClientPort::reading_lazy(program.clone(), "tab", None, ProgramHalves::Split, crate::support::SCHEDULER).unwrap();
         port.post_registered(Ok(HostTopology::HoldsCircuitState));
         let rows = Arc::new(InMemoryEntityCache::new());
         let (server, store) = (Self::server_of(&program), Self::store_of(&program, &rows));
@@ -200,13 +200,13 @@ impl Transport {
     }
 
     fn server_of(program: &OrbitalSchema) -> EmbeddedServer {
-        let server = EmbeddedServer::new(program.clone()).unwrap();
+        let server = EmbeddedServer::new(program.clone(), crate::support::SCHEDULER).unwrap();
         server.set_stateful(true);
         server
     }
 
     fn store_of(program: &OrbitalSchema, rows: &Arc<InMemoryEntityCache>) -> EmbeddedServer {
-        EmbeddedServer::with_source(program.clone(), Arc::clone(rows) as Arc<dyn EntitySource>).unwrap()
+        EmbeddedServer::with_source(program.clone(), Arc::clone(rows) as Arc<dyn EntitySource>, orbital_core_runtime::config::HostScheduler::CallingThread).unwrap()
     }
 
     /// A client whose page, `Saver` on it, is mounted: request 1 on the server and request 2 in the store.
@@ -612,7 +612,7 @@ fn a_request_lost_to_the_store_is_told_to_the_store() {
 /// With no server the page's one kernel takes every request, whatever residence it states.
 #[test]
 fn a_client_with_no_server_counts_its_requests_as_one() {
-    let port = ClientPort::new(saving_program(), "tab").unwrap();
+    let port = ClientPort::new(saving_program(), "tab", crate::support::SCHEDULER).unwrap();
     port.kernel().embedded().state_browser_store();
     port.post_registered(Ok(HostTopology::HoldsCircuitState));
     port.post(ClientIn::Navigate { path: "/".into(), params: None, crumb: None, replace: None });

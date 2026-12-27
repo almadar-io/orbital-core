@@ -631,7 +631,7 @@ pub(crate) fn response_entry(trait_name: &str, result: &crate::process_result::P
             effect,
             event: result.event.clone(),
             from_state: result.event.as_ref().map(|_| result.previous_state.clone()),
-            callsite_payload: result.callsite_payload.clone(),
+            callsite_payload: result.callsite_payload.as_deref().cloned(),
             repaint: None,
         }));
     }

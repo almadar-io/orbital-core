@@ -711,7 +711,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
-            Default::default(),
+            crate::support::config(),
         );
         for bad in [named("orb-main", "trt_A", "evt_A"), named("orb_A", "flow-1", "evt_A"), named("orb_A", "trt_A", "DONE")] {
             let refused = kernel.register_schema(bad).expect_err("a malformed id is refused");
@@ -733,7 +733,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let config = crate::config::KernelConfig { load_check: LoadCheck::Report, ..Default::default() };
+        let config = crate::config::KernelConfig { load_check: LoadCheck::Report, ..crate::support::config() };
         RuntimeKernel::new(
             RuntimeEnvironment::Server,
             std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,

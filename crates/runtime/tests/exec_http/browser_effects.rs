@@ -48,7 +48,7 @@ fn run(effect: Json, host: impl FnMut(&IoRequest) -> IoAnswer) -> (EventResponse
 const TAB: &str = "tab";
 
 fn run_with(effect: Json, mut request: EventRequest, mut host: impl FnMut(&IoRequest) -> IoAnswer) -> (EventResponse, Vec<IoRequest>) {
-    let server = EmbeddedServer::new(schema(effect)).unwrap();
+    let server = EmbeddedServer::new(schema(effect), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", TAB);
     request.client_id = Some(TAB.to_string());
     let mut seen = Vec::new();

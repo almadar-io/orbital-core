@@ -216,7 +216,7 @@ struct Served {
 }
 
 fn served_deferring(schema: OrbitalSchema) -> Served {
-    served_deferring_with(schema, KernelConfig::default(), |_| {})
+    served_deferring_with(schema, KernelConfig::new(crate::support::SCHEDULER), |_| {})
 }
 
 /// [`served_deferring`] under `config`, `also` run on the kernel once the program is registered, before it is served.
@@ -618,7 +618,7 @@ fn a_recorded_sequence_of_mailbox_messages_is_the_same_on_a_second_run() {
 fn counting_clock() -> KernelConfig {
     let reads = Arc::new(AtomicU64::new(1_000));
     let clock: DispatchClock = Arc::new(move || reads.fetch_add(1, Ordering::SeqCst) as f64);
-    KernelConfig { clock: Some(clock), ..Default::default() }
+    KernelConfig { clock: Some(clock), ..crate::support::config() }
 }
 
 /// `Desk`'s `STAMP` to the row `y`, from a detached run (sent to the row's owner) or from a dispatch the host waits on
@@ -671,7 +671,7 @@ fn asker_rows_program() -> OrbitalSchema {
 /// The viewer `s1`, signed in as `alice`, pushes to `Line`'s row `a` from a run of its session that is detached (an owner
 /// message's or a session tick's run: the row is sent to) or that the host waits on (the row is called): the row's state.
 fn asked_row(sent: bool) -> String {
-    let served = served_deferring_with(asker_rows_program(), KernelConfig::default(), |kernel| {
+    let served = served_deferring_with(asker_rows_program(), KernelConfig::new(crate::support::SCHEDULER), |kernel| {
         identity::enable(kernel, &[]);
         identity::sign_in_as(kernel, "s1", "alice", json!({}));
     });
@@ -923,7 +923,7 @@ fn asker_chain_program() -> OrbitalSchema {
 /// The viewer `s1`, signed in as `alice`, pushes `HIT` to `Line`'s row `a`, whose step emits on to `Then`'s row `a`:
 /// that row's state.
 fn chained_row() -> String {
-    let served = served_deferring_with(asker_chain_program(), KernelConfig::default(), |kernel| {
+    let served = served_deferring_with(asker_chain_program(), KernelConfig::new(crate::support::SCHEDULER), |kernel| {
         identity::enable(kernel, &[]);
         identity::sign_in_as(kernel, "s1", "alice", json!({}));
     });
@@ -996,7 +996,7 @@ fn held_message_told(sender: &str, between: impl FnOnce(&RuntimeKernel)) -> (Str
 
 /// [`held_message_told`] with whoever `visitors` signs in.
 fn held_message_among(sender: &str, between: impl FnOnce(&RuntimeKernel), visitors: impl FnOnce(&RuntimeKernel)) -> (String, Vec<(crate::effects::LiveTarget, Option<String>)>) {
-    let served = served_deferring_with(releasing_program(), KernelConfig::default(), |kernel| {
+    let served = served_deferring_with(releasing_program(), KernelConfig::new(crate::support::SCHEDULER), |kernel| {
         identity::enable(kernel, &[]);
         visitors(kernel);
     });
@@ -1077,7 +1077,7 @@ fn ordering_program() -> OrbitalSchema {
 /// A message held a second time keeps its place before the ones that arrived after it (EXEC-QUEUE-14).
 #[test]
 fn a_message_held_twice_steps_before_the_ones_that_came_after_it() {
-    let served = served_deferring_with(ordering_program(), KernelConfig::default(), |kernel| {
+    let served = served_deferring_with(ordering_program(), KernelConfig::new(crate::support::SCHEDULER), |kernel| {
         identity::enable(kernel, &[]);
         identity::sign_in_as(kernel, "s1", "alice", json!({}));
         identity::sign_in_as(kernel, "s2", "bob", json!({}));

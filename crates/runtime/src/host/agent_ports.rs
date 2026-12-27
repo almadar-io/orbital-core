@@ -242,7 +242,7 @@ mod tests {
         let kernel = crate::kernel::RuntimeKernel::new(
             orbital_core_base::effect_types::RuntimeEnvironment::Server,
             std::sync::Arc::new(crate::entity_source::InMemoryEntityCache::new()) as std::sync::Arc<dyn crate::entity_source::EntitySource>,
-            Default::default(),
+            crate::support::config(),
         );
         let program = serde_json::json!({ "name": "p", "typeContractVersion": 1, "orbitals": [{
             "name": "O",

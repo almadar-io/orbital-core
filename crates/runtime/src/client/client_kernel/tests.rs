@@ -500,7 +500,7 @@ impl ServerBridge for RecordingServer {
 
 fn mount_kernel(fail: bool) -> (Client, Arc<RecordingServer>) {
     let server = Arc::new(RecordingServer {
-        server: crate::client::bridge::KernelBridge::new(mount_schema()).unwrap(),
+        server: crate::client::bridge::KernelBridge::new(mount_schema(), crate::support::SCHEDULER).unwrap(),
         sent: Mutex::new(Vec::new()),
         fail,
     });
@@ -726,7 +726,7 @@ fn library_kernel(emits_read: bool) -> (Client, Arc<RecordingServer>, OrbitalSch
     })))
     .unwrap();
     let server = Arc::new(RecordingServer {
-        server: crate::client::bridge::KernelBridge::new(schema.clone()).unwrap(),
+        server: crate::client::bridge::KernelBridge::new(schema.clone(), crate::support::SCHEDULER).unwrap(),
         sent: Mutex::new(Vec::new()),
         fail: false,
     });
@@ -764,7 +764,7 @@ impl ServerBridge for EndingServer {
 
 fn ending_kernel(end_after: Option<usize>) -> (Client, Arc<EndingServer>) {
     let server = Arc::new(EndingServer {
-        server: crate::client::bridge::KernelBridge::new(mount_schema()).unwrap(),
+        server: crate::client::bridge::KernelBridge::new(mount_schema(), crate::support::SCHEDULER).unwrap(),
         sent: Mutex::new(Vec::new()),
         end_after,
     });
@@ -828,7 +828,7 @@ fn saving_schema() -> OrbitalSchema {
 
 fn admitting_kernel(always: bool) -> (Client, Arc<AdmittingServer>) {
     let server = Arc::new(AdmittingServer {
-        server: crate::client::bridge::KernelBridge::new(saving_schema()).unwrap(),
+        server: crate::client::bridge::KernelBridge::new(saving_schema(), crate::support::SCHEDULER).unwrap(),
         sent: Mutex::new(Vec::new()),
         set_up: Mutex::new(false),
         always,
@@ -886,7 +886,7 @@ fn a_second_page_mount_keeps_the_live_stream_it_opened() {
     let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let bridge = Arc::new(FeedCounter { opened: Arc::clone(&opened), live: Arc::clone(&live) });
-    let driver = PortDriver::new(mount_schema(), "c1", Some(bridge as Arc<dyn ServerBridge>), None).unwrap();
+    let driver = PortDriver::new(mount_schema(), "c1", Some(bridge as Arc<dyn ServerBridge>), None, crate::support::SCHEDULER).unwrap();
     driver.post(ClientIn::Views { frames: true, feed: true });
     driver.run_blocking(0);
     assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 1, "one stream per client");
@@ -898,7 +898,7 @@ fn a_second_page_mount_keeps_the_live_stream_it_opened() {
 
 #[test]
 fn control_a_driver_with_no_bridge_opens_no_stream() {
-    let driver = PortDriver::new(mount_schema(), "c1", None, None).unwrap();
+    let driver = PortDriver::new(mount_schema(), "c1", None, None, crate::support::SCHEDULER).unwrap();
     assert!(!driver.feeds());
     driver.post(ClientIn::Views { frames: true, feed: true });
     driver.run_blocking(0);
@@ -936,7 +936,7 @@ fn vault_chain_kernel() -> (Client, Arc<RecordingServer>) {
     })))
     .unwrap();
     let server = Arc::new(RecordingServer {
-        server: crate::client::bridge::KernelBridge::new(schema.clone()).unwrap(),
+        server: crate::client::bridge::KernelBridge::new(schema.clone(), crate::support::SCHEDULER).unwrap(),
         sent: Mutex::new(Vec::new()),
         fail: false,
     });
@@ -980,7 +980,7 @@ fn loads_posted(server: &RecordingServer) -> Vec<String> {
 
 fn remount_payload(payload: Value) -> Option<serde_json::Value> {
     let server = Arc::new(EndingServer {
-        server: crate::client::bridge::KernelBridge::new(mount_schema()).unwrap(),
+        server: crate::client::bridge::KernelBridge::new(mount_schema(), crate::support::SCHEDULER).unwrap(),
         sent: Mutex::new(Vec::new()),
         end_after: Some(1),
     });
@@ -1206,7 +1206,7 @@ fn mounting_writer_schema() -> OrbitalSchema {
 /// The `$FRAMES` requests posted on folding a mount answer past the version held, with `older` flights opened before the
 /// mount and `newer` dispatches after it still out.
 fn resyncs_on_a_gapped_mount_answer(older: usize, newer: usize) -> usize {
-    let port = ClientPort::new(mounting_writer_schema(), "port-test").unwrap();
+    let port = ClientPort::new(mounting_writer_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post_registered(Ok(HostTopology::CarriesCircuitState));
     for _ in 0..older {
         port.kernel().embedded.open_flight();
@@ -1237,7 +1237,7 @@ fn control_a_mount_answer_past_the_version_held_waits_for_the_flight_opened_befo
 /// flights opened before both.
 fn resyncs_on_overlapping_frame_legs(older: usize) -> usize {
     let effects = serde_json::json!([["persist", "create", "Notes", { "text": "x" }]]);
-    let port = ClientPort::new(browser_store_ticker(effects), "port-test").unwrap();
+    let port = ClientPort::new(browser_store_ticker(effects), "port-test", crate::support::SCHEDULER).unwrap();
     port.post_registered(Ok(HostTopology::CarriesCircuitState));
     port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Editor".into()] });
     for _ in 0..older {
@@ -1275,7 +1275,7 @@ fn control_a_frame_leg_behind_an_older_open_flight_waits() {
 
 /// Whether a push two versions ahead folds once leg A is answered, with leg B dispatched before or after it arrived.
 fn push_folds_after_leg_a(b_before_the_push: bool) -> bool {
-    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let (_, ask_a) = leg_a_open(&port);
     let dispatch_b = || {
         port.post(ClientIn::Dispatch { trait_name: "Session".into(), entity_id: None, event: "GO".into(), payload: None });
@@ -1330,7 +1330,7 @@ fn frames_posts(outs: &[ClientOut]) -> Vec<(String, Option<u64>, Option<String>)
 /// from each orbital it mounted, under its own client id (EXEC-DIST-7).
 #[test]
 fn a_resync_live_frame_makes_the_client_fetch_its_frames_since_the_version_it_holds() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     port.post_registered(Ok(HostTopology::CarriesCircuitState));
     port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("InvoiceList", "INIT")], payload: None });
     port.post(add_invoice());
@@ -1344,7 +1344,7 @@ fn a_resync_live_frame_makes_the_client_fetch_its_frames_since_the_version_it_ho
 /// Control: a frame type the client does not read still does nothing.
 #[test]
 fn control_an_unknown_live_frame_type_fetches_no_frames() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     port.post_registered(Ok(HostTopology::CarriesCircuitState));
     port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("InvoiceList", "INIT")], payload: None });
     port.post(add_invoice());
@@ -1502,7 +1502,7 @@ fn ok_answer() -> LegAnswer {
 /// only its posts wait (the web's legacy client painted every local arm at once).
 #[test]
 fn a_port_paints_before_the_register_answer_and_holds_only_its_posts() {
-    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let port = ClientPort::new(books_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let input = port.post(add_invoice());
     port.run(0);
     let first = taken(&port);
@@ -1519,7 +1519,7 @@ fn a_port_paints_before_the_register_answer_and_holds_only_its_posts() {
 /// Track B ask n: a mount paints its seeds before the register answer; its legs go after it.
 #[test]
 fn a_port_mounts_before_the_register_answer_and_posts_after_it() {
-    let port = ClientPort::new(two_group_schema(), "port-test").unwrap();
+    let port = ClientPort::new(two_group_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let input = port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Alpha", "INIT")], payload: None });
     port.run(0);
     let first = taken(&port);
@@ -1535,7 +1535,7 @@ fn a_port_mounts_before_the_register_answer_and_posts_after_it() {
 /// host that is not there; the next input asks again.
 #[test]
 fn an_unreachable_register_fails_the_inputs_that_waited_on_it_and_the_next_input_asks_again() {
-    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let port = ClientPort::new(books_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let input = port.post(add_invoice());
     port.run(0);
     taken(&port);
@@ -1568,7 +1568,7 @@ fn control_a_stateless_register_answer_names_nothing_more() {
 }
 
 fn registered_after_open(answer: LegAnswer) -> Vec<ClientOut> {
-    let port = ClientPort::new(shop_schema(), "port-test").unwrap();
+    let port = ClientPort::new(shop_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Dispatch { trait_name: "Lister".into(), entity_id: None, event: "OPEN".into(), payload: None });
     port.run(0);
     taken(&port);
@@ -1581,7 +1581,7 @@ fn registered_after_open(answer: LegAnswer) -> Vec<ClientOut> {
 /// from a missing answer without reading the message.
 #[test]
 fn a_refused_leg_fails_its_input_with_the_refusal() {
-    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let port = ClientPort::new(books_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let input = port.post(add_invoice());
     let outs = answered_by(&port, || LegAnswer::Answered { status: 429, body: r#"{"error":"Too many requests"}"#.into() });
     assert!(
@@ -1592,7 +1592,7 @@ fn a_refused_leg_fails_its_input_with_the_refusal() {
 
 #[test]
 fn control_an_unanswered_leg_fails_its_input_as_unreachable() {
-    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let port = ClientPort::new(books_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let input = port.post(add_invoice());
     let outs = answered_by(&port, || LegAnswer::Unreachable { message: "offline".into() });
     assert!(
@@ -1604,7 +1604,7 @@ fn control_an_unanswered_leg_fails_its_input_as_unreachable() {
 /// EXEC-CONC-8: two dispatches both paint and both post before either is answered; each settles with its own answer.
 #[test]
 fn two_dispatches_post_before_either_is_answered() {
-    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let port = ClientPort::new(books_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     let first = port.post(add_invoice());
     let second = port.post(add_invoice());
@@ -1627,7 +1627,7 @@ fn two_dispatches_post_before_either_is_answered() {
 #[test]
 fn a_ported_client_revives_an_ended_session_and_resends_the_leg() {
     let (_, server) = admitting_kernel(false);
-    let port = ClientPort::new(saving_schema(), "port-test").unwrap();
+    let port = ClientPort::new(saving_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let input = port.post(ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None });
     let seen = host_on(&port, server.as_ref());
     assert!(seen.iter().any(|out| matches!(out, ClientOut::Done { input: done, .. } if *done == input)), "{seen:?}");
@@ -1638,7 +1638,7 @@ fn a_ported_client_revives_an_ended_session_and_resends_the_leg() {
 #[test]
 fn control_a_ported_client_fails_the_input_on_a_second_refusal() {
     let (_, server) = admitting_kernel(true);
-    let port = ClientPort::new(saving_schema(), "port-test").unwrap();
+    let port = ClientPort::new(saving_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let input = port.post(ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None });
     let seen = host_on(&port, server.as_ref());
     assert!(seen.iter().any(|out| matches!(out, ClientOut::Failed { input: failed, .. } if *failed == input)), "{seen:?}");
@@ -1672,7 +1672,7 @@ fn a_port_message_reads_from_its_kind_tagged_json() {
 }
 
 fn registered_port() -> ClientPort {
-    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let port = ClientPort::new(books_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.run(0);
     taken(&port);
@@ -1907,7 +1907,7 @@ fn control_a_client_whose_host_has_no_session_yet_says_nothing() {
 #[test]
 fn a_paused_port_names_no_tick_wake_and_a_resumed_one_does() {
     let schema = schema_of(vec![orbital("Main", "Note", vec![ticker_trait(ticks(QUIET_TICK)), listener_trait()])]);
-    let port = ClientPort::new(schema, "port-test").unwrap();
+    let port = ClientPort::new(schema, "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Ticker".into(), "Listener".into()] });
     port.post(ClientIn::Dispatch { trait_name: "Ticker".into(), entity_id: None, event: "INIT".into(), payload: None });
@@ -1927,7 +1927,7 @@ const VISIBLE_TICK: &str = r#"[{ "name": "beat", "interval": 1000, "whileVisible
 
 fn ticking_port(tick: &str) -> ClientPort {
     let schema = schema_of(vec![orbital("Main", "Note", vec![ticker_trait(ticks(tick)), listener_trait()])]);
-    let port = ClientPort::new(schema, "port-test").unwrap();
+    let port = ClientPort::new(schema, "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Ticker".into(), "Listener".into()] });
     port.post(ClientIn::Dispatch { trait_name: "Ticker".into(), entity_id: None, event: "INIT".into(), payload: None });
@@ -1991,7 +1991,7 @@ fn control_views_holding_a_stream_open_one() {
 /// ([`control_views_holding_a_stream_open_one`]).
 #[test]
 fn a_stream_wanted_while_the_first_leg_is_on_its_way_opens_when_the_host_accepts_it() {
-    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let port = ClientPort::new(books_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Views { frames: true, feed: true });
     port.post(add_invoice());
     port.run(0);
@@ -2023,7 +2023,7 @@ fn a_first_leg_the_network_lost_does_not_hold_the_stream_back() {
 /// A register the host refused is asked again on the next run, and the stream's reopen is what brings that run.
 #[test]
 fn a_refused_register_does_not_hold_the_stream_back() {
-    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let port = ClientPort::new(books_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Views { frames: true, feed: true });
     port.run(0);
     taken(&port);
@@ -2054,7 +2054,7 @@ fn a_stream_dropped_with_its_session_waits_for_the_page_to_join_again() {
 fn visible_port(shared: bool) -> (ClientPort, Vec<Vec<String>>) {
     let mut schema = serde_json::to_value(schema_of(vec![orbital("Main", "Note", vec![ticker_trait(ticks(VISIBLE_TICK)), listener_trait()])])).unwrap();
     schema["orbitals"][0]["entity"]["shared"] = serde_json::json!(shared);
-    let port = ClientPort::new(from_json_value(&schema).unwrap(), "port-test").unwrap();
+    let port = ClientPort::new(from_json_value(&schema).unwrap(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Ticker".into(), "Listener".into()] });
     port.post(ClientIn::Dispatch { trait_name: "Ticker".into(), entity_id: None, event: "INIT".into(), payload: None });
@@ -2095,7 +2095,7 @@ fn a_shared_frame_pauses_its_visible_tick_only_when_no_member_is_on_screen() {
 fn control_an_unshared_trait_is_watched_alone_and_an_untagged_tick_asks_for_nothing() {
     assert_eq!(visible_port(false).1, vec![vec!["Ticker".to_string()]]);
     let schema = schema_of(vec![orbital("Main", "Note", vec![ticker_trait(ticks(QUIET_TICK)), listener_trait()])]);
-    let quiet = ClientPort::new(schema, "port-test").unwrap();
+    let quiet = ClientPort::new(schema, "port-test", crate::support::SCHEDULER).unwrap();
     quiet.run(0);
     assert!(watched(&taken(&quiet)).is_empty());
 }
@@ -2162,7 +2162,7 @@ fn answered_by(port: &ClientPort, answer: impl Fn() -> LegAnswer) -> Vec<ClientO
 /// post, and `done` carries only what the input added past its folds.
 #[test]
 fn a_ported_answer_paints_as_it_folds_and_done_carries_only_the_rest() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(tally_init());
     let input = port.post(add_invoice());
     let outs = answered_by(&port, || as_http(Ok(added_answer())));
@@ -2180,7 +2180,7 @@ fn a_ported_answer_paints_as_it_folds_and_done_carries_only_the_rest() {
 /// P-058 W12 (Track B's batch 2): the rejections a fold surfaced close the input with it, in fold order.
 #[test]
 fn a_ported_fold_whose_listener_effect_fails_ends_its_input_with_that_rejection() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([["set", "@entity.app", ["behavior/ref", "Indigo Pioneer"]]])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([["set", "@entity.app", ["behavior/ref", "Indigo Pioneer"]]])), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(tally_init());
     let input = port.post(add_invoice());
     let outs = answered_by(&port, || as_http(Ok(added_answer())));
@@ -2193,7 +2193,7 @@ fn a_ported_fold_whose_listener_effect_fails_ends_its_input_with_that_rejection(
 
 #[test]
 fn control_a_clean_ported_fold_ends_its_input_with_no_rejection() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(tally_init());
     let input = port.post(add_invoice());
     let outs = answered_by(&port, || as_http(Ok(added_answer())));
@@ -2204,7 +2204,7 @@ fn control_a_clean_ported_fold_ends_its_input_with_no_rejection() {
 /// trait's dispatch mode.
 #[test]
 fn a_ported_mount_paints_each_seed_with_its_event_and_mode() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     let input = port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("InvoiceList", "INIT")], payload: None });
     let outs = answered_by(&port, ok_answer);
     let Some(ClientOut::Mounted { seeds, .. }) = outs.iter().find(|out| matches!(out, ClientOut::Mounted { input: i, .. } if *i == input)) else {
@@ -2218,7 +2218,7 @@ fn a_ported_mount_paints_each_seed_with_its_event_and_mode() {
 /// P-058 W12 (Track B's batch 2): an input whose request failed names the orbital it was posted to.
 #[test]
 fn a_ported_input_whose_request_fails_names_its_orbital() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     let input = port.post(add_invoice());
     let outs = answered_by(&port, || LegAnswer::Unreachable { message: "offline".into() });
     assert!(
@@ -2229,7 +2229,7 @@ fn a_ported_input_whose_request_fails_names_its_orbital() {
 
 #[test]
 fn control_an_input_that_fails_before_any_request_names_no_orbital() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     let input = port.post(ClientIn::Dispatch { trait_name: "Nowhere".into(), entity_id: None, event: "ADD".into(), payload: None });
     let outs = answered_by(&port, ok_answer);
     assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, orbital: None, .. } if *i == input)), "{outs:?}");
@@ -2251,7 +2251,7 @@ fn release_posts(outs: &[ClientOut]) -> Vec<(u64, String)> {
 /// on their hosts; their answers fold nothing, and a failed one fails no input.
 #[test]
 fn a_ported_page_entered_under_a_new_key_releases_the_traits_the_old_page_held() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(enter("a", &["InvoiceList", "Tally"]));
     port.run(0);
@@ -2275,7 +2275,7 @@ fn a_ported_page_entered_under_a_new_key_releases_the_traits_the_old_page_held()
 /// leaves nothing.
 #[test]
 fn a_ported_page_that_closes_releases_its_traits() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(enter("a", &["Tally"]));
     port.post(enter("b", &["Tally", "InvoiceList"]));
@@ -2313,7 +2313,7 @@ fn responses_of(outs: &[ClientOut], input: u64) -> Vec<&EventResponse> {
 /// that call is still in flight, and its done names what it folded.
 #[test]
 fn a_live_message_of_the_running_call_runs_as_the_callers_event_while_the_call_is_in_flight() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     let init = port.post(tally_init());
     let add = port.post(add_invoice());
@@ -2335,7 +2335,7 @@ fn a_live_message_of_the_running_call_runs_as_the_callers_event_while_the_call_i
 
 #[test]
 fn control_a_peer_frame_of_the_same_event_reaches_listeners_only() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(tally_init());
     port.run(0);
@@ -2400,7 +2400,7 @@ fn loaded_with(ops: Vec<crate::effects::frame_delta::FrameOp>) -> EventResponse 
 }
 
 fn loaded_by(answer: EventResponse) -> EventResponse {
-    let port = ClientPort::new(shop_schema(), "port-test").unwrap();
+    let port = ClientPort::new(shop_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let input = port.post(ClientIn::Dispatch { trait_name: "Lister".into(), entity_id: None, event: "LOAD".into(), payload: None });
     let outs = answered_by(&port, || as_http(Ok(answer.clone())));
     outs.iter()
@@ -2433,7 +2433,7 @@ fn posted_locales(outs: &[ClientOut]) -> Vec<(u64, Option<String>)> {
 /// change is ordered with the dispatches around it.
 #[test]
 fn a_ported_leg_carries_the_page_locale_its_input_was_posted_under() {
-    let port = ClientPort::new(books_in_two_locales(), "port-test").unwrap();
+    let port = ClientPort::new(books_in_two_locales(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(add_invoice());
     port.post(add_invoice());
@@ -2457,7 +2457,7 @@ fn a_ported_leg_carries_the_page_locale_its_input_was_posted_under() {
 
 #[test]
 fn edge_a_locale_the_program_does_not_declare_fails_its_input() {
-    let port = ClientPort::new(books_in_two_locales(), "port-test").unwrap();
+    let port = ClientPort::new(books_in_two_locales(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     let input = port.post(ClientIn::ViewerLocale { locale: Some("fr".into()) });
     port.run(0);
@@ -2469,7 +2469,7 @@ fn edge_a_locale_the_program_does_not_declare_fails_its_input() {
 /// settles.
 #[test]
 fn a_port_whose_host_declares_no_host_paints_and_settles_without_posting() {
-    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let port = ClientPort::new(books_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let input = port.post(add_invoice());
     port.run(0);
     let mut outs = taken(&port);
@@ -2499,7 +2499,7 @@ fn control_no_host_answers_only_the_register() {
 /// every other listener hears it.
 #[test]
 fn a_page_emit_runs_its_source_traits_own_arm() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(tally_init());
     port.run(0);
@@ -2514,7 +2514,7 @@ fn a_page_emit_runs_its_source_traits_own_arm() {
 
 #[test]
 fn control_a_page_emit_with_no_source_reaches_listeners_only() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(tally_init());
     port.run(0);
@@ -2530,7 +2530,7 @@ fn control_a_page_emit_with_no_source_reaches_listeners_only() {
 /// the host's transition observer, once the host declares it observes transitions.
 #[test]
 fn a_ported_dispatchs_local_paint_carries_the_hops_it_ran() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     port.kernel().set_observes_transitions(true);
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     let input = port.post(tally_init());
@@ -2552,7 +2552,7 @@ fn wakes(outs: &[ClientOut]) -> Vec<Option<u64>> {
 #[test]
 fn a_ported_tick_mounted_after_the_clock_started_is_woken_at_its_beat() {
     let schema = schema_of(vec![orbital("Main", "Note", vec![ticker_trait(ticks(QUIET_TICK)), listener_trait()])]);
-    let port = ClientPort::new(schema, "port-test").unwrap();
+    let port = ClientPort::new(schema, "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Enter { route: None, mount_key: "a".into(), traits: vec!["Listener".into()] });
     port.post(ClientIn::Wake { picture: true });
@@ -2595,7 +2595,7 @@ fn drawn_port(named: &[&str], while_visible: bool) -> ClientPort {
         }]
     }))
     .unwrap();
-    let port = ClientPort::new(schema, "port-test").unwrap();
+    let port = ClientPort::new(schema, "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Drawer".into()] });
     port.post(ClientIn::Dispatch { trait_name: "Drawer".into(), entity_id: None, event: "INIT".into(), payload: None });
@@ -2690,7 +2690,7 @@ fn browser_store_ticker_in(states: serde_json::Value, effects: serde_json::Value
 }
 
 fn woken_posts(effects: serde_json::Value) -> Vec<(String, crate::effects::response::EventRequest)> {
-    let port = ClientPort::new(browser_store_ticker(effects), "port-test").unwrap();
+    let port = ClientPort::new(browser_store_ticker(effects), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Editor".into()] });
     port.post(ClientIn::Wake { picture: true });
@@ -2744,7 +2744,7 @@ fn routed_program() -> OrbitalSchema {
 }
 
 fn routed_port() -> ClientPort {
-    let port = ClientPort::new(routed_program(), "nav-test").unwrap();
+    let port = ClientPort::new(routed_program(), "nav-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
     port.run(0);
     taken(&port);
@@ -2814,7 +2814,7 @@ fn a_ported_navigate_opens_the_page_the_kernel_resolves_and_mounts_it() {
 /// The page's params are its seeds' lifecycle payload, as a host mounting the page itself passes them.
 #[test]
 fn a_ported_navigate_mounts_the_page_with_its_params_as_the_payload() {
-    let port = ClientPort::new(routed_program(), "nav-test").unwrap();
+    let port = ClientPort::new(routed_program(), "nav-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
     port.post(navigate("/notes/42"));
     port.run(0);
@@ -2959,7 +2959,7 @@ fn two_orbital_port() -> ClientPort {
         ]
     }))
     .unwrap();
-    let port = ClientPort::new(program, "orbital-test").unwrap();
+    let port = ClientPort::new(program, "orbital-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
     port.run(0);
     taken(&port);
@@ -3042,7 +3042,7 @@ fn a_ported_navigate_to_the_host_sign_in_route_names_the_hosts_screen() {
 fn lazy_routed_port() -> ClientPort {
     let mut program = serde_json::to_value(routed_program()).unwrap();
     program["lazyPages"] = serde_json::json!([{ "path": "/late", "name": "LatePage", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "LateTrait", "dispatchMode": "hybridClientOnly", "embeds": [] }] }]);
-    let port = ClientPort::new(from_json_value(&program).unwrap(), "nav-test").unwrap();
+    let port = ClientPort::new(from_json_value(&program).unwrap(), "nav-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
     port.run(0);
     taken(&port);
@@ -3225,7 +3225,7 @@ fn gated_port() -> ClientPort {
     let mut program = serde_json::to_value(routed_program()).unwrap();
     program["site"] = serde_json::json!({ "signIn": "/notes" });
     program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Vault", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "DetailTrait" }] }));
-    let port = ClientPort::new(from_json_value(&program).unwrap(), "gate-test").unwrap();
+    let port = ClientPort::new(from_json_value(&program).unwrap(), "gate-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
     port.run(0);
     taken(&port);
@@ -3555,7 +3555,7 @@ fn edge_a_ported_gated_page_whose_sign_in_is_the_hosts_route_names_it_with_the_r
     let mut program = serde_json::to_value(routed_program()).unwrap();
     program["site"] = serde_json::json!({ "signIn": orbital_core_base::schema::types::HOST_SIGN_IN_ROUTE });
     program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Vault", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "DetailTrait" }] }));
-    let port = ClientPort::new(from_json_value(&program).unwrap(), "host-sign-in-test").unwrap();
+    let port = ClientPort::new(from_json_value(&program).unwrap(), "host-sign-in-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
     port.post(ClientIn::Credential { credential: HostCredential::Absent, subject: None });
     port.post(navigate("/vault"));
@@ -3597,7 +3597,7 @@ fn host_sign_in_port() -> ClientPort {
     let mut program = serde_json::to_value(routed_program()).unwrap();
     program["site"] = serde_json::json!({ "signIn": orbital_core_base::schema::types::HOST_SIGN_IN_ROUTE });
     program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Vault", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "DetailTrait" }] }));
-    let port = ClientPort::new(from_json_value(&program).unwrap(), "host-sign-in-return").unwrap();
+    let port = ClientPort::new(from_json_value(&program).unwrap(), "host-sign-in-return", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
     port.run(0);
     taken(&port);
@@ -3735,7 +3735,7 @@ fn a_ported_page_with_no_access_waits_while_the_host_restores_and_control_a_publ
     let mut program = serde_json::to_value(routed_program()).unwrap();
     program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Open", "path": "/open", "access": "public", "traits": [{ "ref": "DetailTrait" }] }));
     let restoring = || {
-        let port = ClientPort::new(from_json_value(&program).unwrap(), "restore-test").unwrap();
+        let port = ClientPort::new(from_json_value(&program).unwrap(), "restore-test", crate::support::SCHEDULER).unwrap();
         port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
         port.post(ClientIn::Credential { credential: HostCredential::Restoring, subject: None });
         port.run(0);
@@ -3826,7 +3826,7 @@ impl ServerBridge for RegisterCountingBridge {
 #[test]
 fn a_driven_port_registers_on_its_bridge_once_and_control_a_driver_with_no_bridge_opens_the_pages_alone() {
     let bridge = Arc::new(RegisterCountingBridge { registers: Mutex::new(0) });
-    let driver = PortDriver::new(routed_program(), "driver-test", Some(bridge.clone() as Arc<dyn ServerBridge>), None).unwrap();
+    let driver = PortDriver::new(routed_program(), "driver-test", Some(bridge.clone() as Arc<dyn ServerBridge>), None, crate::support::SCHEDULER).unwrap();
     let opened = |driver: &PortDriver| {
         driver.post(navigate("/notes"));
         driver.post(navigate("/notes/42"));
@@ -3837,7 +3837,7 @@ fn a_driven_port_registers_on_its_bridge_once_and_control_a_driver_with_no_bridg
     let pages = [Some("ListPage".to_string()), Some("DetailPage".to_string())];
     assert_eq!(opened(&driver), pages);
     assert_eq!(*bridge.registers.lock(), 1);
-    assert_eq!(opened(&PortDriver::new(routed_program(), "driver-test", None, None).unwrap()), pages);
+    assert_eq!(opened(&PortDriver::new(routed_program(), "driver-test", None, None, crate::support::SCHEDULER).unwrap()), pages);
 }
 
 /// Edge: a driven host with no lazy source fails a navigation to a lazy page by name and opens nothing.
@@ -3845,7 +3845,7 @@ fn a_driven_port_registers_on_its_bridge_once_and_control_a_driver_with_no_bridg
 fn edge_a_driven_port_with_no_lazy_source_fails_a_lazy_page_by_name() {
     let mut program = serde_json::to_value(routed_program()).unwrap();
     program["lazyPages"] = serde_json::json!([{ "path": "/late", "name": "LatePage", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "LateTrait", "dispatchMode": "hybridClientOnly", "embeds": [] }] }]);
-    let driver = PortDriver::new(from_json_value(&program).unwrap(), "driver-test", None, None).unwrap();
+    let driver = PortDriver::new(from_json_value(&program).unwrap(), "driver-test", None, None, crate::support::SCHEDULER).unwrap();
     driver.post(navigate("/late"));
     let outs = driver.run_blocking(0);
     assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { message, .. } if message.contains("lazy/Late.orb"))), "{outs:?}");
@@ -3856,7 +3856,7 @@ fn edge_a_driven_port_with_no_lazy_source_fails_a_lazy_page_by_name() {
 /// once the answer is in the jobs run in the order they were made.
 #[test]
 fn a_post_input_before_the_register_answer_waits_while_a_later_local_input_paints() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     let add = port.post(add_invoice());
     port.run(0);
     let mut outs = taken(&port);
@@ -3879,7 +3879,7 @@ fn a_post_input_before_the_register_answer_waits_while_a_later_local_input_paint
 /// a later post nor a later local input.
 #[test]
 fn an_input_behind_an_open_flight_posts_and_a_later_local_input_settles() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(add_invoice());
     port.post(add_invoice());
@@ -3979,7 +3979,7 @@ fn a_posted_request_names_its_number_and_the_lowest_one_unanswered() {
 
 #[test]
 fn a_release_leg_takes_its_place_among_the_requests() {
-    let port = ClientPort::new(two_group_schema(), "port-test").unwrap();
+    let port = ClientPort::new(two_group_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post_registered(Ok(HostTopology::CarriesCircuitState));
     port.post(enter("first", &["Alpha"]));
     port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Alpha", "INIT")], payload: None });
@@ -4171,7 +4171,7 @@ fn a_reseed_lost_before_the_other_refusals_come_fails_every_refused_request_in_o
 fn a_counted_on_mount_lost_before_another_refusal_comes_is_made_once_for_both() {
     let mount = || ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("List", "INIT"), seed("Stats", "LOAD")], payload: None };
     let load = || ClientIn::Dispatch { trait_name: "Stats".into(), entity_id: None, event: "LOAD".into(), payload: None };
-    let port = ClientPort::new(mount_schema(), "port-test").unwrap();
+    let port = ClientPort::new(mount_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post_registered(Ok(HostTopology::CarriesCircuitState));
     port.post(mount());
     answered_by(&port, ok_answer);
@@ -4193,7 +4193,7 @@ fn a_counted_on_mount_lost_before_another_refusal_comes_is_made_once_for_both() 
 /// the frames and paints them before it is told failed.
 #[test]
 fn a_lost_oldest_input_asks_for_the_frames_a_push_left_missing() {
-    let port = ClientPort::new(writer_schema(), "port-test").unwrap();
+    let port = ClientPort::new(writer_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post_registered(Ok(HostTopology::CarriesCircuitState));
     let load = || ClientIn::Dispatch { trait_name: "Writer".into(), entity_id: None, event: "LOAD".into(), payload: None };
     let inputs = [port.post(load()), port.post(load())];
@@ -4247,7 +4247,7 @@ fn control_a_revival_that_fails_fails_each_refused_request() {
 /// the `LOAD`.
 fn load_refused_behind_a_mount() -> (ClientPort, Vec<u64>, Vec<ClientOut>) {
     let mount = || ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("List", "INIT"), seed("Stats", "LOAD")], payload: None };
-    let port = ClientPort::new(mount_schema(), "port-test").unwrap();
+    let port = ClientPort::new(mount_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post_registered(Ok(HostTopology::CarriesCircuitState));
     port.post(mount());
     answered_by(&port, ok_answer);
@@ -4282,7 +4282,7 @@ fn control_a_later_mount_that_is_lost_revives_nothing_and_one_is_made() {
 /// Units of one input that do not read each other's answers go out together.
 #[test]
 fn a_mount_of_two_groups_posts_both_at_once() {
-    let port = ClientPort::new(two_group_schema(), "port-test").unwrap();
+    let port = ClientPort::new(two_group_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post_registered(Ok(HostTopology::CarriesCircuitState));
     let mount = port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Alpha", "INIT"), seed("Beta", "INIT")], payload: None });
     port.run(0);
@@ -4297,7 +4297,7 @@ fn a_mount_of_two_groups_posts_both_at_once() {
 /// Pillar 1: a request nobody has answered holds no other process's post.
 #[test]
 fn a_slow_request_of_one_process_holds_no_post_of_another() {
-    let port = ClientPort::new(two_group_schema(), "port-test").unwrap();
+    let port = ClientPort::new(two_group_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post_registered(Ok(HostTopology::CarriesCircuitState));
     let mount = |trait_name: &str| ClientIn::Mount { route: None, crumb: None, seeds: vec![seed(trait_name, "INIT")], payload: None };
     let mut posted = Vec::new();
@@ -4312,7 +4312,7 @@ fn a_slow_request_of_one_process_holds_no_post_of_another() {
 /// A failed request cancels neither what the same input already posted nor its fold; the input is reported failed once.
 #[test]
 fn a_failed_group_fails_its_mount_once_the_other_folded() {
-    let port = ClientPort::new(two_group_schema(), "port-test").unwrap();
+    let port = ClientPort::new(two_group_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post_registered(Ok(HostTopology::CarriesCircuitState));
     port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Alpha", "INIT"), seed("Beta", "INIT")], payload: None });
     port.run(0);
@@ -4328,7 +4328,7 @@ fn a_failed_group_fails_its_mount_once_the_other_folded() {
 /// EXEC-DIST-7: the frames a fold finds missing are asked for after that fold; it holds no other process's request.
 #[test]
 fn a_resync_waits_for_its_own_fold_and_holds_no_other_post() {
-    let port = ClientPort::new(writer_schema(), "port-test").unwrap();
+    let port = ClientPort::new(writer_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post_registered(Ok(HostTopology::CarriesCircuitState));
     let load = || ClientIn::Dispatch { trait_name: "Writer".into(), entity_id: None, event: "LOAD".into(), payload: None };
     port.post(load());
@@ -4381,7 +4381,7 @@ fn a_flight_the_host_abandons_frees_the_ones_behind_it() {
 
 #[test]
 fn a_flight_of_no_legs_opens_no_flight() {
-    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     let init = port.post(tally_init());
     port.run(0);
@@ -4411,7 +4411,7 @@ fn self_listening_port() -> ClientPort {
         }]
     }))
     .unwrap();
-    let port = ClientPort::new(schema, "port-test").unwrap();
+    let port = ClientPort::new(schema, "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port
 }
@@ -4484,7 +4484,7 @@ fn guest_stage_schema() -> OrbitalSchema {
 #[test]
 fn a_server_emit_heard_by_a_client_trait_paints_in_the_ports_fold_for_that_dispatch() {
     use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
-    let port = ClientPort::new(guest_stage_schema(), "port-test").unwrap();
+    let port = ClientPort::new(guest_stage_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Session", "INIT"), seed("Stage", "INIT")], payload: None });
     answered_by(&port, || as_http(Ok(EventResponse { success: true, ..Default::default() })));
     let input = port.post(ClientIn::Dispatch { trait_name: "Session".into(), entity_id: None, event: "OPEN".into(), payload: None });
@@ -4511,7 +4511,7 @@ fn a_server_emit_heard_by_a_client_trait_paints_in_the_ports_fold_for_that_dispa
 #[test]
 fn a_server_emit_in_a_mount_answer_paints_the_client_listener_in_that_mount() {
     use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
-    let port = ClientPort::new(guest_stage_schema(), "port-test").unwrap();
+    let port = ClientPort::new(guest_stage_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let input = port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Session", "INIT"), seed("Stage", "INIT")], payload: None });
     let outs = answered_by(&port, || {
         as_http(Ok(EventResponse {
@@ -4590,7 +4590,7 @@ fn painted_in_order(outs: &[ClientOut], input: u64) -> Vec<String> {
 #[test]
 fn a_live_frames_own_fold_is_handed_out_before_the_folds_of_the_legs_it_owed() {
     use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
-    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Opener", "INIT"), seed("Stage", "INIT")], payload: None });
     answered_by(&port, || as_http(Ok(EventResponse { success: true, ..Default::default() })));
     let frame = serde_json::json!({
@@ -4639,7 +4639,7 @@ fn pushed_at_version(from: u64) -> ClientIn {
 /// in order.
 #[test]
 fn a_push_that_overtakes_an_earlier_answer_folds_after_it() {
-    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let (leg_a, ask) = leg_a_open(&port);
     let push = port.post(pushed_at_version(1));
     port.run(0);
@@ -4663,7 +4663,7 @@ fn a_push_that_overtakes_an_earlier_answer_folds_after_it() {
 /// The host sealed leg A, a push, then leg B: they fold in that order though B's answer comes first and A's last.
 #[test]
 fn a_push_sealed_between_two_open_requests_folds_between_them() {
-    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let (leg_a, ask_a) = leg_a_open(&port);
     let leg_b = port.post(ClientIn::Dispatch { trait_name: "Session".into(), entity_id: None, event: "GO".into(), payload: None });
     port.run(0);
@@ -4686,7 +4686,7 @@ fn a_push_sealed_between_two_open_requests_folds_between_them() {
 
 #[test]
 fn control_a_push_at_the_version_held_folds_while_a_leg_is_open() {
-    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     leg_a_open(&port);
     port.post(pushed_at_version(0));
     port.run(0);
@@ -4711,7 +4711,7 @@ fn answer_of_leg_a() -> LegAnswer {
 /// EXEC-DIST-9: a push waiting for an earlier answer holds only its own sender's later items.
 #[test]
 fn a_peer_event_of_another_sender_folds_while_a_push_waits() {
-    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     leg_a_open(&port);
     let push = port.post(pushed_at_version(1));
     let peer = port.post(peer_frame("PAINTS", "Session"));
@@ -4724,7 +4724,7 @@ fn a_peer_event_of_another_sender_folds_while_a_push_waits() {
 
 #[test]
 fn control_an_event_of_the_waiting_pushs_sender_waits_behind_it() {
-    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let (leg_a, ask) = leg_a_open(&port);
     let push = port.post(pushed_at_version(1));
     let later = port.post(peer_frame("KICK", "Host"));
@@ -4741,7 +4741,7 @@ fn control_an_event_of_the_waiting_pushs_sender_waits_behind_it() {
 /// The sender of a later event may be a trait the waiting push only moves by its frames.
 #[test]
 fn an_event_of_a_trait_the_waiting_push_moves_waits_behind_it() {
-    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     leg_a_open(&port);
     let ClientIn::FeedFrame { data, .. } = pushed_at_version(1) else { panic!("a feed frame") };
     let mut frame: serde_json::Value = from_json_str(&data).unwrap();
@@ -4800,7 +4800,7 @@ fn resync_job() -> super::jobs::Job {
 
 #[test]
 fn a_leg_with_no_declared_topology_fails_by_name() {
-    let kernel = ClientKernel::new(books_schema(), "legs-test".into(), None, crate::config::ProgramHalves::Whole).unwrap();
+    let kernel = ClientKernel::new(books_schema(), "legs-test".into(), None, crate::config::ProgramHalves::Whole, crate::support::SCHEDULER).unwrap();
     let advance = resync_job().advance(&kernel);
     assert!(
         matches!(&advance, super::jobs::Advance::Done(Err(BridgeError::InvalidRequest(message))) if message.contains("register")),
@@ -4810,7 +4810,7 @@ fn a_leg_with_no_declared_topology_fails_by_name() {
 
 #[test]
 fn control_a_leg_with_a_declared_topology_is_posted() {
-    let kernel = ClientKernel::new(books_schema(), "legs-test".into(), None, crate::config::ProgramHalves::Whole).unwrap();
+    let kernel = ClientKernel::new(books_schema(), "legs-test".into(), None, crate::config::ProgramHalves::Whole, crate::support::SCHEDULER).unwrap();
     kernel.registered(HostTopology::CarriesCircuitState);
     assert!(matches!(resync_job().advance(&kernel), super::jobs::Advance::Post(posts) if posts.len() == 1));
 }
@@ -5001,7 +5001,7 @@ fn an_opened_page_names_the_locale_of_its_address() {
 fn control_a_program_with_no_locales_names_none() {
     let mut program = serde_json::to_value(routed_program()).unwrap();
     program.as_object_mut().unwrap().remove("locales");
-    let port = ClientPort::new(from_json_value(&program).unwrap(), "locale-test").unwrap();
+    let port = ClientPort::new(from_json_value(&program).unwrap(), "locale-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
     port.post(navigate("/notes"));
     port.run(0);
@@ -5073,7 +5073,7 @@ fn control_a_page_opened_or_replaced_by_another_is_not_rewritten() {
 }
 
 fn embedded_at_mount(traits: Vec<serde_json::Value>, seeded: &str) -> Vec<Vec<String>> {
-    let port = ClientPort::new(schema_of(vec![orbital("Main", "Note", traits)]), "embed-test").unwrap();
+    let port = ClientPort::new(schema_of(vec![orbital("Main", "Note", traits)]), "embed-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
     port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed(seeded, "INIT")], payload: None });
     port.run(0);
@@ -5099,7 +5099,7 @@ fn control_a_mount_of_a_program_that_embeds_nothing_names_none() {
 
 /// What each `done` of a start names as embedded.
 fn embedded_at_start(schema: OrbitalSchema) -> Vec<Option<Vec<String>>> {
-    let port = ClientPort::new(schema, "embed-start-test").unwrap();
+    let port = ClientPort::new(schema, "embed-start-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
     let input = port.post(ClientIn::Start);
     port.run(0);
@@ -5202,7 +5202,7 @@ fn traced(mut schema: OrbitalSchema) -> OrbitalSchema {
 
 /// One click answered on the port: the outs before the trace is due, the leg's `clientRef`, then the outs once due.
 fn clicked_on_the_port(schema: OrbitalSchema) -> (Vec<ClientOut>, Option<String>, Vec<ClientOut>) {
-    let port = ClientPort::new(schema, "port-test").unwrap();
+    let port = ClientPort::new(schema, "port-test", crate::support::SCHEDULER).unwrap();
     port.post(add_invoice());
     port.run(0);
     let mut early = taken(&port);
@@ -5296,7 +5296,7 @@ fn mounted_traced_ticker() -> ClientPort {
 }
 
 fn traced_ticker_of(schema: OrbitalSchema) -> ClientPort {
-    let port = ClientPort::new(traced(schema), "port-test").unwrap();
+    let port = ClientPort::new(traced(schema), "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Editor".into()] });
     port.run(0);
@@ -5324,7 +5324,7 @@ mod settled_5;
 /// EXEC-DIST-7: a second answer that lands while a fold's run is parked waits for that fold to finish.
 #[test]
 fn an_answer_waits_while_a_fold_is_parked() {
-    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let (leg_a, ask) = leg_a_open(&port);
     let parked = crate::embed::FoldSlot::default();
     port.kernel().holding(std::sync::Arc::clone(&parked));
@@ -5413,7 +5413,7 @@ struct ParkedFold {
 
 /// Two requests out; the first one's answer folds into a run that waits on the host.
 fn parked_fold() -> ParkedFold {
-    let port = ClientPort::new(parking_fold_schema(), "port-test").unwrap();
+    let port = ClientPort::new(parking_fold_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let (asked, was_asked) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel();
     let (freed_tx, freed) = std::sync::mpsc::channel();
@@ -5495,6 +5495,69 @@ fn a_fold_parked_on_the_host_keeps_its_paints_and_legs_and_the_next_answer_folds
     assert_eq!(owed.len(), 1, "the fold's own leg is posted once: {outs:#?}");
     let after = answer(&parked.port, owed[0], ok_answer());
     assert!(done_at(&after, parked.first).is_some(), "{after:#?}");
+}
+
+/// A dispatch whose run waits on the host gives the port's thread back; its paint comes when it lands, and what was posted
+/// meanwhile runs after it.
+#[test]
+fn a_dispatch_parked_on_the_host_returns_the_run_and_paints_when_it_lands() {
+    let port = ClientPort::new(parking_fold_schema(), "port-test", crate::support::SCHEDULER).unwrap();
+    let (asked, was_asked) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let (freed, _freed) = std::sync::mpsc::channel();
+    let (landed_tx, landed) = std::sync::mpsc::channel();
+    let landed_tx = Mutex::new(landed_tx);
+    port.kernel().embedded().kernel().set_direct_os(Some(Arc::new(SlowGpu {
+        port_thread: std::thread::current().id(),
+        asked: Mutex::new(asked),
+        release: Mutex::new(released),
+        freed: Mutex::new(freed),
+    })));
+    port.kernel().embedded().on_landed(Arc::new(move || {
+        let _ = landed_tx.lock().send(());
+    }));
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: ["Saver", "Host", "Logger", "Clicker"].map(String::from).to_vec() });
+    port.run(0);
+    taken(&port);
+    let dispatch = |trait_name: &str, event: &str| ClientIn::Dispatch { trait_name: trait_name.into(), entity_id: None, event: event.into(), payload: None };
+    let open = port.post(dispatch("Host", "OPEN"));
+    port.run(0);
+    let mut outs = taken(&port);
+    let local = |outs: &[ClientOut], input: u64| outs.iter().position(|out| matches!(out, ClientOut::Local { input: i, .. } if *i == input));
+    assert!(local(&outs, open).is_none(), "the run returned before the host answered: {outs:#?}");
+    assert!(port.kernel().fold_parked());
+    was_asked.recv_timeout(PARK_LIMIT).expect("control: the run asked the host off the port's thread");
+    let click = port.post(dispatch("Clicker", "CLICK"));
+    port.run(0);
+    outs.extend(taken(&port));
+    assert!(local(&outs, click).is_none(), "{outs:#?}");
+    release.send(()).unwrap();
+    while port.kernel().fold_parked() {
+        landed.recv_timeout(PARK_LIMIT).expect("the host's answer wakes the port");
+        port.run(0);
+        outs.extend(taken(&port));
+    }
+    port.run(0);
+    outs.extend(taken(&port));
+    let opened = local(&outs, open).expect("the parked dispatch paints");
+    let clicked = local(&outs, click).expect("the click paints");
+    assert!(opened < clicked, "{outs:#?}");
+    assert!(format!("{:?}", outs[opened]).contains("got"), "{outs:#?}");
+}
+
+#[test]
+fn control_a_dispatch_that_asks_nothing_is_painted_by_the_run_that_took_it() {
+    let port = ClientPort::new(parking_fold_schema(), "port-test", crate::support::SCHEDULER).unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Clicker".into()] });
+    port.run(0);
+    taken(&port);
+    let click = port.post(ClientIn::Dispatch { trait_name: "Clicker".into(), entity_id: None, event: "CLICK".into(), payload: None });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Local { input, .. } if *input == click)), "{outs:#?}");
+    assert!(!port.kernel().fold_parked());
 }
 
 /// ONE PROCESS: the parked run holds its process, so a click on it is handled once the fold has landed.
@@ -5582,7 +5645,7 @@ fn posted_to_the_panel(press: ClientIn) -> (Vec<(String, serde_json::Value)>, St
 }
 
 fn posted_in(program: OrbitalSchema, press: ClientIn) -> (Vec<(String, serde_json::Value)>, String) {
-    let port = ClientPort::new(program, "port-test").unwrap();
+    let port = ClientPort::new(program, "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.run(0);
     taken(&port);

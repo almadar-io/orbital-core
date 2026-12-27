@@ -222,7 +222,7 @@ impl GuestRun {
             Some(seed) => {
                 let (seeded_trait, seeded_row) = (trait_name.clone(), self.row.clone());
                 start.around(move |turn, run| {
-                    turn.kernel().ensure_trait_loaded(&seeded_trait)?;
+                    turn.load_trait(&seeded_trait)?;
                     turn.kernel().initial_state_of(&seeded_trait)?;
                     let held = turn.snapshot_trait(&seeded_trait, seeded_row.as_deref());
                     let seeded = crate::step_replay::seeded_snapshot(held, None, Some(&seed)).map_err(crate::kernel::KernelError::Internal)?;

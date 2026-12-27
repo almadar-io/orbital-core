@@ -138,7 +138,7 @@ fn schema() -> OrbitalSchema {
 
 /// The server with the client tab-a mounted, as a browser is before its first event (G-CROSS-706).
 fn served() -> EmbeddedServer {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Bucket", "tab-a");
     server
 }
@@ -381,14 +381,14 @@ fn route_only(event: &str, route: Option<&str>) -> EventRequest {
 // EXEC-SEED-7: a page of only `[client]` traits posts a route-only leg (`mount: []`, the route, no event); it is a mount.
 #[test]
 fn a_route_only_leg_is_admitted() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let admitted = finish(&server, route_only("", Some("/")));
     assert_eq!(code(&admitted), None, "{admitted:?}");
 }
 
 #[test]
 fn attack_a_route_only_leg_naming_an_internal_step_is_refused() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let refused = finish(&server, route_only("SIGN", Some("/")));
     assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
     assert_ne!(field(&refused, "Signer", "signed"), json!("yes"), "nothing ran");
@@ -396,7 +396,7 @@ fn attack_a_route_only_leg_naming_an_internal_step_is_refused() {
 
 #[test]
 fn control_an_empty_mount_naming_no_route_is_not_a_route_only_leg() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let refused = finish(&server, route_only("", None));
     assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
 }

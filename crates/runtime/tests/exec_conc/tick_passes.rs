@@ -168,7 +168,7 @@ fn served_clocked(clock: Option<orbital_core_runtime::config::DispatchClock>) ->
 
 fn served_program(schema: OrbitalSchema, clock: Option<orbital_core_runtime::config::DispatchClock>) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let mut config = orbital_core_runtime::config::KernelConfig::default();
+    let mut config = crate::support::config();
     config.clock = clock;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(schema).unwrap();
@@ -560,7 +560,7 @@ mod guest_ticker {
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [] },
                     { "from": "idle", "to": "idle", "event": "SHUT", "effects": [["program/close", "@entity.guest", { "emit": { "success": "REFUSED", "failure": "REFUSED" } }]] }] } }] }] }))
         .unwrap();
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::support::config());
         kernel.register_schema(schema).unwrap();
         kernel.set_guest_hosting(Arc::new(Hosting(Arc::new(Host { kernel: guest_kernel, crash }))));
         let guest = crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", payload(json!({ "program": serde_json::to_value(ticking_guest()).unwrap() }))).unwrap();

@@ -48,7 +48,7 @@ fn line_state(kernel: &RuntimeKernel) -> Option<String> {
 /// `("end", state)`.
 fn states_seen_by_another_thread(event: &'static str) -> Vec<(String, Option<String>)> {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config()));
     kernel.register_schema(program()).unwrap();
     let schedule = Schedule::new();
     kernel.follow_schedule(schedule.clone(), "k");

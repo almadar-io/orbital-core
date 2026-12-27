@@ -67,7 +67,7 @@ struct Browser {
 
 impl Browser {
     fn new(seed: u64, most_open: usize, ensures: bool) -> Self {
-        let server = EmbeddedServer::new(schema(most_open, ensures)).unwrap();
+        let server = EmbeddedServer::new(schema(most_open, ensures), crate::support::SCHEDULER).unwrap();
         Self { server, asks: Vec::new(), queued: HashMap::new(), unanswered: BTreeSet::new(), refused: Vec::new(), random: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1 }
     }
 

@@ -52,7 +52,7 @@ impl Drop for HostDrain<'_> {
         if self.kernel.sooner_untold() {
             self.kernel.wake_moved();
         }
-        if let Some(queue) = self.runner.as_ref().and_then(|runner| runner.here_queue()) {
+        if let Some(queue) = self.runner.as_ref().and_then(|runner| runner.lane()) {
             if queue.watches_wake() && self.watch.as_ref().is_some_and(|was| self.kernel.wake_earlier_than(was)) {
                 queue.owe_host();
             }
@@ -151,6 +151,11 @@ impl RuntimeKernel {
         self.post_host_message(process, false, MessageKind::HostRun, work);
     }
 
+    /// Post `work`, a judgement of `process`'s record ([`MessageKind::Judgement`]).
+    pub(crate) fn post_judgement(&self, process: ProcessId, work: HostWork) {
+        self.post_host_message(process, false, MessageKind::Judgement, work);
+    }
+
     /// Post `work`, the end of what a dropped dispatch left in `process`'s record, from whatever thread dropped it: ahead
     /// of its mail, unrecorded.
     pub(crate) fn post_resume(&self, process: ProcessId, work: HostWork) {
@@ -225,7 +230,7 @@ impl RuntimeKernel {
         self.owner_pool().host.taken();
         let runner = self.owner_pool().runner();
         let mut watch = None;
-        if let Some(queue) = runner.as_ref().and_then(|runner| runner.here_queue()) {
+        if let Some(queue) = runner.as_ref().and_then(|runner| runner.lane()) {
             queue.enter();
             watch = queue.watches_wake().then(|| self.wake_watch());
         }
@@ -319,7 +324,7 @@ impl crate::kernel::Turn<'_> {
             tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = ?process, trait_name, answering = ?answering, queued, origin = %origin, "owner:host-run-refused-busy");
             return Err(KernelError::ProcessBusy { process: format!("{process:?}") });
         }
-        let on_queue = pool.runner().and_then(|runner| runner.here_queue().map(|queue| queue.held()));
+        let on_queue = pool.runner().and_then(|runner| runner.lane().map(|queue| queue.held()));
         Ok(Some(SessionCallTurn { pool: Arc::clone(pool), process, instance: None, holder: Some((ask, on_queue)) }))
     }
 
@@ -526,7 +531,7 @@ mod tests {
     use std::sync::mpsc::Receiver;
 
     fn served() -> Arc<RuntimeKernel> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::config::KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::support::config());
         let program = serde_json::json!({ "name": "door", "typeContractVersion": 1, "orbitals": [{
             "name": "Door",
             "entity": { "name": "Beat", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },

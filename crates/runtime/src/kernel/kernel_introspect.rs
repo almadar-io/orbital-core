@@ -1664,7 +1664,7 @@ impl crate::kernel::Turn<'_> {
             return Ok(None);
         }
         self.restore_trait(trait_name, entity_id, TraitSnapshot { state: frame.from, entity: before });
-        self.with_render_viewer(|viewer| self.kernel().renders.forget_traits(viewer, [trait_name]));
+        self.forget_renders([trait_name]);
         Ok(Some(StepRestore { trait_name: trait_name.to_string(), row: entity_id.map(str::to_string), held, unmounted }))
     }
 
@@ -1674,7 +1674,7 @@ impl crate::kernel::Turn<'_> {
         if unmounted {
             self.remove_instance(&trait_name, row.as_deref().unwrap_or(crate::process_result::RUNTIME_SINGLETON));
         }
-        self.with_render_viewer(|viewer| self.kernel().renders.forget_traits(viewer, [trait_name.as_str()]));
+        self.forget_renders([trait_name.as_str()]);
     }
 
     /// `kernel/step` on this (guest) kernel: the trait set to `from` and `entity`, one `event` processed with no cascade,
@@ -2075,7 +2075,7 @@ impl crate::kernel::Turn<'_> {
                     ("from", Value::string(ran.previous_state.as_str())),
                     ("to", Value::string(ran.new_state.as_str())),
                     ("fired", Value::Bool(ran.executed)),
-                    ("callsite", ran.callsite_payload.clone().unwrap_or(Value::Null)),
+                    ("callsite", ran.callsite_payload.as_deref().cloned().unwrap_or(Value::Null)),
                 ])
             });
             fields.insert("repaints".into(), Value::array(repaints.collect::<Vec<Value>>()));
@@ -2155,7 +2155,7 @@ impl crate::kernel::Turn<'_> {
                 self.remove_instance(&child, row);
             }
             self.set_composed(&child, row, composed);
-            self.with_render_viewer(|viewer| self.kernel().renders.forget_traits(viewer, [child.as_str()]));
+            self.forget_renders([child.as_str()]);
         }
         walked
     }
@@ -2957,7 +2957,7 @@ mod tests {
 
     fn kernel() -> Arc<RuntimeKernel> {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
+        RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config())
     }
 
     fn stand(turn: &crate::kernel::Turn<'_>, event: &str) {

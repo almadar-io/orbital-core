@@ -13,7 +13,10 @@ pub(super) struct ProcessMounts(BTreeSet<(String, String)>);
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub(super) struct MountLedger {
     parts: BTreeMap<SessionKey, ProcessMounts>,
+    /// Per session, the `(trait, row)`s its page's `$MOUNT .. per` lines named: the rows it has open (EXEC-DIST-9).
+    open: BTreeMap<SessionKey, BTreeSet<(String, String)>>,
 }
+
 
 impl MountLedger {
     /// Whether `process` holds a trait it did not hold before.
@@ -39,7 +42,12 @@ impl MountLedger {
         orbital: &str,
         traits: impl IntoIterator<Item = String>,
     ) {
+        let traits: Vec<String> = traits.into_iter().collect();
+        if let Some(open) = self.open.get_mut(process) {
+            open.retain(|(t, _)| !traits.contains(t));
+        }
         let Some(held) = self.parts.get_mut(process) else {
+
             return;
         };
         for t in traits {
@@ -52,6 +60,11 @@ impl MountLedger {
 
     pub(super) fn release(&mut self, process: &SessionKey) {
         self.parts.remove(process);
+        self.open.remove(process);
+    }
+
+    fn lists(&self, process: &SessionKey, trait_name: &str, row: &str) -> bool {
+        self.open.get(process).is_some_and(|open| open.iter().any(|(t, r)| t == trait_name && r == row))
     }
 
     /// What `process` has mounted.
@@ -112,6 +125,46 @@ impl crate::kernel::Turn<'_> {
 }
 
 impl RuntimeKernel {
+    /// `client`'s page mount named `trait_name`'s row `row` by the trait's `$MOUNT .. per` line: the page has it open
+    /// until it leaves or the session ends.
+    pub(super) fn note_open(&self, client: &str, trait_name: &str, row: &str) {
+        if !self.a_shown_row(trait_name, row) || self.session_ended(client) {
+            return;
+        }
+        let Some(process) = table_key(Some(client)) else { return };
+        self.mount_ledger.write().open.entry(process).or_default().insert((trait_name.to_string(), row.to_string()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_open_for_test(&self, client: &str, trait_name: &str, row: &str) {
+        self.note_open(client, trait_name, row);
+    }
+
+    /// `process` opens a page by its route: what that mount's lines name replaces the rows it had open.
+    pub(super) fn forget_open(&self, process: &SessionKey) {
+        self.mount_ledger.write().open.remove(process);
+    }
+
+    /// Whether `viewer`'s page has `trait_name`'s row `row` open.
+    pub(super) fn shows_row(&self, viewer: &str, trait_name: &str, row: &str) -> bool {
+        table_key(Some(viewer)).is_some_and(|process| self.mount_ledger.read().lists(&process, trait_name, row))
+    }
+
+    /// The viewers who have `trait_name`'s row `row` open.
+    pub(super) fn watchers_of(&self, trait_name: &str, row: &str) -> Vec<std::sync::Arc<str>> {
+        let open: Vec<std::sync::Arc<str>> = {
+            let ledger = self.mount_ledger.read();
+            ledger
+                .open
+                .keys()
+                .filter(|process| ledger.lists(process, trait_name, row) && ledger.mounted_by(process, trait_name))
+                .filter_map(|process| process.viewer_arc().cloned())
+                .collect()
+        };
+        // Asked with the ledger unlocked: a session's end writes the ledger.
+        open.into_iter().filter(|viewer| !self.session_ended(viewer)).collect()
+    }
+
     /// `client` has mounted `traits` of `orbital`: their mount-scoped ticks run while any client holds them, so the next
     /// wake may come earlier.
     pub fn mount_client<I, S>(&self, client: &str, orbital: &str, traits: I)

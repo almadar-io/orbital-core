@@ -76,7 +76,7 @@ fn run_in(
     request: EventRequest,
     answer: IoAnswer,
 ) -> (EventResponse, Vec<Option<CallSite>>) {
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     let mut sites = Vec::new();
     let mut progress = server.start("Main", request).unwrap();
     loop {
@@ -127,7 +127,7 @@ fn ok() -> IoAnswer {
 
 #[test]
 fn a_live_message_is_stamped_by_the_kernel_as_its_calling_trait_for_the_asking_tab_only() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let item = server.kernel().live_message_item("Helper", "STEP", from_json_value(&json!({ "n": 1 })).unwrap(), Some("tab-1"), None);
     let wire = serde_json::to_value(&item).unwrap();
     assert_eq!(wire["source"]["orbital"], json!("Main"), "{wire}");
@@ -139,7 +139,7 @@ fn a_live_message_is_stamped_by_the_kernel_as_its_calling_trait_for_the_asking_t
 
 #[test]
 fn control_a_live_message_with_no_asking_tab_names_no_origin() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let wire = serde_json::to_value(server.kernel().live_message_item("Helper", "STEP", Value::Null, None, None)).unwrap();
     assert!(wire.get("originClientId").is_none(), "{wire}");
     assert_eq!(wire["source"]["trait"], json!("Helper"), "{wire}");
@@ -298,7 +298,7 @@ fn args_schema(args: Json) -> OrbitalSchema {
 }
 
 fn asked_args(args: Json) -> Json {
-    let server = EmbeddedServer::new(args_schema(args)).unwrap();
+    let server = EmbeddedServer::new(args_schema(args), crate::support::SCHEDULER).unwrap();
     let progress = server
         .start(
             "Main",
@@ -368,7 +368,7 @@ fn overlap_schema() -> OrbitalSchema {
 const TAB: &str = "tab-1";
 
 fn mounted(schema: OrbitalSchema) -> EmbeddedServer {
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", TAB);
     server
 }

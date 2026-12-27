@@ -6,17 +6,18 @@ use super::*;
 /// call answers that its owner ended.
 pub struct CalledAnswer {
     pub(crate) call: OwnerCall,
-    pub(crate) replied: Arc<orbital_core_base::sync::Mutex<Option<super::dispatch_run::CalledReply>>>,
+    pub(crate) replied: Arc<orbital_core_base::sync::Mutex<super::dispatch_run::CalledOut>>,
 }
 
 impl CalledAnswer {
     /// The called unit's run ended with `driven`.
     pub(crate) fn finish(self, driven: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>) {
-        let answer = match driven {
-            Err(crate::resumable::DispatchError::Kernel(error)) => Err(error),
-            Err(other) => Err(other.into_kernel()),
-            Ok(_) => self.replied.lock().take().ok_or_else(|| KernelError::Internal("the called unit ended without a reply".to_string())),
+        let failed = match driven {
+            Err(crate::resumable::DispatchError::Kernel(error)) => Some(error),
+            Err(other) => Some(other.into_kernel()),
+            Ok(_) => None,
         };
+        let answer = self.replied.lock().answer(failed);
         self.call.answer(answer);
     }
 
@@ -190,7 +191,7 @@ impl RuntimeKernel {
     /// Whether `trait_name`'s rows are owners a scheduler runs: a keyed trait mounted on a server endpoint (`boot`,
     /// `http`, `stdio`), so one instance per row for the program's life.
     pub(in crate::kernel) fn scheduled_rows(&self, trait_name: &str) -> bool {
-        self.program().listeners.is_keyed(trait_name) && self.program().server_endpoint_traits.contains(trait_name)
+        self.program().row_process_traits.contains(trait_name)
     }
 
     /// The refusal of a nested dispatch's unit on `owner`'s state, stepped from `from`; `inside` when the thread runs a
@@ -215,6 +216,29 @@ impl RuntimeKernel {
         self.owner_pool().row_id(trait_name, row)
     }
 
+    /// Whether `trait_name`'s instance `row` is the program's side: a boot trait's every instance, and a row that is a
+    /// process of its own (EXEC-DIST-9).
+    pub(in crate::kernel) fn program_side(&self, trait_name: &str, row: &str) -> bool {
+        self.program_wide(trait_name) || self.a_scheduled_row(trait_name, row)
+    }
+
+    /// [`Self::program_side`] for a delivery whose row is not yet resolved from its key.
+    pub(in crate::kernel) fn program_side_trait(&self, trait_name: &str) -> bool {
+        self.program_wide(trait_name) || self.scheduled_rows(trait_name)
+    }
+
+    /// Whether `trait_name`'s rows are processes of their own that a route page shows: listed on a page, and on no
+    /// protocol endpoint.
+    pub(in crate::kernel) fn a_shown_row_trait(&self, trait_name: &str) -> bool {
+        let program = self.program();
+        self.scheduled_rows(trait_name) && program.page_listed_traits.contains(trait_name) && !program.server_endpoint_traits.contains(trait_name)
+    }
+
+    /// [`Self::a_shown_row_trait`] for one row of it.
+    pub(in crate::kernel) fn a_shown_row(&self, trait_name: &str, row: &str) -> bool {
+        self.a_scheduled_row(trait_name, row) && self.a_shown_row_trait(trait_name)
+    }
+
     /// The session whose record holds `trait_name`'s instance `row` for a step in `session`: none for a program-owned
     /// trait or a scheduled row, which are one instance for every session.
     pub(in crate::kernel) fn record_session<'s>(&self, trait_name: &str, row: &str, session: Option<&'s str>) -> Option<&'s str> {
@@ -223,10 +247,12 @@ impl RuntimeKernel {
         })
     }
 
-    /// A row trait on no scheduled row (`per` on a route page, `stepOwner row` outside an endpoint): no declaration
-    /// places it yet, so its record is still the stepping session's.
-    fn unplaced_row(&self, trait_name: &str) -> bool {
-        self.owner_class(trait_name) == OwnerClass::Row && !self.scheduled_rows(trait_name)
+    /// A row trait's instance that is no process of its own (`stepOwner row` with no `per`, a route page's singleton or
+    /// `[identity]` row, a browser's copy): its record is the stepping session's.
+    fn unplaced_row(&self, trait_name: &str, row: &str) -> bool {
+        self.owner_class(trait_name) == OwnerClass::Row
+            && !self.a_scheduled_row(trait_name, row)
+            && !(self.program().listeners.is_keyed(trait_name) && self.program().server_endpoint_traits.contains(trait_name))
     }
 
     /// Whether `trait_name`'s instance `row` is a scheduled row: a process of its own, whose record holds all it keeps.
@@ -241,7 +267,7 @@ impl RuntimeKernel {
         if self.records.holds(ProcessRef::StoreCall(row)) {
             return Some(read(ProcessRef::StoreCall(row)));
         }
-        let unplaced = self.unplaced_row(trait_name);
+        let unplaced = self.unplaced_row(trait_name, row);
         if self.a_scheduled_row(trait_name, row) || (unplaced && thread_session.is_none() && self.is_keyed_row(trait_name, row)) {
             return Some(read(ProcessRef::Row(&self.row_owner(trait_name), row)));
         }

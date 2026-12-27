@@ -12,7 +12,7 @@ fn emitted_dispatched(orbitals: Json) -> Option<bool> {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(schema).unwrap();
     let outcomes = crate::support::door::run(&k.program_turn(), "Source", None, "GO", Value::Null).unwrap();
@@ -110,7 +110,7 @@ fn quoted_emit(env: RuntimeEnvironment) -> (Vec<String>, Option<Json>) {
         { "from": "idle", "to": "loading", "event": "GO", "effects": [["emit", "LOADED", { "result": ["quote", body] }]] }
     ]))]))] }))
     .unwrap();
-    let k = RuntimeKernel::new(env, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    let k = RuntimeKernel::new(env, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
     k.register_schema(schema).unwrap();
     let outcomes = crate::support::door::run(&k.program_turn(), "Source", None, "GO", Value::Null).unwrap();
     let response = EventResponse::from_process_results(&outcomes, "Source", "GO");
@@ -138,7 +138,7 @@ fn g_orbital_core_290_an_emit_is_marked_external_only_when_its_trait_declares_it
     src["emits"] = json!([{ "event": "LOADED", "scope": "external" }, { "event": "ROWS_READ", "scope": "internal" }]);
     let schema: OrbitalSchema =
         from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [orbital("Src", json!([src]))] })).unwrap();
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
     k.register_schema(schema).unwrap();
     let outcomes = crate::support::door::run(&k.program_turn(), "Source", None, "GO", Value::Null).unwrap();
     let response = EventResponse::from_process_results(&outcomes, "Source", "GO");

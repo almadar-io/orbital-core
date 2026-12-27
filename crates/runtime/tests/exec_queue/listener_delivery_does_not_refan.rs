@@ -55,7 +55,7 @@ fn answered(trigger_is_listened_name: bool) -> (Option<f64>, bool) {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     kernel
         .register_schema(schema(trigger_is_listened_name))

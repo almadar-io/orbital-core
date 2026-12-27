@@ -177,7 +177,7 @@ fn control_an_absent_or_empty_applies_to_means_every_state() {
 #[test]
 fn a_mount_paints_every_seed_then_posts_one_mount_leg_for_the_server_backed_seeds() {
     let (_, server) = mount_kernel(false);
-    let port = ClientPort::new(mount_schema(), "port-test").unwrap();
+    let port = ClientPort::new(mount_schema(), "port-test", crate::support::SCHEDULER).unwrap();
     let input = port.post(ClientIn::Mount {
         route: None,
         crumb: None,

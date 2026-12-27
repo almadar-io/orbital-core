@@ -171,6 +171,13 @@ impl ListenerTable {
         self.listeners.get(trait_name).is_some_and(|ls| ls.iter().any(|l| l.key.is_some()))
     }
 
+    /// Whether a `$MOUNT` listen of `trait_name` that triggers `event` carries a `per` clause: it states the row a page
+    /// has open (EXEC-STEP-1a).
+    pub fn mounts_by_key(&self, trait_name: &str, event: &str) -> bool {
+        let mount = crate::effects::response::LifecycleEvent::Mount.as_str();
+        self.listeners.get(trait_name).is_some_and(|ls| ls.iter().any(|l| l.event_pattern == mount && l.triggers == event && l.key.is_some()))
+    }
+
     /// The trait names in first-registration order.
     pub fn order(&self) -> &[String] {
         &self.order

@@ -540,7 +540,7 @@ impl RuntimeKernel {
     }
 
     /// Whether some viewer may be refused a row of `entity`, or one it holds.
-    fn judges(&self, entity: &str) -> bool {
+    pub(super) fn judges(&self, entity: &str) -> bool {
         let program = self.program();
         let everyone = program.entity_policies.get(entity).is_none_or(|policies| {
             policies.read_server.is_none()
@@ -1155,7 +1155,7 @@ mod tests {
     }
 
     fn kernel() -> Arc<RuntimeKernel> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         kernel
             .build_program(|next, _| {
                 let policies = Arc::make_mut(&mut next.entity_policies);
@@ -1229,7 +1229,7 @@ mod tests {
 
     /// The fetched rows of a registered persistent `Note` as an anonymous client receives them.
     fn fetched_view(read: Option<bool>) -> Vec<Value> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         let mut entity = json!({ "name": "Note", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }] });
         if let Some(read) = read {
             entity["read_policy"] = json!(read);
@@ -1541,7 +1541,7 @@ mod tests {
 
     /// An atom alone: `TimeEntry` is only expected, and `before` is typed with `named`.
     fn atom_alone(named: &str) -> Result<Arc<RuntimeKernel>, KernelError> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         let schema = from_json_value(&json!({
             "name": "Alone", "typeContractVersion": 1,
             "orbitals": [{
@@ -1575,7 +1575,7 @@ mod tests {
 
     #[test]
     fn a_program_whose_alias_shares_an_entitys_name_registers_after_an_orbital_rename() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         let mut schema: orbital_core_base::schema::OrbitalSchema = from_json_value(&json!({
             "name": "Renamed", "typeContractVersion": 1,
             "orbitals": [{

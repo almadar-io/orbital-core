@@ -131,7 +131,7 @@ pub(crate) struct RunScratch {
     /// What an isolated step asked of the worklist, kept for `kernel/step`'s answer: its caller holds the worklist.
     pub(super) isolated_directives: RwLock<Vec<(String, bool)>>,
     /// The isolated step running now is a `kernel/guards` read: its arm selection answers and no effect runs.
-    pub(super) guards_only: RwLock<bool>,
+    pub(super) guards_only: core::sync::atomic::AtomicBool,
     /// Deliveries a viewer's dispatch made to a trait of an orbital whose every page is a protocol endpoint: taken into the
     /// run after each unit and stepped in the program session once the viewer's own work is done (EXEC-DIST-9).
     pub(super) program_inbox: RwLock<VecDeque<CascadeItem>>,
@@ -147,6 +147,8 @@ pub(crate) struct RunScratch {
     steps: std::sync::OnceLock<Arc<orbital_core_eval::evaluator::steps::StepMeter>>,
     /// The islands of the units the run enters, taken beside its meter; the contexts the run builds carry them.
     islands: std::sync::OnceLock<HeldIslands>,
+    /// Set for a called unit's run: where its render writes wait to travel with its reply.
+    pub(super) called: std::sync::OnceLock<Arc<orbital_core_base::sync::Mutex<super::dispatch_run::CalledOut>>>,
 }
 
 impl Drop for RunScratch {
@@ -186,7 +188,7 @@ mod tests {
 
     fn kernel() -> Arc<RuntimeKernel> {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
+        RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config())
     }
 
     #[test]

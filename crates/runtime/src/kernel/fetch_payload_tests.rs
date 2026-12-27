@@ -33,7 +33,7 @@ fn loaded(fetch: serde_json::Value) -> Option<Value> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         cache as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(schema).unwrap();
     let out = kernel.program_turn().dispatch("Loader", None, "GO", Value::Null).unwrap();

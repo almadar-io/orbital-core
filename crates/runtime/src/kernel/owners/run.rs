@@ -300,7 +300,7 @@ impl OwnerPool {
     }
 
     /// Put `run` on the run queue `home` names among this pool's scheduler's. A pool no scheduler thread serves runs it on
-    /// the calling thread, in the canonical order ([`super::scheduler::here`]).
+    /// the calling thread, in the canonical order ([`super::scheduler::driven`]).
     fn enqueue(self: &Arc<Self>, run: super::scheduler::Ready, home: usize) {
         if !self.threads() {
             let _ = home;
@@ -865,6 +865,36 @@ impl crate::kernel::Turn<'_> {
     /// The mailbox message this turn runs, when this kernel's pool is the one it belongs to.
     pub(crate) fn own_mailbox(&self) -> Option<&Arc<MailboxTurn>> {
         self.mailbox().filter(|mailbox| mailbox.pool == self.kernel().owners.id())
+    }
+
+    /// Whether this turn's process owns `owner`'s renders: that session's, or the program's. A turn of no message is its
+    /// caller's own.
+    pub(crate) fn owns_renders(&self, owner: &orbital_core_base::session_key::SessionKey) -> bool {
+        use orbital_core_base::session_key::SessionKey;
+        self.own_mailbox().is_none_or(|mailbox| match (&mailbox.process, owner) {
+            (ProcessId::Program, SessionKey::Program) => true,
+            (ProcessId::Session(session), SessionKey::Viewer(viewer)) => &**session == viewer.as_str(),
+            _ => false,
+        })
+    }
+
+    /// Hand `write`, a change to renders this turn's process does not own, to their owner, which makes it in its own
+    /// turn, in the order each sender posted. An ended session takes none.
+    pub(crate) fn post_render_write(&self, owner: &orbital_core_base::session_key::SessionKey, write: impl FnOnce(&crate::kernel::Turn<'_>, &orbital_core_base::session_key::SessionKey) + Send + 'static) {
+        use orbital_core_base::session_key::SessionKey;
+        let process = match owner {
+            SessionKey::Program => ProcessId::Program,
+            SessionKey::Viewer(viewer) => ProcessId::Session(Arc::clone(viewer.arc())),
+        };
+        let owner = owner.clone();
+        self.kernel().post_process_run(process, Box::new(move |turn| {
+            if let SessionKey::Viewer(viewer) = &owner {
+                if turn.kernel().session_ended(viewer.as_str()) {
+                    return;
+                }
+            }
+            write(turn, &owner);
+        }));
     }
 
     /// The works this turn is part of (EXEC-CONC-14): those of the mailbox message it runs, else those of the parked turn

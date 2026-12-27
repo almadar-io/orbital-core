@@ -156,13 +156,15 @@ impl RuntimeKernel {
     }
 
     /// What a call's reply gives the unit that popped the delivery: the sender's memory comes back with it.
-    fn called_reply(replied: Result<CalledReply, Fault>, memory: &mut DispatchMemory) -> (Result<UnitReply, UnitFailed>, Vec<String>) {
+    fn called_reply(replied: Result<CalledReply, Fault>, memory: &mut DispatchMemory) -> (Result<UnitReply, UnitFailed>, Vec<String>, RenderWrites) {
         match replied {
-            Ok(CalledReply { reply, memory: lent, removed }) => {
-                *memory = lent;
-                (reply, removed)
+            Ok(CalledReply { reply, memory: lent, removed, writes }) => {
+                if let Some(lent) = lent {
+                    *memory = lent;
+                }
+                (reply, removed, writes)
             }
-            Err(fault) => (Err(UnitFailed { fault, requeue: None }), Vec::new()),
+            Err(fault) => (Err(UnitFailed { fault, requeue: None }), Vec::new(), Vec::new()),
         }
     }
 
@@ -173,13 +175,15 @@ impl RuntimeKernel {
         let CalledUnit { unit, creates, chain_steps, chain_memory, queued, sender_row, context, token } = unit;
         let identity = context.identity().cloned().unwrap_or_else(|| turn.starting_identity(context.asker().or(context.session_held())));
         let (now, program, seam, host) = (context.now().unwrap_or_else(|| turn.stamp_now()), context.program_step(), context.seam(), context.host().cloned());
-        let replied: Arc<orbital_core_base::sync::Mutex<Option<CalledReply>>> = Arc::default();
+        let replied: Arc<orbital_core_base::sync::Mutex<CalledOut>> = Arc::default();
         let UnitStep { item, row, keyed, queued_row, view, at_cap, delivered, room } = unit;
         // The unit is its caller's work: its run is built inside the caller's operation.
         let entered = context.op().map(|op| turn.enter_op(op));
         let mut run = turn.run_of(Vec::new());
         drop(entered);
         run.root_in(context.as_run(true, identity));
+        // The run's scratch is its own and new: nothing set it before.
+        let _ = run.run_scratch().called.set(Arc::clone(&replied));
         run.locale = context.locale().cloned();
         message.hop_unit(&run, &item);
         let span = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "called", trait_name = %item.trait_name, event = %item.event, row = %row);
@@ -335,7 +339,7 @@ impl crate::kernel::Turn<'_> {
                 Some(plan) => {
                     // EXEC-DIST-9: a committed step of a boot-only trait taken from a viewer's session steps its one
                     // program-wide instance, as a native delivery to it does.
-                    let placed = *isolated && !*program && context.session().is_some() && self.kernel().program_wide(&plan.trait_name);
+                    let placed = *isolated && !*program && context.session().is_some() && self.kernel().program_side(&plan.trait_name, plan.entity_id.as_deref().unwrap_or(crate::process_result::RUNTIME_SINGLETON));
                     let traced = plan.tick.is_none() && self.kernel().settings.trace_switch.wanted();
                     let step_seed = traced.then(|| (plan.trait_name.clone(), plan.entity_id.clone()));
                     // A tick firing's hop is written by the process that steps it, once, at its first row.
@@ -812,7 +816,7 @@ impl crate::kernel::Turn<'_> {
                     *heard = true;
                     self.note_step(scope, memory.delivered(), own.iter().chain(fanned.iter()));
                     if contained.is_some_and(|step| step.guards_only) {
-                        *self.scratch().guards_only.write() = true;
+                        self.scratch().guards_only.store(true, core::sync::atomic::Ordering::Relaxed);
                     }
                     let ran = match tick {
                         Some(tick) => {
@@ -831,7 +835,7 @@ impl crate::kernel::Turn<'_> {
                         ),
                     };
                     if contained.is_some_and(|step| step.guards_only) {
-                        *self.scratch().guards_only.write() = false;
+                        self.scratch().guards_only.store(false, core::sync::atomic::Ordering::Relaxed);
                     }
                     let mut result = match ran {
                         Ok(r) => Some(r),
@@ -892,6 +896,7 @@ impl crate::kernel::Turn<'_> {
                         if contained.is_none() {
                             self.note_stepped(scope, &result);
                         }
+                        self.tell_row_watchers(scope, event_name, payload, &result);
                         outcomes.push((scope.clone(), if contained.is_some() { result } else { result.released() }));
                     }
                     let quiet = (tick.is_none() && !*isolated && self.kernel().is_keyed_row(scope, eid)).then_some((scope.as_str(), eid.as_str()));
@@ -915,8 +920,9 @@ impl crate::kernel::Turn<'_> {
                         calling.call = Some(pending);
                         return Err(Fault::Suspended);
                     }
-                    let (mut reply, removed) = RuntimeKernel::called_reply(pending.landed(), memory);
+                    let (mut reply, removed, writes) = RuntimeKernel::called_reply(pending.landed(), memory);
                     self.tell_removed_rows(removed);
+                    self.send_render_writes(writes);
                     let mut rest = std::mem::replace(&mut calling.rest, Stage::MakeRows);
                     if let Stage::Scopes { own, fanned, drops, directives, .. } = &mut rest {
                         // The directives order the whole seed's queue, not the callee's share of it.
@@ -1036,6 +1042,7 @@ impl crate::kernel::Turn<'_> {
             ));
         }
         if let Some(result) = result {
+            self.tell_row_watchers(&child, &item.event, &item.payload, &result);
             outcomes.push((child, result.released()));
         }
         Ok(())
@@ -1072,8 +1079,9 @@ impl crate::kernel::Turn<'_> {
                 cascade.called = Some(pending);
                 return Err(Fault::Suspended);
             }
-            let (reply, removed) = RuntimeKernel::called_reply((*pending).landed(), memory);
+            let (reply, removed, writes) = RuntimeKernel::called_reply((*pending).landed(), memory);
             self.tell_removed_rows(removed);
+            self.send_render_writes(writes);
             return self.apply_unit(eid, cascade, memory, outcomes, reply);
         }
         if let Some(drop) = cascade.drops.front() {
@@ -1652,6 +1660,14 @@ impl crate::kernel::Turn<'_> {
                 Ok(true) => {}
             }
         }
+        // EXEC-STEP-1a: a `$MOUNT .. per` delivery its `when` let through names the row this viewer's page has open.
+        let from_mount = matches!(&*item.delivery, orbital_core_base::value::Value::Object(record)
+            if record.get("event").and_then(|event| event.as_str()) == Some(crate::effects::response::LifecycleEvent::Mount.as_str()));
+        if from_mount && self.kernel().program().listeners.mounts_by_key(&item.trait_name, &item.event) {
+            if let Some(viewer) = self.asking_session() {
+                self.kernel().note_open(&viewer, &item.trait_name, &row);
+            }
+        }
         if let Some(cap) = at_cap {
             let cut = crate::process_result::CascadeCut {
                 cap,
@@ -1755,6 +1771,7 @@ impl crate::kernel::Turn<'_> {
         }
         if let Some(result) = &result {
             self.note_stepped(&trait_name, result);
+            self.tell_row_watchers(&trait_name, &event, &payload, result);
         }
         let memory = result.is_some().then_some((delivery, view));
         Ok(UnitReply::Stepped(Box::new(SteppedUnit {
@@ -2088,12 +2105,50 @@ impl CalledUnit {
     }
 }
 
+/// Render writes of processes that do not own them, each with the owner, in the order they were made.
+type RenderWrites = Vec<(orbital_core_base::session_key::SessionKey, crate::render_store::RenderWrite)>;
+
+/// A called unit's answer in the making: the render writes its run has made so far, then its reply.
+#[derive(Default)]
+pub(crate) struct CalledOut {
+    pub(crate) reply: Option<CalledReply>,
+    pub(crate) writes: RenderWrites,
+}
+
 /// What a called unit did, and the sender's memory, which went with it.
 pub(crate) struct CalledReply {
     reply: Result<UnitReply, UnitFailed>,
-    memory: DispatchMemory,
+    /// `None` for a run that ended in a kernel error: the memory went with it.
+    memory: Option<DispatchMemory>,
     /// The frames of the rows the callee dropped, for the caller's session to tell its client (EXEC-DIST-7).
     removed: Vec<String>,
+    writes: RenderWrites,
+}
+
+impl CalledOut {
+    /// What the call is answered with once the run has ended, `failed` when it ended in a kernel error. The render
+    /// writes the run made go with either.
+    pub(crate) fn answer(&mut self, failed: Option<KernelError>) -> Result<CalledReply, KernelError> {
+        let mut writes = std::mem::take(&mut self.writes);
+        let error = match (failed, self.reply.take()) {
+            (None, Some(mut reply)) => {
+                reply.writes.append(&mut writes);
+                return Ok(reply);
+            }
+            (None, None) => KernelError::Internal("the called unit ended without a reply".to_string()),
+            (Some(error), reply) => {
+                if let Some(mut reply) = reply {
+                    reply.writes.append(&mut writes);
+                    writes = reply.writes;
+                }
+                error
+            }
+        };
+        if writes.is_empty() {
+            return Err(error);
+        }
+        Ok(CalledReply { reply: Err(UnitFailed { fault: Fault::Kernel(error), requeue: None }), memory: None, removed: Vec::new(), writes })
+    }
 }
 
 /// A called unit in its callee's run: stepped once, its replay included, its reply kept until the run has ended.
@@ -2119,13 +2174,15 @@ pub(super) struct CalledStage {
     then: Option<CascadeItem>,
     /// The row's `ROW_INIT` reply, kept while the delivery steps.
     init: Option<Box<Result<UnitReply, UnitFailed>>>,
-    replied: Arc<orbital_core_base::sync::Mutex<Option<CalledReply>>>,
+    replied: Arc<orbital_core_base::sync::Mutex<CalledOut>>,
     seam: bool,
 }
 
 impl CalledStage {
     fn reply(&mut self, reply: Result<UnitReply, UnitFailed>, removed: Vec<String>) {
-        *self.replied.lock() = Some(CalledReply { reply, memory: self.chain_memory.lend(), removed });
+        let mut out = self.replied.lock();
+        let writes = std::mem::take(&mut out.writes);
+        out.reply = Some(CalledReply { reply, memory: Some(self.chain_memory.lend()), removed, writes });
     }
 }
 
@@ -2165,7 +2222,7 @@ mod awaiting_sidecar_tests {
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "seen" }], "transitions": [
                     { "from": "idle", "to": "seen", "event": "GO" }] } }] }] }))
         .unwrap();
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         kernel.register_schema(schema).unwrap();
         kernel
     }
@@ -2222,7 +2279,7 @@ mod fold_call_tests {
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(crate::os_host::OsHandles::default());
         let native = Arc::new(crate::native_host::NativeHost::new(

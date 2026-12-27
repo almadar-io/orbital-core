@@ -330,7 +330,9 @@ impl crate::kernel::Turn<'_> {
         if let Some(crumb) = crumb.filter(|c| !c.is_empty()) {
             payload.insert("crumb".into(), Value::string(crumb));
         }
-        Ok(Some((page, Value::object(payload))))
+        // The route's params join the announcement; an announcement field of the same name wins.
+        let announced = RuntimeKernel::merge_route_params(self.kernel().route_mount_payload(route), Value::object(payload));
+        Ok(Some((page, announced)))
     }
 
     /// What mounts when a client opens `route_path`: the traits of the route pages its most specific

@@ -186,7 +186,7 @@ fn job_kernel() -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     .unwrap();
     let config = KernelConfig {
         service_handler: Some(std::sync::Arc::new(HostAnswered) as std::sync::Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
-        ..Default::default()
+        ..crate::support::config()
     };
     TestKernel::server().config(config).register(schema)
 }

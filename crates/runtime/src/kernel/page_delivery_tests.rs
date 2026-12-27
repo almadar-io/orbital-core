@@ -77,7 +77,7 @@ fn browser_kernel() -> Arc<RuntimeKernel> {
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
         KernelConfig {
             environment: RuntimeEnvironment::Client,
-            ..KernelConfig::default()
+            ..KernelConfig::new(crate::support::SCHEDULER)
         },
     );
     kernel.register_schema(program()).unwrap();
@@ -178,7 +178,7 @@ fn server_kernel() -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(program()).unwrap();
     kernel

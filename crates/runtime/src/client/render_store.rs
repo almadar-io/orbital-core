@@ -219,6 +219,71 @@ pub(crate) type Process = SessionKey;
 /// One `render-ui` of a transition: `(slot, unresolved source, resolved content, the scope it resolved under)`.
 pub(crate) type Painted = (String, Value, Value, Option<orbital_core_eval::evaluator::context::LocalScope>);
 
+/// When a paint was made: its place among the paints and drops, and how far the row writes were then. `at` is 0 until some paint has been sent to its owner, and nothing is marked before that.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Made {
+    pub(crate) at: u64,
+    rows: u64,
+}
+
+/// A change to a process's renders, carried to it from a process that does not own them.
+pub(crate) enum RenderWrite {
+    Paint { trait_name: String, entity_id: String, renders: Vec<Painted>, flushed: Box<BindingContext>, judged_for: Option<Value>, made: Made },
+    Host { trait_name: String, slot: String, content: Option<Value>, at: u64 },
+    Forget { traits: Vec<String>, at: u64 },
+    Clear { at: u64 },
+}
+
+/// The bindings a kept render repaints under: the ledger of the step that painted it has ended.
+pub(crate) fn kept_context(flushed: &BindingContext) -> BindingContext {
+    let mut kept = flushed.clone();
+    kept.set_step_role(orbital_core_eval::evaluator::context::StepRole { ledger: None, ..flushed.step_role().clone() });
+    kept.clear_step_meter();
+    kept.clear_islands();
+    kept
+}
+
+/// When a process last dropped or replaced what it shows, so an older paint arriving later does not bring it back.
+#[derive(Debug, Default)]
+struct Marks {
+    cleared: u64,
+    traits: BTreeMap<String, TraitMarks>,
+}
+
+#[derive(Debug, Default)]
+struct TraitMarks {
+    forgotten: u64,
+    /// By `(slot, held-under id)`; the host's paint of a slot is under no id.
+    slots: BTreeMap<(String, String), u64>,
+}
+
+impl Marks {
+    fn takes(&self, trait_name: &str, slot: &str, held_under: &str, at: u64) -> bool {
+        if at < self.cleared {
+            return false;
+        }
+        let Some(marks) = self.traits.get(trait_name) else { return true };
+        let newer = |held_under: &str| marks.slots.get(&(slot.to_string(), held_under.to_string())).is_some_and(|mark| at < *mark);
+        at >= marks.forgotten && !newer(held_under) && !newer("")
+    }
+
+    fn takes_host(&self, trait_name: &str, slot: &str, at: u64) -> bool {
+        at >= self.cleared
+            && self.traits.get(trait_name).is_none_or(|marks| {
+                at >= marks.forgotten && marks.slots.iter().all(|((marked, _), mark)| marked != slot || at >= *mark)
+            })
+    }
+
+    /// Whether what `slot` holds under `held_under` was made after `at`.
+    fn newer(&self, trait_name: &str, slot: &str, held_under: &str, at: u64) -> bool {
+        self.traits.get(trait_name).and_then(|marks| marks.slots.get(&(slot.to_string(), held_under.to_string()))).is_some_and(|mark| *mark > at)
+    }
+
+    fn note(&mut self, trait_name: &str, slot: &str, held_under: &str, at: u64) {
+        self.traits.entry(trait_name.to_string()).or_default().slots.insert((slot.to_string(), held_under.to_string()), at);
+    }
+}
+
 /// The process an id renders are held under belongs to; `None` for a reserved id, which holds nothing.
 pub(crate) fn owner_of(held_under: &str) -> Option<Process> {
     SessionKey::of(split_held_key(held_under).1).ok()
@@ -247,11 +312,38 @@ pub(crate) struct SharedRenders {
     rows: orbital_core_base::sync::RwLock<BTreeMap<String, u64>>,
     /// The count of the last write, stored under `rows`' write lock.
     rows_version: std::sync::atomic::AtomicU64,
+    /// Numbers the paints and drops sent between processes, so their owner can order them.
+    order: std::sync::atomic::AtomicU64,
+    /// Whether any render write was ever sent to its owner.
+    sent: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     scans: std::sync::atomic::AtomicUsize,
 }
 
 impl SharedRenders {
+    /// The mark of a change a process makes to its own renders.
+    pub(crate) fn made_here(&self) -> Made {
+        let at = match self.sent.load(std::sync::atomic::Ordering::SeqCst) {
+            true => self.order.load(std::sync::atomic::Ordering::SeqCst) + 1,
+            false => 0,
+        };
+        Made { at, rows: self.rows_version.load(std::sync::atomic::Ordering::SeqCst) }
+    }
+
+    /// The mark of a change about to be sent to its owner.
+    pub(crate) fn made_to_send(&self) -> Made {
+        self.sent.store(true, std::sync::atomic::Ordering::SeqCst);
+        let at = self.order.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        Made { at, rows: self.rows_version.load(std::sync::atomic::Ordering::SeqCst) }
+    }
+
+    fn written_since(&self, seen: u64) -> BTreeSet<String> {
+        if self.rows_version.load(std::sync::atomic::Ordering::SeqCst) == seen {
+            return BTreeSet::new();
+        }
+        self.rows.read().iter().filter(|(_, at)| **at > seen).map(|(entity_type, _)| entity_type.clone()).collect()
+    }
+
     /// A kernel write to each of `entity_types`.
     pub(crate) fn note_rows_changed(&self, entity_types: &BTreeSet<String>) {
         let mut rows = self.rows.write();
@@ -320,6 +412,7 @@ pub(crate) struct ProcessRenders {
     missed: Option<BTreeSet<String>>,
     /// The count of the last kernel row write this process heard.
     heard: u64,
+    marks: Option<Box<Marks>>,
 }
 
 impl ProcessRenders {
@@ -416,21 +509,22 @@ impl ProcessRenders {
     /// `(slot, unresolved source, resolved content)`; `flushed` is the context they resolved
     /// against. A null source clears its slot, as it does on the host.
     /// `judged_for`: the viewer whose reads the rows drawn were cut to, when they were.
-    pub(crate) fn record(&mut self, shared: &SharedRenders, trait_name: &str, entity_id: &str, renders: Vec<Painted>, flushed: &BindingContext, judged_for: Option<&Value>) {
+    pub(crate) fn record(&mut self, shared: &SharedRenders, instance: (&str, &str), renders: Vec<Painted>, flushed: &BindingContext, judged_for: Option<&Value>, made: Made) {
         if renders.is_empty() {
             return;
         }
         self.hear(shared);
-        // A kept render repaints in later steps: the ledger of the step that painted it has ended.
-        let flushed = {
-            let mut kept = flushed.clone();
-            kept.set_step_role(orbital_core_eval::evaluator::context::StepRole { ledger: None, ..flushed.step_role().clone() });
-            kept.clear_step_meter();
-            kept.clear_islands();
-            Arc::new(kept)
-        };
+        let (trait_name, entity_id) = instance;
+        let flushed = Arc::new(kept_context(flushed));
         let instance = (trait_name.to_string(), entity_id.to_string());
+        let written = shared.written_since(made.rows);
         for (slot, source, resolved, scope) in renders {
+            if self.marks.as_ref().is_some_and(|marks| !marks.takes(trait_name, &slot, entity_id, made.at)) {
+                continue;
+            }
+            if made.at > 0 {
+                self.marks.get_or_insert_with(Box::default).note(trait_name, &slot, entity_id, made.at);
+            }
             let source = share_source_with_previous(Some(&*self), shared, trait_name, entity_id, &slot, source);
             self.host_paints.remove(&(trait_name.to_string(), slot.clone()));
             let slots = self.instances.entry(instance.clone()).or_default();
@@ -456,6 +550,7 @@ impl ProcessRenders {
                 _ => entity_reads(shared, &source, &flushed, 0),
             };
             let (row_sets, guest_view) = kept.unwrap_or_else(|| (row_sets_in(&resolved), holds_guest_view(&resolved)));
+            let rows_dirty = row_sets.iter().any(|r| written.contains(&r.entity_type));
             slots.push(RenderedSlot {
                 slot,
                 reads,
@@ -465,12 +560,16 @@ impl ProcessRenders {
                 row_sets,
                 guest_view,
                 resolved,
-                rows_dirty: false,
+                rows_dirty,
                 judged_for: judged_for.cloned(),
             });
         }
         if self.instances.get(&instance).is_some_and(Vec::is_empty) {
             self.instances.remove(&instance);
+        }
+        // Rows written after the paint was made: `hear` marked only the instances that were already here.
+        if !written.is_empty() && self.instances.contains_key(&instance) {
+            self.rows_written.entry(entity_id.to_string()).or_default().extend(written);
         }
         self.refresh_guest_views(trait_name);
     }
@@ -560,7 +659,13 @@ impl ProcessRenders {
     /// The host painted `content` on `slot` of `trait_name` from a server leg: it replaces whatever the kernel last
     /// rendered there (that older source must not repaint over it) and is what the slot shows. A null content
     /// clears the slot.
-    pub(crate) fn host_painted(&mut self, trait_name: &str, slot: &str, content: Option<&Value>) {
+    pub(crate) fn host_painted(&mut self, trait_name: &str, slot: &str, content: Option<&Value>, at: u64) {
+        if self.marks.as_ref().is_some_and(|marks| !marks.takes_host(trait_name, slot, at)) {
+            return;
+        }
+        if at > 0 {
+            self.marks.get_or_insert_with(Box::default).note(trait_name, slot, "", at);
+        }
         self.forget_slot(trait_name, slot);
         let key = (trait_name.to_string(), slot.to_string());
         match content.filter(|c| !c.is_null()) {
@@ -584,12 +689,53 @@ impl ProcessRenders {
         self.maps.retain(|((t, _), s), _| !(t == trait_name && s == slot));
     }
 
-    pub(crate) fn forget_traits<'a>(&mut self, traits: impl IntoIterator<Item = &'a str>) {
+    /// What this process shows that was made up to `at` is dropped; what was made after it stays, and so do the marks.
+    pub(crate) fn clear(&mut self, at: u64) {
+        if at > 0 {
+            let marks = self.marks.get_or_insert_with(Box::default);
+            marks.cleared = marks.cleared.max(at);
+        }
+        let marks = self.marks.as_deref();
+        let newer = |trait_name: &str, slot: &str, held_under: &str| marks.is_some_and(|marks| marks.newer(trait_name, slot, held_under, at));
+        for ((trait_name, held_under), slots) in &mut self.instances {
+            slots.retain(|s| newer(trait_name, &s.slot, held_under));
+        }
+        self.instances.retain(|_, slots| !slots.is_empty());
+        self.host_paints.retain(|(trait_name, slot), _| newer(trait_name, slot, ""));
+        self.maps.retain(|((trait_name, held_under), slot), _| newer(trait_name, slot, held_under));
+        if self.instances.is_empty() && self.host_paints.is_empty() {
+            let marks = self.marks.take();
+            *self = ProcessRenders { marks, ..ProcessRenders::default() };
+            return;
+        }
+        for trait_name in std::mem::take(&mut self.guest_view_traits) {
+            self.refresh_guest_views(&trait_name);
+        }
+    }
+
+    pub(crate) fn forget_traits<'a>(&mut self, traits: impl IntoIterator<Item = &'a str>, at: u64) {
         let gone: Vec<&str> = traits.into_iter().collect();
-        self.instances.retain(|(t, _), _| !gone.contains(&t.as_str()));
-        self.host_paints.retain(|(t, _), _| !gone.contains(&t.as_str()));
-        self.guest_view_traits.retain(|t| !gone.contains(&t.as_str()));
-        self.maps.retain(|((t, _), _), _| !gone.contains(&t.as_str()));
+        if at > 0 {
+            let marks = self.marks.get_or_insert_with(Box::default);
+            for trait_name in &gone {
+                let marks = marks.traits.entry((*trait_name).to_string()).or_default();
+                marks.forgotten = marks.forgotten.max(at);
+                marks.slots.retain(|_, mark| *mark > at);
+            }
+        }
+        let marks = self.marks.as_deref();
+        let newer = |trait_name: &str, slot: &str, held_under: &str| marks.is_some_and(|marks| marks.newer(trait_name, slot, held_under, at));
+        for ((trait_name, held_under), slots) in &mut self.instances {
+            if gone.contains(&trait_name.as_str()) {
+                slots.retain(|s| newer(trait_name, &s.slot, held_under));
+            }
+        }
+        self.instances.retain(|_, slots| !slots.is_empty());
+        self.host_paints.retain(|(t, slot), _| !gone.contains(&t.as_str()) || newer(t, slot, ""));
+        self.maps.retain(|((t, held_under), slot), _| !gone.contains(&t.as_str()) || newer(t, slot, held_under));
+        for trait_name in gone {
+            self.refresh_guest_views(trait_name);
+        }
     }
 
     /// Takes the instances and map memos out for a repaint that runs outside the record's lock; writes to rows
@@ -960,11 +1106,11 @@ mod tests {
 
     impl RenderStore {
         fn record(&mut self, _: &Process, trait_name: &str, entity_id: &str, renders: Vec<Painted>, flushed: &BindingContext) {
-            self.part.record(&self.shared, trait_name, entity_id, renders, flushed, None);
+            self.part.record(&self.shared, (trait_name, entity_id), renders, flushed, None, self.shared.made_here());
         }
 
         fn forget_traits<'a>(&mut self, _: &Process, traits: impl IntoIterator<Item = &'a str>) {
-            self.part.forget_traits(traits);
+            self.part.forget_traits(traits, self.shared.made_here().at);
         }
 
         fn map_memo(&mut self, trait_name: &str, entity_id: &str, slot: &str) -> SharedMapMemo {

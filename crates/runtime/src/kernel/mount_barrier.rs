@@ -331,7 +331,7 @@ mod tests {
         let lineage = Arc::new(MountLineage::default());
         let ticket = lineage.ticket();
         let waiting = Arc::clone(&lineage);
-        let waiter = std::thread::spawn(move || super::super::RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::config::KernelConfig::default()).await_lineage(&waiting, Until::Settled).expect("no recording is followed"));
+        let waiter = std::thread::spawn(move || super::super::RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::support::config()).await_lineage(&waiting, Until::Settled).expect("no recording is followed"));
         while lineage.watching() == 0 {
             std::thread::yield_now();
         }
@@ -357,7 +357,7 @@ mod tests {
     // The slot's owner posts its follow-up, so closing the last ticket runs none of it.
     #[test]
     fn the_last_ticket_dropping_thread_runs_no_follow_up_work() {
-        let kernel = crate::kernel::RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::config::KernelConfig::default());
+        let kernel = crate::kernel::RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::support::config());
         let lineage = Arc::new(MountLineage::default());
         let ticket = lineage.ticket();
         let ran = Arc::new(AtomicUsize::new(0));
@@ -378,7 +378,7 @@ mod tests {
     // Control: open tickets beyond the held completions keep the waiter through every notify.
     #[test]
     fn a_settled_posts_work_runs_on_the_posters_operation() {
-        let kernel = crate::kernel::RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::config::KernelConfig::default());
+        let kernel = crate::kernel::RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::support::config());
         let lineage = Arc::new(MountLineage::default());
         let op = kernel.mint_op();
         let seen = Arc::new(Mutex::new(None));

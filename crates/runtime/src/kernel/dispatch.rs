@@ -487,7 +487,7 @@ impl crate::kernel::Turn<'_> {
             entry.0 += 1;
             entry.1 += spent;
         }
-        if hop_began.is_some() && !*self.scratch().guards_only.read() {
+        if hop_began.is_some() && !self.scratch().guards_only.load(core::sync::atomic::Ordering::Relaxed) {
             self.step_hop(trait_name, entity_id, event_name, &stepped, hop_began, self.hop_clock());
         }
         let mut result = stepped?;
@@ -576,7 +576,7 @@ impl crate::kernel::Turn<'_> {
         );
         tracing::trace!(trait_name = %trait_name, event = %event_name, payload = ?payload, "event payload");
 
-        self.kernel().ensure_trait_loaded(trait_name)?;
+        self.load_trait(trait_name)?;
         self.settle_deferred_asks(trait_name, entity_id, event_name, &payload);
         let trait_def = self
             .kernel().program().trait_definitions
@@ -683,7 +683,7 @@ impl crate::kernel::Turn<'_> {
             .map_err(|e| KernelError::Internal(e.to_string()))?;
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("guard-end");
-        if *self.scratch().guards_only.read() {
+        if self.scratch().guards_only.load(core::sync::atomic::Ordering::Relaxed) {
             drop(unit_steps);
             return Ok(ProcessEventResult {
                 ran_as: self.run_viewer(),
@@ -713,6 +713,7 @@ impl crate::kernel::Turn<'_> {
                 failure: None,
                 written: SharedEntity::null(),
                 callsite_payload: None,
+                drew: None,
             });
         }
         let mut step = 0;
@@ -831,6 +832,8 @@ impl crate::kernel::Turn<'_> {
                 "Event processed successfully"
             );
 
+            let drew = (!sources.is_empty() && self.kernel().a_shown_row(trait_name, entity_id))
+                .then(|| Box::new(super::drawing::Drawing::redraws(drawing.as_deref(), &sources)));
             self.record_renders(trait_name, entity_id, sources, &mut effect_results, shown, drawing.as_deref());
 
             Ok(ProcessEventResult {
@@ -864,7 +867,8 @@ impl crate::kernel::Turn<'_> {
                 emit_source: self.kernel().emit_source_on(trait_name, entity_id),
                 failure,
                 written,
-                callsite_payload: capture.map(|composed| drawing.as_ref().and_then(|drawing| drawing.composed_payload()).cloned().unwrap_or(composed.payload)),
+                drew,
+                callsite_payload: capture.map(|composed| Box::new(drawing.as_ref().and_then(|drawing| drawing.composed_payload()).cloned().unwrap_or(composed.payload))),
             })
         } else {
             debug!(
@@ -967,6 +971,7 @@ impl crate::kernel::Turn<'_> {
                 failure: None,
                 written: SharedEntity::null(),
                 callsite_payload: None,
+                drew: None,
             })
         }
     }
@@ -1057,7 +1062,7 @@ mod step_site_tests {
     // P-086 R5: an event's declared payload field is shaped once per registered program, not on every check.
     #[test]
     fn a_declared_payload_fields_shape_is_built_once_per_program() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
         let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
             "name": "App", "typeContractVersion": 1, "orbitals": [{
                 "name": "Main",
@@ -1087,7 +1092,7 @@ mod step_site_tests {
 
     #[test]
     fn a_nested_in_place_step_leaves_the_outer_steps_site_intact() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
         let turn = kernel.program_turn();
         let ctx = BindingContext::new();
         let outer = StepSite::enter(&turn, &ctx, "Outer", "o-1", false);
@@ -1102,7 +1107,7 @@ mod step_site_tests {
 
     #[test]
     fn a_ticks_site_names_its_trait_and_leaves_the_runs_frame_as_it_was() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
         let turn = kernel.program_turn();
         let ctx = BindingContext::new();
         *turn.scratch().step_frame.write() = Some("held".to_string());

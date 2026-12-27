@@ -53,7 +53,7 @@ fn register_allocs(uses: usize, bound: bool) -> usize {
     let schema = schema(uses, bound);
     alloc_meter::set_metering(true);
     let before = alloc_meter::totals().allocs;
-    let kernel = EmbeddedKernel::new(schema, "bench").unwrap();
+    let kernel = EmbeddedKernel::new(schema, "bench", orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
     let allocs = alloc_meter::totals().allocs - before;
     drop(kernel);
     allocs

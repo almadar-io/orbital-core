@@ -1107,7 +1107,7 @@ mod clock_tests {
     use orbital_core_base::effect_types::RuntimeEnvironment;
 
     fn registered(ticks: serde_json::Value) -> Arc<RuntimeKernel> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::config::KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::support::config());
         let program = serde_json::json!({ "name": "clock", "typeContractVersion": 1, "orbitals": [{
             "name": "Clock",
             "entity": { "name": "Beat", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
@@ -1549,7 +1549,7 @@ mod clock_tests {
                 1_000.0
             })
         };
-        let config = crate::config::KernelConfig { clock: Some(clock), ..Default::default() };
+        let config = crate::config::KernelConfig { clock: Some(clock), ..crate::support::config() };
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), config);
         let program = serde_json::json!({ "name": "clock", "typeContractVersion": 1, "orbitals": [{
             "name": "Clock",
@@ -1644,7 +1644,7 @@ mod clock_tests {
             let kernel = RuntimeKernel::new(
                 RuntimeEnvironment::Server,
                 Arc::new(InMemoryEntityCache::new()),
-                crate::config::KernelConfig { clock: Some(Arc::new(|| 1_800_000_000_000.0)), ..crate::config::KernelConfig::default() },
+                crate::config::KernelConfig { clock: Some(Arc::new(|| 1_800_000_000_000.0)), ..crate::support::config() },
             );
             let program = serde_json::json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
                 "name": "Main",
@@ -1822,7 +1822,7 @@ mod clock_tests {
             "entity": { "name": "Beat", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": traits.iter().map(|t| serde_json::json!({ "ref": t["name"] })).collect::<Vec<_>>() }],
             "traits": traits }] });
-        let server = crate::embed::EmbeddedServer::new(orbital_core_base::json_value::from_json_value(&program).unwrap()).unwrap();
+        let server = crate::embed::EmbeddedServer::new(orbital_core_base::json_value::from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
         assert_eq!(server.next_wake_in_ms(0), None, "every ticker is idle");
         server
     }

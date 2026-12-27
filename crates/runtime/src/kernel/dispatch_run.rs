@@ -568,7 +568,7 @@ mod entry;
 pub(crate) use entry::{unwinding, DispatchPeak};
 mod drive;
 mod units;
-pub(crate) use units::{CalledReply, CalledUnit};
+pub(crate) use units::{CalledOut, CalledReply, CalledUnit};
 
 #[cfg(test)]
 mod keyed_asker_tests;

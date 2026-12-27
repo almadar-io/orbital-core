@@ -339,7 +339,7 @@ fn held_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     .unwrap();
     let config = orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
-        ..Default::default()
+        ..crate::support::config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -703,7 +703,7 @@ fn asking_kernel(keyed: bool) -> Asking {
     .unwrap();
     let config = orbital_core_runtime::config::KernelConfig {
         substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>),
-        ..Default::default()
+        ..crate::support::config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -823,7 +823,7 @@ fn asking_service_kernel() -> (Asking, std::sync::mpsc::Receiver<()>, std::sync:
     .unwrap();
     let config = orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
-        ..Default::default()
+        ..crate::support::config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -947,7 +947,7 @@ fn live_kernel_over(
     .unwrap();
     let config = orbital_core_runtime::config::KernelConfig {
         substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>),
-        ..Default::default()
+        ..crate::support::config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -1155,7 +1155,7 @@ fn reading_kernel() -> Reading {
     .unwrap();
     let config = orbital_core_runtime::config::KernelConfig {
         substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>),
-        ..Default::default()
+        ..crate::support::config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -1236,7 +1236,7 @@ fn a_keyed_call_the_host_refuses_at_once_takes_its_failure_route() {
     .unwrap();
     let config = orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
-        ..Default::default()
+        ..crate::support::config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -1266,7 +1266,7 @@ fn a_keyed_call_on_a_kernel_with_no_service_answerer_takes_its_failure_route() {
         }]
     })))
     .unwrap();
-    let config = orbital_core_runtime::config::KernelConfig::default();
+    let config = crate::support::config();
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(schema).unwrap();

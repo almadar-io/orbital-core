@@ -1,46 +1,20 @@
-//! The calling-thread scheduler (EXEC-CONC-2): a pool no scheduler thread serves runs its processes' mailboxes on the
+//! The driven lane of the scheduler (EXEC-CONC-2): a pool no scheduler thread serves runs its processes' mailboxes on the
 //! threads that send to them, one turn at a time, in the canonical order ([`super::pick::pick`]): a call before any other
 //! message of its callee, the caller's resume right after the reply, other messages in arrival order. It never blocks on
 //! nothing: a caller that waits on a reply runs what is runnable until the reply lands, and when nothing is runnable the
 //! wait is a self-wait and is refused.
 //!
-//! There is one [`HereQueue`] and one run queue per program kernel (owner 2026-12-02): the program's here-runner owns it
+//! There is one [`DrivenLane`] and one run queue per program kernel (owner 2026-12-02): the program's here-runner owns it
 //! and the program's owner kernels share it, as does a guest it opens (EXEC-CONC-7), whose processes are told apart by pool. A send only enqueues; a
 //! thread that waits on a reply runs runnable turns until it lands. A process is the token (owner 2026-12-05): its
 //! runnable leaves the queue while its turn runs, so no process runs on two threads at once, and two threads waiting on
 //! two processes run them side by side.
 
 use super::pick::{Queued, RunQueue};
-use super::{HostHook, Ready, TurnEnd};
+use super::slot::{rank_again, Inbox};
+use super::{in_turn, HostHook, Ready, TurnEnd, TurnMark};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread::ThreadId;
-
-std::thread_local! {
-    /// How many turns this thread is inside: the scheduler's bookkeeping about the thread, no state of any process.
-    static IN_TURN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Marks the calling thread as running a turn, of whatever queue or scheduler thread, until dropped.
-#[must_use = "the thread is in a turn only while the mark is held"]
-pub(crate) struct TurnMark(());
-
-impl TurnMark {
-    pub(crate) fn enter() -> Self {
-        IN_TURN.with(|turns| turns.set(turns.get() + 1));
-        TurnMark(())
-    }
-}
-
-impl Drop for TurnMark {
-    fn drop(&mut self) {
-        IN_TURN.with(|turns| turns.set(turns.get() - 1));
-    }
-}
-
-/// Whether the calling thread is running a turn.
-pub(crate) fn in_turn() -> bool {
-    IN_TURN.with(|turns| turns.get() > 0)
-}
 
 /// How long a followed recording waits for the process it names next while it refuses other mailboxes of its pool.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -48,7 +22,6 @@ const FOLLOW_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Default)]
 struct Queue {
-    ready: RunQueue<Ready>,
     /// The threads running a turn now, one entry per turn (a thread draining inside its own turn holds two).
     running: Vec<ThreadId>,
     /// The host threads holding a raw run of a process now, one entry per run: its release makes that process runnable.
@@ -77,13 +50,15 @@ struct Queue {
 struct Following {
     pool: u64,
     schedule: std::sync::Arc<crate::kernel::schedule::Schedule>,
-    queue: std::sync::Weak<HereQueue>,
+    queue: std::sync::Weak<DrivenLane>,
 }
 
-/// One program's run queue and wake.
+/// One program's driven lane: its run queue and wake.
 #[derive(Default)]
-pub struct HereQueue {
+pub struct DrivenLane {
     queue: Mutex<Queue>,
+    /// Written only under `queue`'s lock (lock order: `queue`, then the inbox), so a drain about to sleep misses nothing.
+    ready: Inbox,
     turn_ended: Condvar,
     /// The wakes of the kernels sharing the queue, told when work becomes runnable that no draining thread will run;
     /// shared so a wake clones no list.
@@ -95,7 +70,7 @@ pub struct HereQueue {
 
 /// A thread's registration as a drainer of a queue: what it queues meanwhile wakes no host.
 #[must_use = "the thread drains the queue only while the registration is held"]
-struct Draining<'q>(&'q HereQueue);
+struct Draining<'q>(&'q DrivenLane);
 
 impl Drop for Draining<'_> {
     fn drop(&mut self) {
@@ -115,7 +90,7 @@ pub(crate) struct Landing(Option<Box<dyn FnOnce() + Send>>);
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 impl Landing {
     /// Await a landing on the queue `queue` reads from `holder`, which keeps it alive; `None` when it has none.
-    pub(crate) fn on<H: Send + 'static>(holder: H, queue: fn(&H) -> Option<&HereQueue>) -> Option<Self> {
+    pub(crate) fn on<H: Send + 'static>(holder: H, queue: fn(&H) -> Option<&DrivenLane>) -> Option<Self> {
         queue(&holder)?.lock().landing += 1;
         Some(Self(Some(Box::new(move || {
             if let Some(queue) = queue(&holder) {
@@ -135,7 +110,7 @@ impl Drop for Landing {
     }
 }
 
-/// What [`HereQueue::drain_until`] ended on.
+/// What [`DrivenLane::drain_until`] ended on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Drained {
     /// The caller's reply landed.
@@ -147,18 +122,28 @@ pub(crate) enum Drained {
     Diverged { expected: String, queued: Vec<String> },
 }
 
-impl HereQueue {
+impl DrivenLane {
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Tell `hook`'s kernel too.
+    /// Tell `hook`'s kernel too; it is told at once of work queued before it was registered.
     pub(crate) fn tell_also(&self, hook: &std::sync::Arc<HostHook>) {
-        let mut held = self.hooks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let hooks = std::sync::Arc::make_mut(&mut held);
-        hooks.retain(|known| known.strong_count() > 0);
-        if !hooks.iter().any(|known| std::ptr::eq(known.as_ptr(), std::sync::Arc::as_ptr(hook))) {
-            hooks.push(std::sync::Arc::downgrade(hook));
+        {
+            let mut held = self.hooks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let hooks = std::sync::Arc::make_mut(&mut held);
+            hooks.retain(|known| known.strong_count() > 0);
+            if !hooks.iter().any(|known| std::ptr::eq(known.as_ptr(), std::sync::Arc::as_ptr(hook))) {
+                hooks.push(std::sync::Arc::downgrade(hook));
+            }
+        }
+        // Read under the queue's lock, after the hook is in: an offer that read the hooks without it is seen here.
+        let queued = {
+            let _state = self.lock();
+            self.ready.holds()
+        };
+        if queued {
+            hook.tell();
         }
     }
 
@@ -194,7 +179,7 @@ impl HereQueue {
                 state.draining.swap_remove(at);
             }
             state.draining.is_empty() && {
-                let queued = std::mem::take(&mut state.owed) && state.ready.len() > 0;
+                let queued = std::mem::take(&mut state.owed) && self.ready.holds();
                 std::mem::take(&mut state.host_owed) || queued
             }
         };
@@ -259,7 +244,7 @@ impl HereQueue {
         let me = std::thread::current().id();
         let wakes = {
             let mut state = self.lock();
-            join(&mut state.ready);
+            self.ready.change(join);
             let drains = state.draining.contains(&me);
             state.owed |= drains;
             !drains
@@ -296,7 +281,7 @@ impl HereQueue {
 
     /// The runnables of `pool` waiting here as `(process, rank, arrival)`, in the order the pick rule takes them.
     pub(crate) fn rows(&self, pool: u64) -> Vec<(String, u8, u64)> {
-        self.lock().ready.rows(|run| (run.pool() == pool).then(|| run.process()))
+        self.ready.rows(pool)
     }
 
     /// `pool`'s mailboxes follow `schedule`'s recording.
@@ -314,7 +299,8 @@ impl HereQueue {
 
     /// The runnable of `pool`'s `process` removed from the ready queue, handed back.
     pub(crate) fn remove_process(&self, pool: u64, process: &str) -> Option<Queued<Ready>> {
-        self.lock().ready.take_where(|run| run.pool() == pool && run.process() == process)
+        let _state = self.lock();
+        self.ready.remove_process(pool, process)
     }
 
     /// Keep a taken runnable aside until [`Self::run_taken`] runs it.
@@ -357,9 +343,8 @@ impl HereQueue {
         if let Some(at) = state.running.iter().position(|thread| *thread == me) {
             state.running.swap_remove(at);
         }
-        if end == TurnEnd::More {
-            let rank = run.rank();
-            state.ready.push(run, rank);
+        if let Some(rank) = rank_again(&run, end) {
+            self.ready.push(run, rank);
             state.owed = true;
         }
         self.turn_ended.notify_all();
@@ -427,7 +412,7 @@ impl HereQueue {
             if let Some(Following { pool, schedule, queue }) = state.following.clone() {
                 if let Some(next) = schedule.expected_front() {
                     if !others(&state) {
-                        if let Some(Queued { item: run, .. }) = state.ready.take() {
+                        if let Some(Queued { item: run, .. }) = self.ready.pop() {
                             state = self.run_locked(state, run).0;
                             continue;
                         }
@@ -452,7 +437,7 @@ impl HereQueue {
                     continue;
                 }
             }
-            if let Some(Queued { item: run, .. }) = state.ready.take() {
+            if let Some(Queued { item: run, .. }) = self.ready.pop() {
                 state = self.run_locked(state, run).0;
                 continue;
             }
@@ -468,7 +453,7 @@ impl HereQueue {
 
     /// An entry of the scheduler's deadline table that marks a follow's wait expired and wakes its drains.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    fn arm_stall(queue: std::sync::Weak<HereQueue>) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    fn arm_stall(queue: std::sync::Weak<DrivenLane>) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         let expired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let passed = std::sync::Arc::clone(&expired);
         super::clock::Clock::shared().after(FOLLOW_BOUND, super::clock::Timer::Stall { expired: passed, queue });
@@ -550,7 +535,7 @@ mod tests {
     fn one_process_never_runs_on_two_threads_at_once() {
         let (everyone, turns) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (process, most) = busy(&everyone, &Arc::default(), 1, 50, &turns);
-        let queue = Arc::new(HereQueue::default());
+        let queue = Arc::new(DrivenLane::default());
         queue.offer(process);
         let threads: Vec<_> = (0..2)
             .map(|_| {
@@ -569,7 +554,7 @@ mod tests {
     #[test]
     fn two_processes_run_side_by_side_on_two_waiting_threads() {
         let (everyone, turns) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let queue = Arc::new(HereQueue::default());
+        let queue = Arc::new(DrivenLane::default());
         let peak = Arc::new(AtomicUsize::new(0));
         let (a, a_most) = busy(&everyone, &peak, 2, 1, &turns);
         let (b, b_most) = busy(&everyone, &peak, 2, 1, &turns);
@@ -595,7 +580,7 @@ mod tests {
     #[test]
     fn one_thread_alone_runs_its_offers_and_then_is_idle() {
         let turns = Arc::new(AtomicUsize::new(0));
-        let queue = HereQueue::default();
+        let queue = DrivenLane::default();
         queue.offer(Arc::new(Probe { inside: Arc::default(), most: Arc::default(), turns: turns.clone() }));
         assert_eq!(turns.load(Ordering::SeqCst), 0, "an offer ran before a thread waited");
         assert_eq!(queue.drain_until(|| turns.load(Ordering::SeqCst) == 1), Drained::Ready);
@@ -605,7 +590,7 @@ mod tests {
     // EXEC-CONC-9a: a reply another thread will land is waited for, never read as a self-wait.
     #[test]
     fn a_drain_waits_for_an_awaited_landing_then_sees_the_reply() {
-        let queue = Arc::new(HereQueue::default());
+        let queue = Arc::new(DrivenLane::default());
         let replied = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let landing = Landing::on(queue.clone(), |queue| Some(&**queue)).unwrap();
         let lands = {
@@ -644,11 +629,11 @@ mod tests {
     }
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    fn following(names: [&str; 2]) -> (Arc<HereQueue>, Arc<crate::kernel::schedule::Schedule>) {
+    fn following(names: [&str; 2]) -> (Arc<DrivenLane>, Arc<crate::kernel::schedule::Schedule>) {
         use crate::kernel::schedule::{DispatchTarget, RecordedEntry, RecordedWhat, Schedule};
         let schedule = Schedule::new();
         schedule.allow_recorded("program", &names.map(|name| RecordedEntry::of(name.to_string(), RecordedWhat::Dispatch(DispatchTarget::Unnamed))));
-        let queue = Arc::new(HereQueue::default());
+        let queue = Arc::new(DrivenLane::default());
         queue.follow(1, schedule.clone());
         (queue, schedule)
     }
@@ -689,7 +674,7 @@ mod tests {
 
     #[test]
     fn settle_returns_while_a_landing_is_outstanding() {
-        let queue = Arc::new(HereQueue::default());
+        let queue = Arc::new(DrivenLane::default());
         let landing = Landing::on(queue.clone(), |queue| Some(&**queue)).unwrap();
         let turns = Arc::new(AtomicUsize::new(0));
         queue.offer(Arc::new(Probe { inside: Arc::default(), most: Arc::default(), turns: turns.clone() }));
@@ -706,7 +691,7 @@ mod tests {
 
     /// A turn of one queue that settles another and notes how many turns that ran.
     struct Settles {
-        other: Arc<HereQueue>,
+        other: Arc<DrivenLane>,
         turns: Arc<AtomicUsize>,
         saw: Arc<Mutex<Option<usize>>>,
     }
@@ -725,7 +710,7 @@ mod tests {
 
     #[test]
     fn a_settle_from_a_turn_of_another_queue_runs_nothing() {
-        let (a, b) = (HereQueue::default(), Arc::new(HereQueue::default()));
+        let (a, b) = (DrivenLane::default(), Arc::new(DrivenLane::default()));
         let (turns, saw) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(None)));
         b.offer(Arc::new(Probe { inside: Arc::default(), most: Arc::default(), turns: turns.clone() }));
         a.offer(Arc::new(Settles { other: b.clone(), turns: turns.clone(), saw: saw.clone() }));
@@ -737,7 +722,7 @@ mod tests {
 
     /// A turn that offers a probe to `into`.
     struct Offers {
-        into: Arc<HereQueue>,
+        into: Arc<DrivenLane>,
     }
 
     impl Runnable for Offers {
@@ -758,7 +743,7 @@ mod tests {
         }));
     }
 
-    fn counting_hook(queue: &HereQueue) -> (Arc<HostHook>, Arc<AtomicUsize>) {
+    fn counting_hook(queue: &DrivenLane) -> (Arc<HostHook>, Arc<AtomicUsize>) {
         let (hook, wakes) = (Arc::new(HostHook::default()), Arc::new(AtomicUsize::new(0)));
         count_into(&hook, &wakes);
         queue.tell_also(&hook);
@@ -768,7 +753,7 @@ mod tests {
     // M2: two kernels on one queue are both told; a kernel's later wake replaces its own.
     #[test]
     fn a_second_kernels_wake_replaces_no_other_kernels() {
-        let queue = HereQueue::default();
+        let queue = DrivenLane::default();
         let (opener, guest, replaced) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let kernels = [Arc::new(HostHook::default()), Arc::new(HostHook::default())];
         for (kernel, count) in [(0, &replaced), (0, &opener), (1, &guest)] {
@@ -782,7 +767,7 @@ mod tests {
     // H1c: a turn of one queue that queues into another wakes the other's host.
     #[test]
     fn a_turn_of_one_queue_mailing_into_another_wakes_its_host() {
-        let (a, b) = (HereQueue::default(), Arc::new(HereQueue::default()));
+        let (a, b) = (DrivenLane::default(), Arc::new(DrivenLane::default()));
         let (_hook, wakes) = counting_hook(&b);
         a.offer(Arc::new(Offers { into: b.clone() }));
         assert_eq!(a.drain_until(|| false), Drained::Idle);
@@ -791,7 +776,7 @@ mod tests {
 
     #[test]
     fn control_a_draining_threads_own_enqueue_wakes_nobody() {
-        let queue = Arc::new(HereQueue::default());
+        let queue = Arc::new(DrivenLane::default());
         queue.enter();
         let (_hook, wakes) = counting_hook(&queue);
         queue.offer(Arc::new(Offers { into: queue.clone() }));
@@ -801,8 +786,16 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_registered_after_work_was_queued_is_told_of_it() {
+        let queue = DrivenLane::default();
+        queue.offer(Arc::new(Probe { inside: Arc::default(), most: Arc::default(), turns: Arc::default() }));
+        let (_hook, wakes) = counting_hook(&queue);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn a_drainer_that_leaves_its_own_work_queued_wakes_the_host_once() {
-        let queue = HereQueue::default();
+        let queue = DrivenLane::default();
         let (_hook, wakes) = counting_hook(&queue);
         queue.enter();
         queue.offer(Arc::new(Probe { inside: Arc::default(), most: Arc::default(), turns: Arc::default() }));
@@ -814,13 +807,13 @@ mod tests {
     // Control: with no landing awaited, an empty queue is idle at once.
     #[test]
     fn control_a_drain_with_nothing_awaited_is_idle() {
-        assert_eq!(HereQueue::default().drain_until(|| false), Drained::Idle);
+        assert_eq!(DrivenLane::default().drain_until(|| false), Drained::Idle);
     }
 
     // Owner 2026-12-02: one queue per program. A caller draining program A never runs program B's queued work; A's own runs.
     #[test]
     fn a_caller_of_one_queue_never_runs_another_queues_work() {
-        let (a, b) = (HereQueue::default(), HereQueue::default());
+        let (a, b) = (DrivenLane::default(), DrivenLane::default());
         let (a_turns, b_turns) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         a.offer(Arc::new(Probe { inside: Arc::default(), most: Arc::default(), turns: a_turns.clone() }));
         b.offer(Arc::new(Probe { inside: Arc::default(), most: Arc::default(), turns: b_turns.clone() }));

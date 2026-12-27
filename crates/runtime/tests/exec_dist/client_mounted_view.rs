@@ -22,7 +22,7 @@ fn kernel() -> Arc<RuntimeKernel> {
         "traits": traits,
         "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Shown" }, { "ref": "Hidden" }] }] }] }))
     .unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::support::config());
     kernel.register_schema(schema).unwrap();
     kernel.mount_client("page-1", "Desk", ["Shown"]);
     kernel
@@ -110,7 +110,7 @@ fn paged_kernel() -> Arc<RuntimeKernel> {
                     { "name": "Away", "path": "/away", "traits": [{ "ref": "Elsewhere" }] }] },
         { "name": "Side", "entity": entity, "traits": [quiet("Quiet")], "pages": [] }] }))
     .unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::support::config());
     kernel.register_schema(schema).unwrap();
     kernel
 }
@@ -180,7 +180,7 @@ enum Between {
 /// View's state once its `ASK` leg is answered.
 fn answered(key: Option<&str>, between: Between) -> Option<String> {
     use orbital_core_runtime::embed::EmbeddedKernel;
-    let c = EmbeddedKernel::new(asking_schema(key), "c1").unwrap();
+    let c = EmbeddedKernel::new(asking_schema(key), "c1", crate::support::SCHEDULER).unwrap();
     let held = |c: &EmbeddedKernel| c.kernel().program_turn().get_state("View", None).map(|t| t.current_state);
     let open = |route: &str| c.kernel().program_turn().record_route_page(route).unwrap();
     open("/");
@@ -274,7 +274,7 @@ enum Navigation {
 /// The states of View, Layout and Other once View's `ASK` leg is answered.
 fn answered_after(navigation: Navigation) -> [Option<String>; 3] {
     use orbital_core_runtime::embed::EmbeddedKernel;
-    let c = EmbeddedKernel::new(listening_schema(), "c1").unwrap();
+    let c = EmbeddedKernel::new(listening_schema(), "c1", crate::support::SCHEDULER).unwrap();
     let enter = |route: &str, key: &str, traits: &[&str]| {
         c.enter(Some(route), key, traits.iter().map(|t| t.to_string()).collect()).unwrap();
         for name in traits.iter().filter(|name| **name != "View") {
@@ -334,7 +334,7 @@ fn control_an_answer_after_leave_and_the_same_page_entered_again_lands() {
 #[test]
 fn a_page_entered_right_after_it_was_left_keeps_its_state() {
     use orbital_core_runtime::embed::EmbeddedKernel;
-    let c = EmbeddedKernel::new(asking_schema(None), "c1").unwrap();
+    let c = EmbeddedKernel::new(asking_schema(None), "c1", crate::support::SCHEDULER).unwrap();
     let held = |c: &EmbeddedKernel| c.kernel().program_turn().get_state("View", None).map(|t| t.current_state);
     let enter = || c.enter(Some("/"), "home", vec!["View".to_string()]).unwrap();
     enter();

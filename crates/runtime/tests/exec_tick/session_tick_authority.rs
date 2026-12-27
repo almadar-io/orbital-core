@@ -38,7 +38,7 @@ fn written_by_a_beat(page: serde_json::Value, client: Option<&str>) -> (bool, bo
     }))
     .unwrap();
     let cache = Arc::new(InMemoryEntityCache::new());
-    let server = EmbeddedServer::with_source(program, cache.clone() as Arc<dyn EntitySource>).unwrap();
+    let server = EmbeddedServer::with_source(program, cache.clone() as Arc<dyn EntitySource>, orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
     if let Some(client) = client {
         server.mount_client(client, "Main", vec!["Writer".to_string()]);
     }

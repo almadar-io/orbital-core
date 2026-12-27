@@ -27,7 +27,7 @@ fn steered(heard: &str) -> bool {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(schema).unwrap();
     let outcomes = crate::support::door::run(&k.program_turn(), "Play", None, "UP", Value::Null).unwrap();
@@ -82,7 +82,7 @@ fn guarded(sent_key: &str, guard: serde_json::Value) -> bool {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(schema).unwrap();
     let outcomes = crate::support::door::run(&k.program_turn(), "Play", None, "UP", Value::Null).unwrap();

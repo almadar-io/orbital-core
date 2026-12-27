@@ -1,5 +1,6 @@
 use super::idle::{Idle, Parker, Wake, MAX_SLOTS};
-use super::pick::{pick, RunQueue};
+use super::pick::pick;
+use super::slot::{rank_again, Inbox};
 use super::{Ready, Timing, TurnEnd, RUN_NEXT_STREAK};
 use crate::kernel::scheduler::clock_ns;
 use crate::os_host::supervise::{self, Exit, Supervised};
@@ -39,11 +40,8 @@ struct Owner {
 
 /// The side of a slot its senders write, on lines of its own: the run queue and its length.
 #[repr(align(128))]
-struct Inbox {
-    queue: Mutex<RunQueue<Ready>>,
-    /// The queue's length, for a thread that looks without the queue's lock: a holder about to sleep, a thief.
-    len: AtomicUsize,
-}
+#[derive(Default)]
+struct Lines(Inbox);
 
 /// What a slot's holder counts, written by that thread alone and added up over the slots when read.
 #[derive(Default)]
@@ -73,58 +71,44 @@ struct Held {
 
 /// One scheduler slot: its run queue, and its holder's state, park and counts.
 struct Slot {
-    inbox: Inbox,
+    inbox: Lines,
     held: Held,
 }
 
 impl Slot {
     fn new() -> Self {
-        Slot { inbox: Inbox { queue: Mutex::new(RunQueue::default()), len: AtomicUsize::new(0) }, held: Held { owner: Mutex::new(Owner::default()), parker: Parker::new(), counts: Counts::default() } }
+        Slot { inbox: Lines::default(), held: Held { owner: Mutex::new(Owner::default()), parker: Parker::new(), counts: Counts::default() } }
     }
 
-    /// `change` made to the queue under its lock, and the queue's new length published before the lock is given back.
-    /// Whoever must not miss it reads the length past a fence of the idle rule ([`Idle`]), and a sender crosses one
-    /// after it queued, so the length itself is written and read `Relaxed`.
-    fn queue<R>(&self, change: impl FnOnce(&mut RunQueue<Ready>) -> R) -> (R, usize) {
-        let mut queue = self.inbox.queue.lock();
-        let changed = change(&mut queue);
-        let len = queue.len();
-        self.inbox.len.store(len, Ordering::Relaxed);
-        (changed, len)
-    }
-
-    /// Queue `ready` at the back of its rank; the queue's length after it.
+    /// Queue `ready` at the back of its rank; the queue's length after it. Whoever must not miss it reads the length past
+    /// a fence of the idle rule ([`Idle`]), and a sender crosses one after it queued.
     fn push(&self, ready: Ready, rank: u8) -> usize {
-        self.queue(|queue| queue.push(ready, rank)).1
+        self.inbox.0.push(ready, rank)
     }
 
     /// Queue `entry` under the rank and arrival it holds.
     fn put(&self, entry: Queued) {
-        self.queue(|queue| queue.put(entry));
+        self.inbox.0.put(entry);
     }
 
     fn pop(&self) -> Option<Queued> {
-        self.queue(RunQueue::take).0
+        self.inbox.0.pop()
     }
 
-    /// Whether the queue holds a runnable, read without its lock.
     fn holds(&self) -> bool {
-        self.inbox.len.load(Ordering::Relaxed) > 0
+        self.inbox.0.holds()
     }
 
-    /// The pick rule's key of the entry this queue gives out next.
     fn best(&self) -> Option<(u8, u64)> {
-        self.inbox.queue.lock().best()
+        self.inbox.0.best()
     }
 
-    /// The runnable of `pool`'s `process` taken out of this queue by the pick rule among its own.
     fn remove_process(&self, pool: u64, process: &str) -> Option<Queued> {
-        self.queue(|queue| queue.take_where(|run| run.pool() == pool && run.process() == process)).0
+        self.inbox.0.remove_process(pool, process)
     }
 
-    /// `pool`'s runnables on this queue as `(process, rank, arrival)`, in pick order.
     fn rows(&self, pool: u64) -> Vec<(String, u8, u64)> {
-        self.inbox.queue.lock().rows(|run| (run.pool() == pool).then(|| run.process()))
+        self.inbox.0.rows(pool)
     }
 }
 
@@ -338,7 +322,7 @@ impl Schedulers {
     fn run(self: &Arc<Self>, id: u64, slot: usize) -> Exit {
         ON.with(|on| *on.borrow_mut() = Some((Arc::clone(self), id, slot)));
         self.recover(id, slot);
-        let _turns = super::here::TurnMark::enter();
+        let _turns = super::TurnMark::enter();
         while let Some(ready) = self.next(id, slot) {
             let end = ready.turn();
             self.after(id, ready, slot, end);
@@ -514,7 +498,7 @@ impl Schedulers {
     /// mail it holds now. Its holder takes it next and nobody is asked to; another thread is, when the holder left, when
     /// more waits on the queue, or when the holder's run-next slot holds what it runs first.
     fn after(self: &Arc<Self>, id: u64, ready: Ready, slot: usize, end: TurnEnd) {
-        let rank = (end == TurnEnd::More).then(|| ready.rank());
+        let rank = rank_again(&ready, end);
         let takes_it_next = {
             let mut owner = self.table[slot].held.owner.lock();
             owner.in_hand = None;
@@ -619,7 +603,7 @@ impl Schedulers {
 
     /// The runnables queued on every slot.
     fn queued(&self) -> usize {
-        self.table.iter().map(|slot| slot.inbox.len.load(Ordering::Acquire)).sum()
+        self.table.iter().map(|slot| slot.inbox.0.len(Ordering::Acquire)).sum()
     }
 
     /// One of the slots' counts, added up.
@@ -1246,13 +1230,13 @@ mod tests {
         from.push(Arc::new(Named("a")) as Ready, 1);
         from.push(Arc::new(Named("b")) as Ready, 1);
         let taken = from.remove_process(0, "b").expect("b is queued");
-        assert_eq!((from.inbox.len.load(Ordering::Acquire), taken.rank), (1, 1));
+        assert_eq!((from.inbox.0.len(Ordering::Acquire), taken.rank), (1, 1));
         let arrival = taken.arrival;
         to.put(taken);
         assert_eq!(to.best(), Some((1, arrival)), "the entry kept its arrival");
         assert!(from.remove_process(0, "b").is_none(), "control: b is no longer on the first queue");
         assert!(from.remove_process(0, "zzz").is_none(), "control: an unnamed process takes nothing");
-        assert_eq!(from.inbox.len.load(Ordering::Acquire), 1);
+        assert_eq!(from.inbox.0.len(Ordering::Acquire), 1);
     }
 
     struct Pooled(&'static str, u64);
@@ -1282,7 +1266,7 @@ mod tests {
         assert_eq!((rows.len(), rows[0].1), (1, 1), "another pool's runnable was listed");
         assert_eq!(slot.remove_process(1, "program").expect("pool 1's is queued").rank, 1, "another pool's runnable was taken");
         assert!(slot.remove_process(1, "program").is_none());
-        assert_eq!(slot.inbox.len.load(Ordering::Acquire), 1);
+        assert_eq!(slot.inbox.0.len(Ordering::Acquire), 1);
     }
 
     #[test]

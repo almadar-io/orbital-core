@@ -111,7 +111,7 @@ struct Host {
 
 fn host(serves: bool) -> Host {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
     kernel.register_schema(program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -190,6 +190,67 @@ fn picks_held(kernel: &RuntimeKernel) -> Arc<Schedule> {
     }
     kernel.follow_schedule(schedule.clone(), "program");
     schedule
+}
+
+/// The viewer's `View.GO` calls the keyed row `Line`, which renders when `line_renders` and sends `ON` to the keyed row
+/// `Tail`, which renders when `tail_renders`.
+fn painted_rows(line_renders: bool, tail_renders: bool) -> u64 {
+    let key = json!({ "name": "key", "type": "string" });
+    let idle = json!({ "name": "idle", "isInitial": true });
+    let draw = json!(["render-ui", "main", { "type": "typography", "content": "@payload.key" }]);
+    let effects = |renders: bool, then: Vec<serde_json::Value>| renders.then(|| draw.clone()).into_iter().chain(then).collect::<Vec<_>>();
+    let program: OrbitalSchema = from_json_value(&json!({ "name": "row-paints", "typeContractVersion": 1, "orbitals": [{
+        "name": "Ui",
+        "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [{ "name": "View", "linkedEntity": "Note",
+            "emits": [{ "event": "ASK", "scope": "external", "payloadSchema": [key] }],
+            "stateMachine": { "states": [idle], "transitions": [
+                { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "ASK", { "key": "@payload.key" }]] }] } }],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }]
+    }, {
+        "name": "Back",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [
+            { "name": "Line", "linkedEntity": "Job",
+              "emits": [{ "event": "ON", "scope": "external", "payloadSchema": [key] }],
+              "listens": [{ "event": "ASK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+              "stateMachine": { "states": [idle], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "WORK", "effects": effects(line_renders, vec![json!(["emit", "ON", { "key": "@payload.key" }])]) }] } },
+            { "name": "Tail", "linkedEntity": "Job",
+              "listens": [{ "event": "ON", "triggers": "ON", "key": "@payload.key", "source": { "kind": "trait", "trait": "Line" } }],
+              "stateMachine": { "states": [idle], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "ON", "effects": effects(tail_renders, Vec::new()) }] } }],
+        "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }, { "ref": "Tail" }] }]
+    }] }))
+    .unwrap();
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
+    kernel.register_schema(program).unwrap();
+    let _sink = crate::support::hosted(&kernel, crate::support::answers(|_, _| IoAnswer::ServiceDeferred));
+    {
+        let turn = kernel.host_turn(Some("s1"));
+        crate::support::door::run_as(&turn, Some("tab-1"), "View", None, "GO", payload(json!({ "key": "k1" }))).expect("the viewer's dispatch ran");
+    }
+    until("the rows are at rest", || {
+        kernel.settle_host_work();
+        at_rest(&kernel) && table(&kernel, "mailboxes") == 0
+    });
+    table(&kernel, "renders")
+}
+
+#[test]
+fn a_called_rows_render_reaches_the_viewer_with_its_reply() {
+    assert_eq!(painted_rows(true, false), 1);
+}
+
+#[test]
+fn a_sent_rows_render_reaches_the_viewer_by_message() {
+    assert_eq!(painted_rows(false, true), 1);
+}
+
+#[test]
+fn control_rows_that_render_nothing_leave_no_render() {
+    assert_eq!(painted_rows(false, false), 0);
 }
 
 /// The scheduler label of the one call to `<trait>:<event>` that ran, `scheduler-<n>`.

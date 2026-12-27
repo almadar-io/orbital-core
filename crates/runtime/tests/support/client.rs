@@ -51,7 +51,7 @@ impl Client {
     }
 
     fn with_halves(schema: OrbitalSchema, bridge: Option<Arc<dyn ServerBridge>>, halves: orbital_core_runtime::config::ProgramHalves) -> Result<Self, orbital_core_runtime::kernel::EntryError> {
-        let driver = PortDriver::with_halves(schema.clone(), "test-client", bridge, None, halves)?;
+        let driver = PortDriver::with_halves(schema.clone(), "test-client", bridge, None, halves, crate::support::SCHEDULER)?;
         Ok(Self { driver, schema, held: Mutex::new(Vec::new()), outs: Mutex::new(Vec::new()), now_ms: Mutex::new(0) })
     }
 

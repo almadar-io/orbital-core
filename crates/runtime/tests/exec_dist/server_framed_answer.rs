@@ -29,7 +29,7 @@ fn server() -> EmbeddedServer {
             }]
         }]
     }))
-    .unwrap())
+    .unwrap(), crate::support::SCHEDULER)
     .unwrap()
 }
 

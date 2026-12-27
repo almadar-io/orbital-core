@@ -95,7 +95,7 @@ fn server(tracer_dispatch: &str, page: Option<serde_json::Value>) -> EmbeddedSer
         json["orbitals"][0]["pages"][0]["traits"] = traits;
     }
     let schema: OrbitalSchema = from_json_value(&json).unwrap();
-    EmbeddedServer::new(schema).unwrap()
+    EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
 }
 
 /// One leg's answer as the host gives it: as text, and typed when the host is done with it.
@@ -193,7 +193,7 @@ fn host_asks(options: serde_json::Value) -> [String; 2] {
         client_id: Some("tab-a".to_string()),
         ..Default::default()
     };
-    let held = EmbeddedServer::new(schema).unwrap();
+    let held = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&held, "Main", "tab-a");
     let direct = answer_of(held, &open).text;
 
@@ -205,7 +205,7 @@ fn host_asks(options: serde_json::Value) -> [String; 2] {
     let dispatch = kernel.program_turn().dispatch_with_server_leg("Main", "Tracer", None, "OPEN", Value::Null, None).unwrap();
     assert!(errors(&dispatch).is_empty(), "{:?}", errors(&dispatch));
     let leg = dispatch.server_legs.iter().find(|leg| leg.event == "OPEN").expect("the ask is a server leg");
-    let legged = answer_of(EmbeddedServer::new(from_json_value(&asker(Some("client"), options)).unwrap()).unwrap(), leg).text;
+    let legged = answer_of(EmbeddedServer::new(from_json_value(&asker(Some("client"), options)).unwrap(), crate::support::SCHEDULER).unwrap(), leg).text;
     [direct, legged]
 }
 

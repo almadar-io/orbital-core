@@ -4,7 +4,7 @@ use super::*;
 use super::drawing::Painted;
 use super::owners::DueTickSent;
 use super::scheduler::host_wait::{keep_value, take_value, EntryValue};
-use super::viewer_dispatch::{DispatchName, KernelEntry};
+use super::viewer_dispatch::{AnswerThen, DispatchName, DispatchStart, KernelEntry};
 use crate::resumable::{DispatchOutcomes, Progress};
 use orbital_core_base::agent_ports::AgentPortFailure;
 
@@ -129,10 +129,27 @@ impl RuntimeKernel {
         }
     }
 
-    /// Whether a `[background]` tick waits on a state its trait is in, read by the program's own message.
-    pub(crate) fn awaits_background_tick(&self) -> Result<bool, KernelError> {
-        let program = self.program_turn();
-        program.contain_dispatch(|| program.host_entry()?.value(DispatchName::Kernel(KernelEntry::BackgroundTickRead), |turn| Ok(!turn.pending_background_ticks().is_empty())))
+    /// Whether a `[background]` tick waits on a state its trait is in, read by the program's own message: `then` hears it
+    /// once that message has run, and no thread waits for it.
+    pub(crate) fn when_background_tick_read(&self, then: Box<dyn FnOnce(Result<bool, KernelError>) + Send>) {
+        let read: EntryValue<bool> = Arc::default();
+        let put = Arc::clone(&read);
+        let sent = self.program_turn().send_entry_to(None, |prologue| {
+            DispatchStart::new(DispatchName::Kernel(KernelEntry::BackgroundTickRead), move |turn| {
+                prologue.enter(turn, move |turn| Ok(keep_value(&put, !turn.pending_background_ticks().is_empty())))
+            })
+        });
+        let (program, reply) = match sent {
+            Ok(sent) => sent,
+            Err(refused) => return then(Err(refused)),
+        };
+        let heard: AnswerThen = Box::new(move |brought| {
+            then(match brought {
+                Ok((_, replied)) => replied.map_err(RuntimeKernel::kernel_error).and_then(|_| take_value(&read)),
+                Err(down) => Err(RuntimeKernel::kernel_error(crate::resumable::DispatchError::Down(down))),
+            })
+        });
+        reply.then_posted(program, None, heard);
     }
 }
 
@@ -288,7 +305,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<ProcessEventResult, Fault> {
         let stamp = self.begin_dispatch();
 
-        self.kernel().ensure_trait_loaded(trait_name)?;
+        self.load_trait(trait_name)?;
         let trait_def = self.kernel()
             .program()
             .trait_definitions
@@ -346,6 +363,7 @@ impl crate::kernel::Turn<'_> {
                 failure: None,
                 written: SharedEntity::null(),
                 callsite_payload: None,
+                drew: None,
             });
         }
 
@@ -395,6 +413,7 @@ impl crate::kernel::Turn<'_> {
                     failure: None,
                     written: SharedEntity::null(),
                     callsite_payload: None,
+                    drew: None,
                 });
             }
         }
@@ -439,11 +458,13 @@ impl crate::kernel::Turn<'_> {
             self.write_trait_frame(trait_name, entity_type, entity_id, &captured_entity_data);
         }
 
+        let drew = (!sources.is_empty() && self.kernel().a_shown_row(trait_name, entity_id))
+            .then(|| Box::new(super::drawing::Drawing::redraws(drawing.as_deref(), &sources)));
         self.record_renders(trait_name, entity_id, sources, &mut effect_results, shown, drawing.as_deref());
 
         // Only an emit's envelope reads the source, so a tick that emits nothing builds none.
         let emit_source = if effect_results.iter().any(|r| matches!(r.effect, Effect::Emit { .. })) {
-            let mut source = self.kernel().emit_source(trait_name);
+            let mut source = self.kernel().emit_source_on(trait_name, entity_id);
             source.tick = Some(tick_name.into());
             source
         } else {
@@ -478,6 +499,7 @@ impl crate::kernel::Turn<'_> {
             failure,
             written,
             callsite_payload: None,
+            drew,
         })
     }
 
@@ -531,8 +553,32 @@ impl crate::kernel::Turn<'_> {
         })
     }
 
-    /// The armed events of `tick_name` that are due, delivered through the one tick start the server's firing uses
-    /// (`start_dispatch_tick`), run to their end here: a client frame's way to fire what `clock/submit` armed.
+    /// A browser's firing of the armed events `tick_name` names: each one taken is this browser's own dispatch of it,
+    /// stepped here or posted as the target's dispatch mode says (EXEC-DIST-1).
+    pub(crate) fn dispatch_armed_events(
+        &self,
+        orbital: &str,
+        trait_name: &str,
+        tick_name: &str,
+        client_id: Option<&str>,
+    ) -> Result<Vec<Result<ClientDispatch, KernelError>>, KernelError> {
+        self.contain_dispatch(move || {
+            let (target, tick) = (trait_name.to_string(), tick_name.to_string());
+            let name = DispatchName::Tick { trait_name: target.clone(), tick: tick.clone() };
+            let events = self.host_entry()?.value(name, move |turn| {
+                turn.admit_entry()?;
+                turn.kernel().ensure_trait_loaded(&target)?;
+                turn.take_armed_events(&target, &tick).map_err(RuntimeKernel::kernel_error)
+            })?;
+            Ok(events
+                .into_iter()
+                .map(|(_, event)| self.dispatch_with_server_leg(orbital, trait_name, None, &event, Value::object(ValueMap::default()), client_id))
+                .collect())
+        })
+    }
+
+    /// One firing of `tick_name` through the server's start, for tests that compare the two starts.
+    #[cfg(test)]
     pub(crate) fn dispatch_armed_tick(&self, trait_name: &str, tick_name: &str) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         self.contain_dispatch(move || {
             let (trait_name, tick_name) = (trait_name.to_string(), tick_name.to_string());
@@ -564,7 +610,7 @@ impl crate::kernel::Turn<'_> {
         let stepped: EntryValue<SteppedTick> = Arc::default();
         let (put, entity_id) = (Arc::clone(&stepped), entity_id.map(str::to_string));
         let outcomes = self.host_entry()?.tick(trait_name.to_string(), tick_name.to_string(), move |turn, trait_name, tick_name| {
-            turn.kernel().ensure_trait_loaded(&trait_name)?;
+            turn.load_trait(&trait_name)?;
             let Some(eid) = entity_id.or_else(|| turn.kernel().fired_instance(&trait_name).map(str::to_string)) else {
                 return Err(KernelError::Internal(format!("tick {tick_name} of {trait_name} steps each of its rows, and this firing names none")).into());
             };
@@ -937,7 +983,7 @@ mod tests {
                       { "from": "idle", "to": "idle", "event": "TICKED" }] } }],
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Pulse" }, { "ref": "Line" }] }] }] });
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
         kernel.register_schema(from_json_value(&program).expect("the program reads")).expect("the program registers");
         let substrate = Arc::new(Mutex::new(Vec::new()));
         let asked = Arc::clone(&substrate);
@@ -1161,7 +1207,7 @@ mod tests {
                 { "name": "Pulse", "linkedEntity": "Beat", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
                   "ticks": ticks }],
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Pulse" }] }] }] });
-        let config = crate::config::KernelConfig { service_handler: Some(service), ..Default::default() };
+        let config = crate::config::KernelConfig { service_handler: Some(service), ..crate::support::config() };
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), config);
         kernel.serve_here();
         kernel.register_schema(from_json_value(&program).expect("the program reads")).expect("the program registers");
@@ -1238,7 +1284,7 @@ mod tests {
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
                 "ticks": [{ "name": "beat", "interval": 3_600_000, "runsInBackground": true, "effects": [["set", "@entity.seen", ["=", "@user.program", true]]] }] }],
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Pulse" }] }] }] });
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         kernel.serve_here();
         kernel.register_schema(from_json_value(&program).expect("the program reads")).expect("the program registers");
         let ran = kernel.program_turn().process_tick("Pulse", None, "beat").expect("the tick runs");

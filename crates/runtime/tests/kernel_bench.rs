@@ -108,7 +108,7 @@ fn store_program() -> OrbitalSchema {
 }
 
 fn kernel_over(source: Arc<dyn EntitySource>, schema: OrbitalSchema) -> Arc<RuntimeKernel> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source, Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source, crate::support::config());
     kernel.register_schema(schema).unwrap();
     kernel
 }
@@ -168,7 +168,7 @@ fn bare_user_step() {
 #[ignore = "G-ORBITAL-CORE-259: benchmark, run by name"]
 fn session_step() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let server = EmbeddedServer::new(step_program()).unwrap();
+    let server = EmbeddedServer::new(step_program(), crate::support::SCHEDULER).unwrap();
     support::identity::enable(server.kernel(), &[]);
     let signed = support::identity::sign_in_server(&server, "tab-a", "u1", json!({}));
     assert!(signed.success, "{:?}", signed.error);
@@ -341,7 +341,7 @@ fn load_check_register() {
             let kernel = RuntimeKernel::new(
                 RuntimeEnvironment::Server,
                 Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-                { let mut c = KernelConfig::default(); c.load_check = mode; c },
+                { let mut c = KernelConfig::new(crate::support::SCHEDULER); c.load_check = mode; c },
             );
             kernel.register_schema(program.clone()).unwrap();
         }

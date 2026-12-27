@@ -37,7 +37,7 @@ fn kernel() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c1").unwrap()
+    EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap()
 }
 
 fn loaded(dispatched: Option<bool>) -> EventResponse {
@@ -149,7 +149,7 @@ fn self_handling_kernel() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c1").unwrap()
+    EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap()
 }
 
 fn progress() -> EmittedEvent {
@@ -196,7 +196,7 @@ fn self_listening_kernel() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c1").unwrap()
+    EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap()
 }
 
 fn caller_progress() -> EmittedEvent {

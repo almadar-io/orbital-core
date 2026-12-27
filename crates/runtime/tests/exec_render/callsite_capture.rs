@@ -33,7 +33,7 @@ fn schema_of(traits: Vec<Json>) -> OrbitalSchema {
 const TAB: &str = "tab";
 
 fn app(traits: Vec<Json>) -> EmbeddedServer {
-    let server = EmbeddedServer::new(schema_of(traits)).unwrap();
+    let server = EmbeddedServer::new(schema_of(traits), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", TAB);
     server
 }
@@ -130,7 +130,7 @@ fn synthetic_traits() -> Vec<Json> {
 
 #[test]
 fn on_the_client_role_the_composing_payload_re_renders_the_child() {
-    let client = EmbeddedKernel::new(schema_of(client_traits(synthetic_traits())), "c1").unwrap();
+    let client = EmbeddedKernel::new(schema_of(client_traits(synthetic_traits())), "c1", crate::support::SCHEDULER).unwrap();
     let resolved = client_send(
         &client,
         "Host",
@@ -148,7 +148,7 @@ fn on_the_client_role_the_composing_payload_re_renders_the_child() {
 
 #[test]
 fn control_on_the_client_role_a_dispatch_that_composes_no_child_repaints_none() {
-    let client = EmbeddedKernel::new(schema_of(client_traits(synthetic_traits())), "c1").unwrap();
+    let client = EmbeddedKernel::new(schema_of(client_traits(synthetic_traits())), "c1", crate::support::SCHEDULER).unwrap();
     let own = client_send(&client, "Child", "INIT", json!({}));
     assert!(pattern(&own, "Host").is_none());
     let child = pattern(&own, "Child").expect("the child's own run paints it");

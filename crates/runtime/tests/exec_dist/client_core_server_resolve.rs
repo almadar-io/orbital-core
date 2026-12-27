@@ -57,7 +57,7 @@ fn ids(page: &orbital_core_runtime::row_query::RowPage) -> Vec<String> {
 }
 
 fn server() -> KernelBridge {
-    let server = KernelBridge::new(schema()).unwrap();
+    let server = KernelBridge::new(schema(), crate::support::SCHEDULER).unwrap();
     server.seed(
         "Ticket",
         vec![row("t1", "u1"), row("t2", "u2"), row("t3", "u1")],
@@ -67,7 +67,7 @@ fn server() -> KernelBridge {
 
 #[test]
 fn a_server_hosted_reference_resolves_through_the_bridge_and_omits_a_row_the_read_policy_hides() {
-    let core = ClientCore::new(schema(), Some(Arc::new(server())));
+    let core = ClientCore::new(schema(), Some(Arc::new(server())), crate::support::SCHEDULER);
     let page = core.resolve_rows(&reference(&["t3", "t2", "t1"])).unwrap();
     assert_eq!(ids(&page), vec!["t3", "t1"]);
     assert_eq!(page.total, 2);
@@ -76,14 +76,14 @@ fn a_server_hosted_reference_resolves_through_the_bridge_and_omits_a_row_the_rea
 #[test]
 fn a_row_the_server_no_longer_holds_is_omitted() {
     let server = server();
-    let core = ClientCore::new(schema(), Some(Arc::new(server)));
+    let core = ClientCore::new(schema(), Some(Arc::new(server)), crate::support::SCHEDULER);
     let page = core.resolve_rows(&reference(&["t1", "t9"])).unwrap();
     assert_eq!(ids(&page), vec!["t1"]);
 }
 
 #[test]
 fn control_a_core_with_no_store_has_nothing_to_resolve_against() {
-    let core = ClientCore::new(schema(), None);
+    let core = ClientCore::new(schema(), None, crate::support::SCHEDULER);
     assert!(core.resolve_rows(&reference(&["t1"])).is_err());
 }
 
@@ -104,6 +104,6 @@ impl ServerBridge for EventsOnly {
 
 #[test]
 fn control_a_bridge_with_no_resolve_route_refuses_instead_of_answering_an_empty_page() {
-    let core = ClientCore::new(schema(), Some(Arc::new(EventsOnly)));
+    let core = ClientCore::new(schema(), Some(Arc::new(EventsOnly)), crate::support::SCHEDULER);
     assert!(core.resolve_rows(&reference(&["t1"])).is_err());
 }

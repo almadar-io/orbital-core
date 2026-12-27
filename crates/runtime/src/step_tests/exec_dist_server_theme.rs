@@ -126,7 +126,7 @@ impl Rig {
     }
 
     fn with(schema: OrbitalSchema) -> Rig {
-        Rig { server: EmbeddedServer::new(schema).unwrap(), mounted: Default::default() }
+        Rig { server: EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap(), mounted: Default::default() }
     }
 
     /// Run `request` to its end; a client's first request is preceded by the mount that sets its session up.
@@ -254,7 +254,7 @@ fn the_frame_delta_carries_a_changed_theme_only_and_a_snapshot_always() {
 #[test]
 fn a_client_reads_the_servers_bound_theme_from_the_frame_that_carries_it() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     assert_eq!(client.kernel().program_turn().session_theme(), None);
     let set = rig.respond("SET", "tab-a", json!({ "key": "scandi-light" }));
     client.apply_server_response(&set, &HashSet::new()).unwrap();
@@ -284,7 +284,7 @@ fn a_client_trait_binds_the_theme_on_its_own_kernel_with_no_server_leg() {
 #[test]
 fn a_server_frame_replaces_a_theme_the_client_bound_itself() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     let payload: Value = from_json_value(&json!({ "key": "ink-wash-dark" })).unwrap();
     client.kernel().program_turn().dispatch_with_server_leg("Main", "Picker", None, "SET", payload, Some("tab-a")).unwrap();
     assert_eq!(client.kernel().program_turn().session_theme().as_deref(), Some("ink-wash-dark"));
@@ -296,7 +296,7 @@ fn a_server_frame_replaces_a_theme_the_client_bound_itself() {
 #[test]
 fn a_server_session_that_never_bound_a_theme_leaves_the_theme_the_client_bound_itself() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(client_schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(client_schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     let payload: Value = from_json_value(&json!({ "key": "ink-wash-dark" })).unwrap();
     client.kernel().program_turn().dispatch_with_server_leg("Main", "Picker", None, "SET", payload, Some("tab-a")).unwrap();
     let first = rig.respond("READ", "tab-a", json!({}));
@@ -326,7 +326,7 @@ fn a_theme_bound_while_a_page_mounts_reaches_the_client_in_the_mount_response() 
 #[test]
 fn a_theme_carried_by_a_delta_that_lands_after_a_newer_one_still_reaches_the_client() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     let set = rig.respond("SET", "tab-a", json!({ "key": "scandi-light" }));
     let later = rig.respond("READ", "tab-a", json!({}));
     assert!(later.frames.as_ref().is_some_and(|d| d.theme.is_none()), "the newer delta does not resend the theme");
@@ -338,7 +338,7 @@ fn a_theme_carried_by_a_delta_that_lands_after_a_newer_one_still_reaches_the_cli
 #[test]
 fn control_deltas_folded_in_order_leave_the_newest_theme() {
     let rig = Rig::new();
-    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(schema(), "tab-a", crate::support::SCHEDULER).unwrap();
     for key in ["scandi-light", "ink-wash-dark"] {
         let set = rig.respond("SET", "tab-a", json!({ "key": key }));
         client.apply_server_response(&set, &HashSet::new()).unwrap();

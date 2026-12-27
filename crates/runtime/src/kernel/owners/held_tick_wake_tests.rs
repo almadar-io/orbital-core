@@ -6,7 +6,7 @@
         let kernel = RuntimeKernel::new(
             orbital_core_base::effect_types::RuntimeEnvironment::Server,
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
-            crate::config::KernelConfig { clock: Some(Arc::new(move || clock.load(Ordering::SeqCst) as f64)), ..crate::config::KernelConfig::default() },
+            crate::config::KernelConfig { clock: Some(Arc::new(move || clock.load(Ordering::SeqCst) as f64)), ..crate::support::config() },
         );
         let program = serde_json::json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
@@ -95,7 +95,7 @@
 
     #[test]
     fn a_dispatch_for_an_ask_is_admitted_only_by_the_process_answering_that_ask() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::config::KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::support::config());
         let pool = kernel.owner_pool();
         let ask = super::process_drive::AskId::mint();
         let other = super::process_drive::AskId::mint();
@@ -106,7 +106,7 @@
 
     #[test]
     fn a_held_process_admits_only_the_answer_continuation_of_the_ask_it_waits_on() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::config::KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::support::config());
         let held = kernel.program_turn().hold_parked_owner(None);
         let ask = super::process_drive::AskId::mint();
         kernel.owner_pool().procs.with_or_new(&ProcessId::Program, |proc| proc.answering.push(ask.clone()));
@@ -128,7 +128,7 @@
 
     #[test]
     fn a_row_dispatch_posted_while_answering_a_programs_ask_has_its_continuation_admitted() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::config::KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::support::config());
         let program = serde_json::json!({ "name": "rows", "typeContractVersion": 1, "orbitals": [{
             "name": "Rows",
             "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },

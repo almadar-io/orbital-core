@@ -130,7 +130,7 @@ fn visible_kernel() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    let k = EmbeddedKernel::new(schema, "c").unwrap();
+    let k = EmbeddedKernel::new(schema, "c", crate::support::SCHEDULER).unwrap();
     k.remount(vec!["V".to_string(), "P".to_string(), "U".to_string()]).unwrap();
     k
 }

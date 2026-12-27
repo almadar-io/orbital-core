@@ -51,7 +51,7 @@ fn kernel() -> Arc<RuntimeKernel> {
     ] {
         cache.write("Note", row["id"].as_str().unwrap(), &as_value(&row)).unwrap();
     }
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     kernel
 }
@@ -134,7 +134,7 @@ fn paged_sampler(boot: bool) -> Arc<RuntimeKernel> {
     .unwrap();
     let cache = Arc::new(InMemoryEntityCache::new());
     cache.write("Note", "n1", &as_value(&json!({ "id": "n1", "due": "2026-12-01" }))).unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     kernel
 }
@@ -191,7 +191,7 @@ fn sampled_by(owner: &str, read_policy: serde_json::Value) -> serde_json::Value 
     for (id, due) in [("n1", "2026-12-01"), ("n2", "soon"), ("n3", "later")] {
         cache.write("Note", id, &as_value(&json!({ "id": id, "due": due }))).unwrap();
     }
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     let turn = kernel.program_turn();
     crate::support::door::run(&turn, "Sampler", None, "SAMPLE", Value::Null).unwrap();
@@ -259,7 +259,7 @@ fn sampled_from_a_guest_by(owner: &str) -> serde_json::Value {
                 ] } }] }]
     }))
     .unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     let rows = json!([{ "entity": "Note", "rows": [{ "id": "n1", "due": "later" }] }]);
     let turn = kernel.program_turn();

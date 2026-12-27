@@ -850,7 +850,7 @@ mod tests {
         let kernel = crate::kernel::RuntimeKernel::new(
             orbital_core_base::effect_types::RuntimeEnvironment::Server,
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
-            crate::config::KernelConfig::default(),
+            crate::support::config(),
         );
         kernel.register_schema(schema(json!([{ "name": "beat", "interval": 1000, "effects": [["log", "tick"]] }]))).expect("registers");
         kernel.mount_client("c", "O", ["T"]);

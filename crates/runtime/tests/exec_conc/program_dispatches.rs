@@ -42,7 +42,7 @@ fn program() -> OrbitalSchema {
 /// The program on a kernel whose host runs its owners.
 fn served() -> (Arc<RuntimeKernel>, Arc<KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
     kernel.register_schema(program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -89,7 +89,7 @@ fn line_state(kernel: &RuntimeKernel, row: &str) -> String {
 
 /// The same `SEND_TOUCH`s on a kernel no host serves owners for: each run in place.
 fn unserved(keys: &[&str]) -> Vec<Vec<(String, String, String)>> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
     kernel.register_schema(program()).unwrap();
     keys.iter().map(|key| steps(&crate::support::door::run(&kernel.program_turn(), "Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": key })).unwrap()).unwrap())).collect()
 }

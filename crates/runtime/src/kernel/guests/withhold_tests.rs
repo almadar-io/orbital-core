@@ -72,7 +72,7 @@
         let kernel = super::RuntimeKernel::new(
             orbital_core_base::effect_types::RuntimeEnvironment::Server,
             std::sync::Arc::new(super::InMemoryEntityCache::new()),
-            crate::config::KernelConfig::default(),
+            crate::support::config(),
         );
         kernel.register_schema(opener).expect("registers");
         let program: super::Value = from_json_value(&json!({ "program": {

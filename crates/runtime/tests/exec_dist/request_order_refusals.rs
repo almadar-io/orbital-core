@@ -39,9 +39,9 @@ struct Page {
 
 impl Page {
     fn mounted() -> Self {
-        let port = ClientPort::new(program(), "tab").unwrap();
+        let port = ClientPort::new(program(), "tab", crate::support::SCHEDULER).unwrap();
         port.post_registered(Ok(HostTopology::HoldsCircuitState));
-        let server = EmbeddedServer::new(program()).unwrap();
+        let server = EmbeddedServer::new(program(), crate::support::SCHEDULER).unwrap();
         server.set_stateful(true);
         let mut page = Self { port, server, out: BTreeMap::new(), held: BTreeMap::new() };
         page.run();

@@ -111,7 +111,11 @@ pub struct ProcessEventResult {
     pub failure: Option<String>,
 
     /// The payload this trait's `@callsitePayload` read during the step (its composer's), when it has one.
-    pub callsite_payload: Option<Value>,
+    pub callsite_payload: Option<Box<Value>>,
+
+    /// Each `render-ui` the step ran: what a watching session draws again for its own viewer. Kept only for a shown row.
+    /// Boxed, as `callsite_payload` is: a step with neither pays one pointer for each.
+    pub(crate) drew: Option<Box<Vec<crate::kernel::drawing::Redraw>>>,
 
     /// The fields this step's `set` effects wrote, as the step captured them: the same `Arc`s `entity_data` holds, so a
     /// step that writes a large field keeps one copy of it. Null for a step that did not run or wrote nothing. A

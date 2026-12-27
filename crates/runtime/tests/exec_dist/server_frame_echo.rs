@@ -80,7 +80,7 @@ fn rows(response: &EventResponse) -> Json {
 
 #[test]
 fn a_shared_frame_is_one_frame_for_every_trait_bound_to_it() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let rows = rows(&run(&server, "WRITE", "Writer"));
     assert_eq!(rows["$shared::Doc"]["v"], json!("written"));
     assert!(rows.get("Writer").is_none() && rows.get("Sibling").is_none(), "{rows}");
@@ -88,7 +88,7 @@ fn a_shared_frame_is_one_frame_for_every_trait_bound_to_it() {
 
 #[test]
 fn a_private_frame_stays_with_its_trait_and_its_entitys_other_traits_do_not_see_it() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let rows = rows(&run(&server, "COUNT", "Private"));
     assert_eq!(rows["Private"]["n"], json!(3));
     assert!(rows.get("Bystander").is_none(), "{rows}");
@@ -96,7 +96,7 @@ fn a_private_frame_stays_with_its_trait_and_its_entitys_other_traits_do_not_see_
 
 #[test]
 fn control_with_no_frame_written_there_are_no_rows_to_echo() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let response = run(&server, "NOTHING_HANDLES_THIS", "Writer");
     assert!(response.frames.as_ref().is_none_or(|delta| delta.ops.is_empty() && delta.from == delta.to), "{:?}", response.frames);
 }
@@ -178,7 +178,7 @@ fn bump_rows_bytes(server: &EmbeddedServer, requests: usize) -> (usize, Vec<Json
 
 #[test]
 fn a_counter_only_request_carries_the_counter_and_never_the_held_list() {
-    let server = EmbeddedServer::new(list_schema(false)).unwrap();
+    let server = EmbeddedServer::new(list_schema(false), crate::support::SCHEDULER).unwrap();
     start(&server, in_tab(mount_of("Holder")));
     let (bytes, all) = bump_rows_bytes(&server, 50);
     for rows in &all {
@@ -190,7 +190,7 @@ fn a_counter_only_request_carries_the_counter_and_never_the_held_list() {
 
 #[test]
 fn a_request_that_rewrites_the_list_with_the_value_it_holds_carries_no_list() {
-    let server = EmbeddedServer::new(list_schema(true)).unwrap();
+    let server = EmbeddedServer::new(list_schema(true), crate::support::SCHEDULER).unwrap();
     start(&server, in_tab(mount_of("Holder")));
     let (bytes, all) = bump_rows_bytes(&server, 50);
     assert!(all.iter().all(|rows| rows["Holder"].get("items").is_none()), "the record knows the client holds it");
@@ -199,7 +199,7 @@ fn a_request_that_rewrites_the_list_with_the_value_it_holds_carries_no_list() {
 
 #[test]
 fn a_mount_request_returns_the_whole_row_with_the_list() {
-    let server = EmbeddedServer::new(list_schema(false)).unwrap();
+    let server = EmbeddedServer::new(list_schema(false), crate::support::SCHEDULER).unwrap();
     let rows = rows(&start(&server, mount_of("Holder")));
     assert_eq!(rows["Holder"]["items"].as_array().map(Vec::len), Some(150), "{rows}");
     assert!(rows["Holder"].get("count").is_some());
@@ -207,7 +207,7 @@ fn a_mount_request_returns_the_whole_row_with_the_list() {
 
 #[test]
 fn control_the_request_after_a_mount_returns_only_what_it_wrote() {
-    let server = EmbeddedServer::new(list_schema(false)).unwrap();
+    let server = EmbeddedServer::new(list_schema(false), crate::support::SCHEDULER).unwrap();
     start(&server, in_tab(mount_of("Holder")));
     let after = rows(&run_tab(&server, "BUMP", "Holder"));
     assert!(only_id_and(&after, "Holder", &["count"]), "{after}");
@@ -238,7 +238,7 @@ fn doc_schema(extra_traits: Vec<Json>) -> OrbitalSchema {
 
 #[test]
 fn a_shared_frames_written_field_alone_reaches_every_bound_trait() {
-    let server = EmbeddedServer::new(doc_schema(vec![])).unwrap();
+    let server = EmbeddedServer::new(doc_schema(vec![]), crate::support::SCHEDULER).unwrap();
     let rows = rows(&run(&server, "WRITE_V", "WriterA"));
     assert_eq!(rows["$shared::Doc3"]["v"], json!("written"), "{rows}");
     assert!(only_id_and(&rows, "$shared::Doc3", &["v"]), "{rows}");
@@ -246,7 +246,7 @@ fn a_shared_frames_written_field_alone_reaches_every_bound_trait() {
 
 #[test]
 fn control_a_shared_field_no_trait_wrote_is_absent_from_every_row() {
-    let server = EmbeddedServer::new(doc_schema(vec![])).unwrap();
+    let server = EmbeddedServer::new(doc_schema(vec![]), crate::support::SCHEDULER).unwrap();
     let rows = rows(&run(&server, "WRITE_V", "WriterA"));
     assert!(rows["$shared::Doc3"].get("w").is_none() && rows["$shared::Doc3"].get("x").is_none(), "{rows}");
 }
@@ -278,14 +278,14 @@ fn cascade_schema(second_writes: Json) -> OrbitalSchema {
 
 #[test]
 fn cascade_steps_writing_the_same_field_leave_the_last_value() {
-    let server = EmbeddedServer::new(cascade_schema(json!([["set", "@entity.v", "two"]]))).unwrap();
+    let server = EmbeddedServer::new(cascade_schema(json!([["set", "@entity.v", "two"]])), crate::support::SCHEDULER).unwrap();
     let rows = rows(&run(&server, "GO", "First"));
     assert_eq!(rows["$shared::Doc3"]["v"], json!("two"), "{rows}");
 }
 
 #[test]
 fn cascade_steps_writing_different_fields_leave_both() {
-    let server = EmbeddedServer::new(cascade_schema(json!([["set", "@entity.w", "second"]]))).unwrap();
+    let server = EmbeddedServer::new(cascade_schema(json!([["set", "@entity.w", "second"]])), crate::support::SCHEDULER).unwrap();
     let rows = rows(&run(&server, "GO", "First"));
     let frame = &rows["$shared::Doc3"];
     assert_eq!(frame["v"], json!("one"), "{rows}");
@@ -314,7 +314,7 @@ fn quiet_schema() -> OrbitalSchema {
 
 #[test]
 fn a_step_that_wrote_nothing_still_has_its_row_with_no_fields() {
-    let server = EmbeddedServer::new(quiet_schema()).unwrap();
+    let server = EmbeddedServer::new(quiet_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     let rows = rows(&run_tab(&server, "PING", "Pinger"));
     assert!(rows.get("Pinger").is_some(), "the stepped trait has no row: {rows}");
@@ -323,7 +323,7 @@ fn a_step_that_wrote_nothing_still_has_its_row_with_no_fields() {
 
 #[test]
 fn control_a_trait_that_did_not_step_and_whose_frame_was_not_written_has_no_row() {
-    let server = EmbeddedServer::new(quiet_schema()).unwrap();
+    let server = EmbeddedServer::new(quiet_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     let rows = rows(&run_tab(&server, "PING", "Pinger"));
     assert!(rows.get("Idle").is_none(), "{rows}");
@@ -331,7 +331,7 @@ fn control_a_trait_that_did_not_step_and_whose_frame_was_not_written_has_no_row(
 
 #[test]
 fn a_request_that_changes_nothing_carries_no_earlier_fields() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     run_tab(&server, "WRITE", "Writer");
     let later = rows(&run_tab(&server, "NOTHING_HANDLES_THIS", "Sibling"));
@@ -366,7 +366,7 @@ fn failing_schema(with_failure: bool) -> OrbitalSchema {
 
 #[test]
 fn a_step_that_fails_reports_the_sets_it_applied_and_not_the_one_that_failed_or_the_ones_it_skipped() {
-    let server = EmbeddedServer::new(failing_schema(true)).unwrap();
+    let server = EmbeddedServer::new(failing_schema(true), crate::support::SCHEDULER).unwrap();
     let rows = rows(&run(&server, "GO", "Fails"));
     assert_eq!(rows["Fails"]["v"], json!("applied"), "{rows}");
     assert!(rows["Fails"].get("w").is_none() && rows["Fails"].get("x").is_none(), "{rows}");
@@ -374,7 +374,7 @@ fn a_step_that_fails_reports_the_sets_it_applied_and_not_the_one_that_failed_or_
 
 #[test]
 fn control_the_same_step_without_the_failure_reports_all_three_sets() {
-    let server = EmbeddedServer::new(failing_schema(false)).unwrap();
+    let server = EmbeddedServer::new(failing_schema(false), crate::support::SCHEDULER).unwrap();
     let rows = rows(&run(&server, "GO", "Fails"));
     assert_eq!(rows["Fails"]["w"], json!("also"), "{rows}");
     assert_eq!(rows["Fails"]["x"], json!("after"), "{rows}");
@@ -429,7 +429,7 @@ fn viewed(server: &EmbeddedServer, event: &str, target: &str) -> (EventResponse,
 
 #[test]
 fn the_client_view_drops_an_emit_only_server_traits_listen_to() {
-    let server = EmbeddedServer::new(handoff_schema()).unwrap();
+    let server = EmbeddedServer::new(handoff_schema(), crate::support::SCHEDULER).unwrap();
     let (full, view) = viewed(&server, "GO", "Source");
     assert!(emitted_names(&full).contains(&"HANDOFF".to_string()), "in-process consumers keep the full response");
     assert!(!emitted_names(&view).contains(&"HANDOFF".to_string()), "{:?}", emitted_names(&view));
@@ -437,7 +437,7 @@ fn the_client_view_drops_an_emit_only_server_traits_listen_to() {
 
 #[test]
 fn control_the_client_view_keeps_an_emit_a_client_run_trait_listens_to() {
-    let server = EmbeddedServer::new(handoff_schema()).unwrap();
+    let server = EmbeddedServer::new(handoff_schema(), crate::support::SCHEDULER).unwrap();
     let (_, view) = viewed(&server, "GO", "Source");
     let paint = view.emitted_events.iter().find(|e| e.event == "PAINT").expect("PAINT kept");
     assert_eq!(serde_json::to_value(&paint.payload).unwrap(), json!({}), "the listener neither reads nor declares a field (G-CROSS-470)");
@@ -449,7 +449,7 @@ fn control_a_client_listener_keeps_the_payload_fields_its_event_declares_though_
     let painter = &mut schema["orbitals"][0]["traits"][1];
     painter["stateMachine"]["events"] = json!([{ "key": "SHOW", "payloadSchema": [{ "name": "reads", "type": "string", "required": true }] }]);
     painter["stateMachine"]["transitions"][0]["effects"] = json!([]);
-    let server = EmbeddedServer::new(from_json_value(&schema).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&schema).unwrap(), crate::support::SCHEDULER).unwrap();
     let mut full = run(&server, "GO", "Source");
     server.kernel().stamp_emitted_sources(&mut full);
     let view = server.kernel().client_view_for(full, None).unwrap();
@@ -461,14 +461,14 @@ fn control_a_client_listener_keeps_the_payload_fields_its_event_declares_though_
 
 #[test]
 fn control_the_client_view_keeps_an_external_emit() {
-    let server = EmbeddedServer::new(handoff_schema()).unwrap();
+    let server = EmbeddedServer::new(handoff_schema(), crate::support::SCHEDULER).unwrap();
     let (_, view) = viewed(&server, "GO", "Source");
     assert!(emitted_names(&view).contains(&"OUTSIDE".to_string()), "{:?}", emitted_names(&view));
 }
 
 #[test]
 fn the_client_view_drops_an_external_emit_a_server_trait_consumes() {
-    let server = EmbeddedServer::new(handoff_schema()).unwrap();
+    let server = EmbeddedServer::new(handoff_schema(), crate::support::SCHEDULER).unwrap();
     let (full, view) = viewed(&server, "GO", "Source");
     assert!(emitted_names(&full).contains(&"ASK_PEER".to_string()));
     assert!(!emitted_names(&view).contains(&"ASK_PEER".to_string()), "{:?}", emitted_names(&view));
@@ -476,7 +476,7 @@ fn the_client_view_drops_an_external_emit_a_server_trait_consumes() {
 
 #[test]
 fn control_the_client_view_keeps_an_emit_whose_emitter_is_client_run() {
-    let server = EmbeddedServer::new(handoff_schema()).unwrap();
+    let server = EmbeddedServer::new(handoff_schema(), crate::support::SCHEDULER).unwrap();
     let (_, view) = viewed(&server, "CLIENT_GO", "ClientSource");
     assert!(emitted_names(&view).contains(&"FROM_CLIENT".to_string()), "{:?}", emitted_names(&view));
 }
@@ -484,21 +484,21 @@ fn control_the_client_view_keeps_an_emit_whose_emitter_is_client_run() {
 // A deferred completion pushed to the tab carries its payload only when the completing trait runs on the client.
 #[test]
 fn a_server_trait_completion_carries_no_payload_to_the_browser() {
-    let server = EmbeddedServer::new(handoff_schema()).unwrap();
+    let server = EmbeddedServer::new(handoff_schema(), crate::support::SCHEDULER).unwrap();
     let payload = from_json_value(&json!({ "text": "big" })).unwrap();
     assert_eq!(server.kernel().browser_completion_payload("Source", &payload), orbital_core_base::value::Value::Null);
 }
 
 #[test]
 fn control_a_client_trait_completion_keeps_its_payload() {
-    let server = EmbeddedServer::new(handoff_schema()).unwrap();
+    let server = EmbeddedServer::new(handoff_schema(), crate::support::SCHEDULER).unwrap();
     let payload: orbital_core_base::value::Value = from_json_value(&json!({ "text": "big" })).unwrap();
     assert_eq!(server.kernel().browser_completion_payload("ClientSource", &payload), payload);
 }
 
 #[test]
 fn the_client_view_keeps_an_emit_only_a_pattern_prop_names() {
-    let server = EmbeddedServer::new(handoff_schema()).unwrap();
+    let server = EmbeddedServer::new(handoff_schema(), crate::support::SCHEDULER).unwrap();
     let (full, view) = viewed(&server, "GO", "Source");
     assert!(emitted_names(&full).contains(&"ASKED".to_string()));
     assert!(emitted_names(&view).contains(&"ASKED".to_string()), "a chat-bar sendEvent names it: {:?}", emitted_names(&view));
@@ -506,7 +506,7 @@ fn the_client_view_keeps_an_emit_only_a_pattern_prop_names() {
 
 #[test]
 fn control_the_client_view_drops_a_server_only_emit_no_pattern_prop_names() {
-    let server = EmbeddedServer::new(handoff_schema()).unwrap();
+    let server = EmbeddedServer::new(handoff_schema(), crate::support::SCHEDULER).unwrap();
     let (full, view) = viewed(&server, "GO", "Source");
     assert!(emitted_names(&full).contains(&"QUIET".to_string()));
     assert!(!emitted_names(&view).contains(&"QUIET".to_string()), "{:?}", emitted_names(&view));
@@ -543,7 +543,7 @@ fn a_server_fetch_mount_keeps_its_external_emit_for_a_client_listener() {
             "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "TodoFetcher" }, { "ref": "TodoView" }] }]
         }]
     })).unwrap();
-    let server = EmbeddedServer::new(schema.clone()).unwrap();
+    let server = EmbeddedServer::new(schema.clone(), crate::support::SCHEDULER).unwrap();
     let full = start(&server, EventRequest {
         event: "INIT".to_string(),
         mount: Some(vec![MountSeed { r#trait: "TodoFetcher".to_string(), event: LifecycleEvent::Init }]),
@@ -559,7 +559,7 @@ fn a_server_fetch_mount_keeps_its_external_emit_for_a_client_listener() {
     let projected = server.kernel().client_view_for(projected, None).unwrap();
     assert_eq!(emitted_names(&projected), ["TODOS_LOADED"], "{projected:?}");
 
-    let client = EmbeddedKernel::new(schema, "todo-tab").unwrap();
+    let client = EmbeddedKernel::new(schema, "todo-tab", crate::support::SCHEDULER).unwrap();
     let folded = client.apply_server_response(&projected, &HashSet::new()).unwrap();
     assert_eq!(folded.response.states.get("TodoView"), Some(&"ready".to_string()));
     assert!(folded.response.client_effects_by_trait.as_ref().is_some_and(|effects|
@@ -603,7 +603,7 @@ fn mount_both() -> EventRequest {
 // EXEC-DIST-7 (G-ORB-051): a trait that stepped before a sibling wrote the shared row reports the fresh value.
 #[test]
 fn a_mount_batch_reports_the_final_shared_row_to_a_trait_that_stepped_before_its_sibling_wrote() {
-    let server = EmbeddedServer::new(mount_batch_schema(true)).unwrap();
+    let server = EmbeddedServer::new(mount_batch_schema(true), crate::support::SCHEDULER).unwrap();
     let rows = rows(&start(&server, mount_both()));
     assert_eq!(rows["$shared::Doc3"]["v"], json!("fresh"), "{rows}");
     assert!(rows.get("Early").is_none() && rows.get("Late").is_none(), "{rows}");
@@ -611,7 +611,7 @@ fn a_mount_batch_reports_the_final_shared_row_to_a_trait_that_stepped_before_its
 
 #[test]
 fn control_a_mount_batch_where_no_sibling_writes_keeps_the_default() {
-    let server = EmbeddedServer::new(mount_batch_schema(false)).unwrap();
+    let server = EmbeddedServer::new(mount_batch_schema(false), crate::support::SCHEDULER).unwrap();
     let rows = rows(&start(&server, mount_both()));
     assert_eq!(rows["$shared::Doc3"]["v"], json!(""), "{rows}");
 }
@@ -636,7 +636,7 @@ fn an_intrinsic_field_of_a_shared_entity_reaches_the_client_in_its_traits_own_fr
         }]
     }))
     .unwrap();
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     let rows = rows(&run(&server, "NEXT", "A"));
     assert_eq!(rows["A"]["page"], json!(2), "{rows}");
     assert!(rows["$shared::Pg"].get("page").is_none(), "{rows}");
@@ -699,7 +699,7 @@ fn held_schema_with(holder_dispatch: &str) -> OrbitalSchema {
 
 #[test]
 fn the_client_view_keeps_a_server_traits_held_field_no_browser_step_reads_on_the_host() {
-    let server = EmbeddedServer::new(held_schema()).unwrap();
+    let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     let (full, view) = viewed(&server, "GO", "Holder");
     assert_eq!(rows(&full)["Holder"]["blob"], json!("a-large-held-value"), "in-process consumers keep every written field");
     let shown = rows(&view);
@@ -709,7 +709,7 @@ fn the_client_view_keeps_a_server_traits_held_field_no_browser_step_reads_on_the
 
 #[test]
 fn control_the_client_view_of_a_server_trait_keeps_only_the_field_a_render_reads() {
-    let server = EmbeddedServer::new(held_schema()).unwrap();
+    let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     let (_, view) = viewed(&server, "GO", "Holder");
     let shown = rows(&view);
     assert_eq!(shown["Holder"]["label"], json!("shown"), "a render reads it, inside text: {shown}");
@@ -719,7 +719,7 @@ fn control_the_client_view_of_a_server_trait_keeps_only_the_field_a_render_reads
 
 #[test]
 fn control_the_client_view_of_a_client_trait_keeps_the_fields_a_browser_step_reads() {
-    let server = EmbeddedServer::new(held_schema_with("client")).unwrap();
+    let server = EmbeddedServer::new(held_schema_with("client"), crate::support::SCHEDULER).unwrap();
     let (_, view) = viewed(&server, "GO", "Holder");
     let shown = rows(&view);
     assert_eq!(shown["Holder"]["label"], json!("shown"), "a render reads it, inside text: {shown}");
@@ -728,7 +728,7 @@ fn control_the_client_view_of_a_client_trait_keeps_the_fields_a_browser_step_rea
 }
 
 fn browser_view_naming_no_client(stateful: bool) -> Json {
-    let server = EmbeddedServer::new(held_schema()).unwrap();
+    let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     server.set_stateful(stateful);
     // A wire request on the program's own door: the gate is not what this view test measures (G-CROSS-959 deny by default).
     let browser = orbital_core_runtime::kernel::request::RequestCaller { wire: true, client: Some(false), ..Default::default() };
@@ -755,7 +755,7 @@ fn control_a_stateless_server_sends_every_field_the_browser_carries_back() {
 
 #[test]
 fn the_client_view_keeps_only_what_a_client_trait_bound_to_a_shared_frame_reads() {
-    let server = EmbeddedServer::new(held_schema()).unwrap();
+    let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     let (_, view) = viewed(&server, "GO", "PadWriter");
     let shown = rows(&view);
     assert_eq!(shown["$shared::Pad"]["a"], json!("1"), "{shown}");
@@ -764,7 +764,7 @@ fn the_client_view_keeps_only_what_a_client_trait_bound_to_a_shared_frame_reads(
 
 #[test]
 fn control_a_render_that_reads_the_whole_entity_keeps_every_field() {
-    let server = EmbeddedServer::new(held_schema()).unwrap();
+    let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     let (_, view) = viewed(&server, "GO", "Whole");
     let shown = rows(&view);
     assert_eq!((shown["Whole"]["x"].clone(), shown["Whole"]["y"].clone()), (json!("1"), json!("2")), "{shown}");
@@ -772,7 +772,7 @@ fn control_a_render_that_reads_the_whole_entity_keeps_every_field() {
 
 #[test]
 fn control_an_unversioned_delta_reaches_the_browser_whole() {
-    let server = EmbeddedServer::new(held_schema()).unwrap();
+    let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     let mut full = run(&server, "GO", "Holder");
     if let Some(delta) = full.frames.as_mut() {
         delta.session = None;
@@ -799,7 +799,7 @@ fn shelf_frame() -> (Json, Json) {
         }]
     }))
     .unwrap();
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     let full = start(&server, mount_of("Holder"));
     let view = server.kernel().client_view_for(full.clone(), None).unwrap();
     (rows(&full), rows(&view))
@@ -841,7 +841,7 @@ fn payload_schema(whole: bool) -> OrbitalSchema {
 }
 
 fn painted_payload(whole: bool) -> (Json, Json) {
-    let server = EmbeddedServer::new(payload_schema(whole)).unwrap();
+    let server = EmbeddedServer::new(payload_schema(whole), crate::support::SCHEDULER).unwrap();
     let mut full = run(&server, "GO", "Source");
     server.kernel().stamp_emitted_sources(&mut full);
     let view = server.kernel().client_view_for(full.clone(), None).unwrap();
@@ -887,7 +887,7 @@ fn live_candidates(emitter: &str) -> Vec<String> {
         }]
     }))
     .unwrap();
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     let response: EventResponse = from_json_value(&json!({
         "emittedEvents": [{ "event": "SAID", "source": { "orbital": "Main", "trait": emitter } }]
     }))

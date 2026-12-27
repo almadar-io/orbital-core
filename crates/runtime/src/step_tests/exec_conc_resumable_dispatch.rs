@@ -485,7 +485,7 @@ fn build(setup: &Setup, resumable: bool) -> (Arc<RuntimeKernel>, Arc<dyn EntityS
         let id = row.as_object().unwrap()["id"].as_str().unwrap().to_string();
         store.write(entity, &id, &row).unwrap();
     }
-    let mut config = KernelConfig::default();
+    let mut config = KernelConfig::new(crate::support::SCHEDULER);
     if setup.service.is_some() {
         config.service_handler = Some(if resumable {
             Arc::new(HostAnswered) as Arc<dyn ServiceHandler>
@@ -1146,7 +1146,7 @@ fn embedded_server(setup: &Setup) -> (EmbeddedServer, Arc<dyn EntitySource>) {
         store.write(entity, &id, &row).unwrap();
     }
     let schema: OrbitalSchema = from_json_value(&setup.schema).unwrap();
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     server.mount(setup.mounted.iter().map(|t| t.to_string()).collect());
     crate::support::mount_session(&server, &orbital_of(setup), SESSION);
     (server, store)
@@ -2250,7 +2250,7 @@ fn api_web() -> Json {
 
 fn placed_kernel(program: &Json, unit: Option<&str>) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
-    let config = KernelConfig { unit: unit.map(str::to_string), ..KernelConfig::default() };
+    let config = KernelConfig { unit: unit.map(str::to_string), ..KernelConfig::new(crate::support::SCHEDULER) };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(from_json_value::<OrbitalSchema>(&program).unwrap()).unwrap();
     (kernel, store)

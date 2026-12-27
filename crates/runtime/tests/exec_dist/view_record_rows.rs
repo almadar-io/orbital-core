@@ -101,7 +101,7 @@ fn held_row_frames(server: &EmbeddedServer) -> Vec<String> {
 
 #[test]
 fn a_row_dropped_before_its_dispatch_seals_leaves_no_frame_in_the_program_record() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     for n in 0..ROWS {
         let key = format!("conn-{n}");
         program_send(&server, "GO", &key);
@@ -118,7 +118,7 @@ fn a_row_dropped_before_its_dispatch_seals_leaves_no_frame_in_the_program_record
 
 #[test]
 fn control_rows_sealed_by_their_own_dispatch_leave_no_frame_in_the_program_record() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     for n in 0..ROWS {
         let key = format!("conn-{n}");
         program_send(&server, "GO", &key);
@@ -130,7 +130,7 @@ fn control_rows_sealed_by_their_own_dispatch_leave_no_frame_in_the_program_recor
 
 #[test]
 fn control_a_client_sent_a_keyed_rows_frame_receives_its_del_when_the_row_ends() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "CallerOrbital", "tab");
     let sent = send(&server, request("GO", "A", Some("tab")));
     let put = sent.frames.expect("the row's frame is sent").ops;
@@ -169,9 +169,9 @@ fn client_folds_go(keyed: bool) -> Result<(), String> {
 }
 
 fn client_folds_altered_go(keyed: bool, alter: impl Fn(&mut String, &mut ValueMap)) -> Result<(), String> {
-    let server = EmbeddedServer::new(slot_schema(keyed)).unwrap();
+    let server = EmbeddedServer::new(slot_schema(keyed), crate::support::SCHEDULER).unwrap();
     server.set_stateful(true);
-    let client = EmbeddedKernel::new(slot_schema(keyed), "tab").unwrap();
+    let client = EmbeddedKernel::new(slot_schema(keyed), "tab", crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "CallerOrbital", "tab");
     let sent = send(&server, request("GO", "A", Some("tab")));
     let mut answer = sent.client_view.clone().map_or(sent, |view| *view);

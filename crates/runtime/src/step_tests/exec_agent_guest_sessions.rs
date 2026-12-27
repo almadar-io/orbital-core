@@ -63,7 +63,7 @@ fn opener(transitions: serde_json::Value) -> Arc<RuntimeKernel> {
 
 /// [`opener`] whose program declares `os_grants` (null: none).
 fn opener_granted(transitions: serde_json::Value, os_grants: serde_json::Value) -> Arc<RuntimeKernel> {
-    opener_configured(transitions, os_grants, KernelConfig::default())
+    opener_configured(transitions, os_grants, KernelConfig::new(crate::support::SCHEDULER))
 }
 
 fn opener_configured(transitions: serde_json::Value, os_grants: serde_json::Value, config: KernelConfig) -> Arc<RuntimeKernel> {
@@ -563,7 +563,7 @@ fn refused_at_load(options: serde_json::Value) -> String {
             ["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
         ] }
     ]);
-    opener_loaded(transitions, serde_json::Value::Null, serde_json::Value::Null, KernelConfig::default())
+    opener_loaded(transitions, serde_json::Value::Null, serde_json::Value::Null, KernelConfig::new(crate::support::SCHEDULER))
         .err()
         .expect("the program is refused at load")
 }
@@ -745,7 +745,7 @@ fn browser_stage() -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Client,
         Arc::new(InMemoryEntityCache::new()),
-        KernelConfig::for_environment(RuntimeEnvironment::Client),
+        KernelConfig::for_environment(RuntimeEnvironment::Client, crate::support::SCHEDULER),
     );
     kernel.register_schema(schema).unwrap();
     kernel
@@ -2209,7 +2209,7 @@ fn local_env_opener_of(guest: serde_json::Value, held: serde_json::Value, env: s
         }]
     }))
     .unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", from_json_value(&json!({ "program": guest })).unwrap()).unwrap();
     kernel
@@ -2487,7 +2487,7 @@ mod host_ticks_unwatched_guests {
             ] },
             { "from": "idle", "to": "idle", "event": "SHUT", "effects": [["program/close", "@entity.guest", { "emit": { "success": "ANSWERED", "failure": "REFUSED" } }]] }
         ]));
-        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         kernel.set_guest_hosting(Arc::new(CountingHosting(Arc::new(CountingHost { kernel: guest_kernel, counts: Arc::clone(counts) }))));
         kernel
     }
@@ -2592,7 +2592,7 @@ mod guest_clock {
     }
 
     fn pinned() -> KernelConfig {
-        KernelConfig { clock: Some(Arc::new(|| PINNED) as orbital_core_runtime::config::DispatchClock), ..KernelConfig::default() }
+        KernelConfig { clock: Some(Arc::new(|| PINNED) as orbital_core_runtime::config::DispatchClock), ..KernelConfig::new(crate::support::SCHEDULER) }
     }
 
     fn stamps(got: &serde_json::Value) -> Vec<String> {
@@ -2614,7 +2614,7 @@ mod guest_clock {
 
     #[test]
     fn control_an_opener_on_the_wall_clock_gives_its_guest_the_wall_clock() {
-        let kernel = opened(KernelConfig::default());
+        let kernel = opened(KernelConfig::new(crate::support::SCHEDULER));
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "STAMP", Value::Null).unwrap();
         let got = stamps(&entity(&kernel)["got"]);
         assert!(got.len() == 1 && got[0].as_str() > PINNED_ISO, "{}", entity(&kernel));
@@ -2988,7 +2988,7 @@ mod kernel_step {
     }
 
     fn stepping_over(guest: serde_json::Value, grants: serde_json::Value, requests: &[serde_json::Value]) -> Arc<RuntimeKernel> {
-        stepping_configured(guest, grants, requests, KernelConfig::default())
+        stepping_configured(guest, grants, requests, KernelConfig::new(crate::support::SCHEDULER))
     }
 
     fn stepping_configured(guest: serde_json::Value, grants: serde_json::Value, requests: &[serde_json::Value], config: KernelConfig) -> Arc<RuntimeKernel> {
@@ -3666,7 +3666,7 @@ mod kernel_step {
     }
 
     fn reading(op: &str, requests: &[serde_json::Value]) -> Arc<RuntimeKernel> {
-        stepping_reading(op, stepped_guest(), step_grant(), requests, KernelConfig::default())
+        stepping_reading(op, stepped_guest(), step_grant(), requests, KernelConfig::new(crate::support::SCHEDULER))
     }
 
     fn with_want(mut req: serde_json::Value, want: serde_json::Value) -> serde_json::Value {
@@ -3731,7 +3731,7 @@ mod kernel_step {
         let failure = |kernel: &RuntimeKernel| step(kernel, 0)["failure"].as_str().unwrap_or_default().to_string();
         assert!(failure(&kernel).contains("a tick has no arms"), "{}", failure(&kernel));
         assert!(run(&kernel, "STEP_1")["got"]["failure"].as_str().is_some_and(|m| m.contains("`want` is kernel/step's")));
-        let ungranted = stepping_reading("kernel/guards", stepped_guest(), serde_json::Value::Null, &[request("GO", json!({}))], KernelConfig::default());
+        let ungranted = stepping_reading("kernel/guards", stepped_guest(), serde_json::Value::Null, &[request("GO", json!({}))], KernelConfig::new(crate::support::SCHEDULER));
         assert!(failure(&ungranted).contains("kernel/guards: denied"), "{}", failure(&ungranted));
     }
 
@@ -3759,14 +3759,14 @@ mod kernel_step {
     }
 
     fn indexed(requests: &[serde_json::Value]) -> Arc<RuntimeKernel> {
-        stepping_reading("kernel/index", indexed_guest(), step_grant(), requests, KernelConfig::default())
+        stepping_reading("kernel/index", indexed_guest(), step_grant(), requests, KernelConfig::new(crate::support::SCHEDULER))
     }
 
     /// The pages `kernel/index` `mounts` marks `initial`, for an `indexed_guest` whose orbital B declares `pages`.
     fn initial_pages(pages: serde_json::Value) -> Vec<String> {
         let mut guest = indexed_guest();
         guest["orbitals"][1]["pages"] = pages;
-        let got = step(&stepping_reading("kernel/index", guest, step_grant(), &[json!({ "want": ["mounts"] })], KernelConfig::default()), 0);
+        let got = step(&stepping_reading("kernel/index", guest, step_grant(), &[json!({ "want": ["mounts"] })], KernelConfig::new(crate::support::SCHEDULER)), 0);
         got["mounts"].as_array().unwrap_or_else(|| panic!("mounts: {got}")).iter().filter(|m| m["initial"] == json!(true)).map(|m| m["page"].as_str().unwrap_or_default().to_string()).collect()
     }
 
@@ -3847,7 +3847,7 @@ mod kernel_step {
     }
 
     fn facts(requests: &[serde_json::Value]) -> Arc<RuntimeKernel> {
-        stepping_reading("kernel/index", facts_guest(), step_grant(), requests, KernelConfig::default())
+        stepping_reading("kernel/index", facts_guest(), step_grant(), requests, KernelConfig::new(crate::support::SCHEDULER))
     }
 
     #[test]
@@ -3903,7 +3903,7 @@ mod kernel_step {
 
     #[test]
     fn index_owners_answers_the_declared_step_owner_and_per_of_each_trait() {
-        let kernel = stepping_reading("kernel/index", owners_guest(), step_grant(), &[json!({ "want": ["owners"] })], KernelConfig::default());
+        let kernel = stepping_reading("kernel/index", owners_guest(), step_grant(), &[json!({ "want": ["owners"] })], KernelConfig::new(crate::support::SCHEDULER));
         let got = step(&kernel, 0);
         let rows = got["owners"].as_array().expect("owners rows");
         assert_eq!(rows.len(), 2, "{got}");
@@ -3914,7 +3914,7 @@ mod kernel_step {
 
     #[test]
     fn control_index_without_owners_in_want_omits_it() {
-        let kernel = stepping_reading("kernel/index", owners_guest(), step_grant(), &[json!({}), json!({ "want": ["hosts"] })], KernelConfig::default());
+        let kernel = stepping_reading("kernel/index", owners_guest(), step_grant(), &[json!({}), json!({ "want": ["hosts"] })], KernelConfig::new(crate::support::SCHEDULER));
         assert!(step(&kernel, 0).get("owners").is_none());
         assert!(step(&kernel, 1).get("owners").is_none());
     }
@@ -3949,7 +3949,7 @@ mod kernel_step {
             { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", open_options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
             { "from": "idle", "to": "idle", "event": "STEP_0", "effects": [["set", "@entity.got", ["kernel/index", "@entity.guest", { "want": ["browser"] }]]] }
         ]);
-        let kernel = opener_configured(transitions, step_grant(), KernelConfig::default());
+        let kernel = opener_configured(transitions, step_grant(), KernelConfig::new(crate::support::SCHEDULER));
         let program: Value = from_json_value(&json!({ "program": browser_guest() })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
         step(&kernel, 0)
@@ -3979,7 +3979,7 @@ mod kernel_step {
             transitions.push(json!({ "from": "idle", "to": "idle", "event": format!("STEP_{n}"), "effects": [["set", "@entity.got", query]] }));
         }
         let grants = json!({ "sched": [{ "target": "introspect", "kinds": ["read"] }] });
-        let kernel = opener_configured(serde_json::Value::Array(transitions), grants, KernelConfig::default());
+        let kernel = opener_configured(serde_json::Value::Array(transitions), grants, KernelConfig::new(crate::support::SCHEDULER));
         let program: Value = from_json_value(&json!({ "program": owners_guest() })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
         kernel
@@ -4148,7 +4148,7 @@ mod kernel_step {
         let mut in_a_leg = request("GO", json!({ "v": 4 }));
         in_a_leg["leg"] = json!("leg-1");
         // Report: Enforce refuses `commit`/`leg` at load; the subject is kernel/step refusing them at run time.
-        let report = KernelConfig { load_check: orbital_core_runtime::config::LoadCheck::Report, ..KernelConfig::default() };
+        let report = KernelConfig { load_check: orbital_core_runtime::config::LoadCheck::Report, ..KernelConfig::new(crate::support::SCHEDULER) };
         let kernel = stepping_configured(stepped_guest(), step_grant(), &[committing, in_a_leg, request("GO", json!({ "v": 4 }))], report);
         let failure = refusal(&kernel, "STEP_0");
         assert!(failure.contains("kernel/step: unsupported option \"commit\""), "the table declares no `commit`: {failure}");
@@ -4764,7 +4764,7 @@ mod hosted_step {
             ] }
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
         if hosted {
-            let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+            let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
             kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::clone(&reads), interposed: None, tail: None }))));
         }
         let program: Value = from_json_value(&json!({ "program": reading_guest() })).unwrap();
@@ -4804,7 +4804,7 @@ mod hosted_step {
             { "from": "idle", "to": "idle", "event": "STEP", "effects": [step] },
             { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.got", "@payload.value.answers.0.step"]] }
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
-        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default(), interposed: None, tail: None }))));
         let program: Value = from_json_value(&json!({ "program": bumping_guest() })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
@@ -4822,7 +4822,7 @@ mod hosted_step {
                 ["set", "@entity.got", ["kernel/step", "@entity.guest", { "trait": "Bump", "from": "idle", "delivery": { "at": 0 }, "payload": {} }]]
             ] }
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
-        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default(), interposed: Some(interposed), tail: None }))));
         let mut guest = bumping_guest();
         let bump = &mut guest["orbitals"][0]["traits"][0];
@@ -4871,7 +4871,7 @@ mod hosted_step {
                 ["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] }
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
-        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::default(), interposed: None, tail: None }))));
         let program: Value = from_json_value(&json!({ "program": faced_guest() })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
@@ -4890,9 +4890,9 @@ mod hosted_step {
                 ["program/open", "@payload.program", { "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] },
             { "from": "idle", "to": "idle", "event": "READ", "effects": [read] }
-        ]), json!({ "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] }), KernelConfig::default());
+        ]), json!({ "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] }), KernelConfig::new(crate::support::SCHEDULER));
         if hosted {
-            let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+            let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
             kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::default(), interposed: None, tail: None }))));
         }
         let field = |name: &str| json!({ "name": name, "type": "string" });
@@ -4956,8 +4956,8 @@ mod hosted_step {
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
                 ["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] }
-        ]), held, opener_egress, KernelConfig::default());
-        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        ]), held, opener_egress, KernelConfig::new(crate::support::SCHEDULER));
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default(), interposed: None, tail: None }))));
         let payload: Value = from_json_value(&json!({ "program": program })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", payload).unwrap();
@@ -5250,7 +5250,7 @@ mod hosted_step {
             ] }
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
         if hosted {
-            let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+            let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
             kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::clone(&reads), interposed: None, tail: None }))));
         }
         let program: Value = from_json_value(&json!({ "program": asking_guest() })).unwrap();
@@ -5318,7 +5318,7 @@ mod hosted_step {
                 { "from": "idle", "to": "idle", "event": "STEP", "effects": [["kernel/submit", "@entity.guest", [{ "commit": request }], { "emit": { "success": "KEPT", "failure": "REFUSED" } }]] },
                 { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.got", "@payload.value.answers.0"]] }
             ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
-            let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+            let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
             kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default(), interposed: None, tail: Some(tail) }))));
             let program: Value = from_json_value(&json!({ "program": program })).unwrap();
             crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
@@ -5400,7 +5400,7 @@ mod hosted_step {
                     ["set", "@entity.got", ["kernel/step", "@entity.guest", { "trait": "Reader", "from": "idle", "event": "READ", "payload": {}, "entity": { "id": "stepped" } }]]
                 ] }
             ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
-            let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+            let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
             kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default(), interposed: None, tail: Some(Tail::Dropped) }))));
             let program: Value = from_json_value(&json!({ "program": reading_guest() })).unwrap();
             crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
@@ -5518,7 +5518,7 @@ fn self_program(fields: &[&str]) -> OrbitalSchema {
 }
 
 fn self_kernel(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     kernel
 }
@@ -6236,7 +6236,7 @@ mod guest_anonymous_writes {
             stated_program(&mut host["orbitals"][0]["traits"][0]);
         }
         let schema: OrbitalSchema = from_json_value(&host).unwrap();
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         kernel.register_schema(schema).unwrap();
         assert!(kernel.program_wide("Opener"), "the opener steps in the program session");
         let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
@@ -6505,7 +6505,7 @@ mod guest_anonymous_writes {
             }]
         }))
         .unwrap();
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         kernel.register_schema(schema).unwrap();
         let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
         crate::support::door::run(&kernel.host_turn(Some("tab-1")), "Opener", None, "GO", program).unwrap();
@@ -6622,7 +6622,7 @@ mod served_guest {
     }
 
     fn replay_config() -> KernelConfig {
-        KernelConfig { test_hosts: true, ..KernelConfig::default() }
+        KernelConfig { test_hosts: true, ..KernelConfig::new(crate::support::SCHEDULER) }
     }
 
     /// The guest opened with `options` under an opener on `config`, SEND { tag: "ra" } dispatched in s1 and then in s2,
@@ -7113,7 +7113,7 @@ mod navigate_into_a_calling_back_guest {
 
     fn navigated(locale: Option<&'static str>) -> serde_json::Value {
         let (kernel, _sink, _handles) = served(opener_schema(shop_opener_transitions(), serde_json::Value::Null, serde_json::Value::Null));
-        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         kernel.set_guest_hosting(Arc::new(Hosting(Arc::new(CallingBackHost { kernel: guest_kernel, locale }))));
         let opened = owner_event(&kernel, "GO", json!({ "program": shop(), "options": { "split": true, "integrations": "live" } }));
         assert!(opened["guest"].as_str().is_some_and(|g| g.starts_with("guest-")), "the hosted guest opens: {opened}");
@@ -7127,7 +7127,7 @@ mod navigate_into_a_calling_back_guest {
         use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelCompletionSink};
         use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes};
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
         kernel.register_schema(program).unwrap();
         let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
         let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -7369,7 +7369,7 @@ fn control_a_guest_opened_with_grants_is_answered_by_those_grants() {
             serde_json::Value::Null,
         );
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn orbital_core_runtime::entity_source::EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::new(crate::support::SCHEDULER));
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
         let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -7489,7 +7489,7 @@ mod guest_credential_read {
                 ["program/inputs", { "guest": "@entity.guest", "credentials": true }, { "emit": emit() }]
             ] }
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["spawn", "declared"] }] }));
-        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         kernel.set_guest_hosting(Arc::new(CredentialHosting(Arc::new(CredentialHost { kernel: guest_kernel, read }))));
         let program: Value = from_json_value(&json!({ "program": credential_guest() })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();

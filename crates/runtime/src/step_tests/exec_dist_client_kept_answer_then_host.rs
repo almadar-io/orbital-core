@@ -221,8 +221,8 @@ fn host(server: &orbital_core_runtime::embed::EmbeddedServer, orbital: &str, leg
 // mount's answer folds and its flight ends, then the kept read's answer folds (the order the client port keeps).
 fn enter_and_answer(kept_first: bool) -> orbital_core_runtime::embed::EmbeddedKernel {
     use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer};
-    let browser = EmbeddedKernel::new(browser_schema(), "c1").unwrap();
-    let server = EmbeddedServer::new(browser_schema()).unwrap();
+    let browser = EmbeddedKernel::new(browser_schema(), "c1", crate::support::SCHEDULER).unwrap();
+    let server = EmbeddedServer::new(browser_schema(), crate::support::SCHEDULER).unwrap();
     let seeds = browser.route_mounts("/path");
     let mount = browser.dispatch_route_mount(Some("/path"), &seeds, None, Value::Null).unwrap();
     // P-071: both seeds are `[client]`; Body's ASK to the server `Viewer` leaves as a hop, after a mount of no seeds that

@@ -14,7 +14,7 @@ use crate::kernel::reply_wait::{reply_ask, CallGate};
 use crate::row_query::RowPage;
 use orbital_core_base::js_readable::to_js_readable_json;
 use orbital_core_base::row_set::RowSetRef;
-use crate::config::{KernelConfig, ProgramHalves};
+use crate::config::{HostScheduler, KernelConfig, ProgramHalves};
 use crate::tick_clock::Calendar;
 use crate::kernel::scheduler::{drive, refuse_in_turn, Driven, OnAsk};
 use crate::kernel::viewer_dispatch::{AnswerThen, DispatchName, DispatchStart, Notice, PostTo, ViewerDispatch, ViewerReply};
@@ -415,8 +415,8 @@ pub struct EmbeddedServer {
     source: Arc<dyn EntitySource>,
     /// The client live streams the host opened, by the id it reads and closes them with.
     live_streams: Mutex<HashMap<u64, LiveStream>>,
-    /// The inbound deliveries kept open until their answer event is emitted (EXEC-INBOUND): the kernel holds them, the host's one wake timer settles them.
-    inbound_open: Mutex<OpenInbounds>,
+    /// The inbound deliveries not answered yet (EXEC-INBOUND): the kernel holds them, the host's one wake timer settles them.
+    inbound_open: Arc<Mutex<OpenInbounds>>,
 }
 
 /// [`Core`] as a posted dispatch's notice holds it: the kernel keeps the notice, so it keeps nothing of the server alive
@@ -577,6 +577,30 @@ impl Core {
         answer
     }
 
+    /// [`EmbeddedServer::next_wake_in_ms`] for a reader that is not a host call.
+    fn due_in_ms(&self, now_ms: u64) -> Option<u64> {
+        let released = (!self.released.lock().is_empty()).then_some(0);
+        self.kernel
+            .next_wake_in_ms(now_ms)
+            .into_iter()
+            .chain(self.kernel.next_host_reply_due_in_ms())
+            .chain(self.guests_next_wake_in_ms(now_ms))
+            .chain(released)
+            .chain(self.kernel.has_published_live().then_some(0))
+            .min()
+    }
+
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    fn guests_next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
+        self.kernel.guests_next_wake_in_ms(now_ms)
+    }
+
+    /// A native build keeps each hosted guest's clock itself ([`RuntimeKernel::keep_guest_clock`]).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn guests_next_wake_in_ms(&self, _now_ms: u64) -> Option<u64> {
+        None
+    }
+
     /// Open `request` through the kernel's one request lifecycle and run its plan; the answer is the kernel's, from
     /// [`RuntimeKernel::finish_request`]. A tick firing (`runTick`) is the one request the plan has no case for.
     fn start_now(&self, message: Option<&crate::kernel::Turn<'_>>, orbital: &str, request: EventRequest, caller: RequestCaller, ticket: Option<u64>, booked: Booked) -> Landed {
@@ -670,7 +694,8 @@ impl Core {
     /// A host call serves the scheduler until its dispatch replies or asks the host. Inside a message nothing is waited
     /// for, and a call nothing runnable can answer is queued: the kernel's notice concludes it.
     fn land(&self, message: Option<&crate::kernel::Turn<'_>>, ticket: Option<u64>, posted: Posted) -> Landed {
-        if message.is_none() {
+        // On scheduler threads this host's thread never waits: the kernel's notice concludes the call.
+        if message.is_none() && !self.kernel.owner_pool().threads() {
             let driven = drive(&self.kernel, posted.token, &posted.reply, &mut |_| OnAsk::Handed).map_err(|refused| dispatch_error(DispatchError::Kernel(refused)))?;
             match driven {
                 Driven::Replied => return self.conclude_now(ticket, posted),
@@ -1102,6 +1127,7 @@ impl Core {
         turn.seal_outcomes(&mut response, outcomes, entity_id, false);
         turn.echo_held_states(&mut response, trait_name, entity_id);
         self.kernel.stamp_hops(&mut response, outcomes);
+        turn.withhold_hidden(&mut response, outcomes, entity_id);
         self.kernel.stamp_emitted_sources(&mut response);
         response
     }
@@ -1188,14 +1214,14 @@ struct OsAnchorsWire {
 
 /// The row source and config of a server-role kernel whose host answers every ask except the rows `rows` holds: with a
 /// source the kernel answers row asks itself.
-fn host_answered(rows: Option<Arc<dyn EntitySource>>) -> (Arc<dyn EntitySource>, KernelConfig) {
+fn host_answered(rows: Option<Arc<dyn EntitySource>>, scheduler: HostScheduler) -> (Arc<dyn EntitySource>, KernelConfig) {
     let host = Arc::new(HostAnswered);
     let config = KernelConfig {
         environment: RuntimeEnvironment::Server,
         service_handler: Some(host.clone() as Arc<dyn ServiceHandler>),
         substrate_handler: Some(host.clone() as Arc<dyn SubstrateHandler>),
         runtime_rows_in_kernel: true,
-        ..KernelConfig::for_role(crate::config::KernelRole::Served)
+        ..KernelConfig::for_role(crate::config::KernelRole::Served, scheduler)
     };
     (rows.unwrap_or(host as Arc<dyn EntitySource>), config)
 }
@@ -1207,36 +1233,30 @@ impl EmbeddedServer {
     }
 
     /// Register an already-resolved schema in a fresh server-role kernel.
-    pub fn new(schema: OrbitalSchema) -> Result<Self, EntryError> {
-        Self::with_lazy_source(schema, None)
+    pub fn new(schema: OrbitalSchema, scheduler: HostScheduler) -> Result<Self, EntryError> {
+        Self::built(schema, None, crate::config::LoadCheck::default(), None, None, ProgramHalves::Whole, scheduler)
     }
 
-    /// [`Self::new`] for a program whose `uses lazy` orbitals the kernel loads through `lazy` on the first dispatch that
-    /// reaches them (EXEC-LOAD-2). Without a source a lazy page is the client's to open.
-    pub fn with_lazy_source(
-        schema: OrbitalSchema,
-        lazy: Option<Arc<dyn crate::kernel::lazy::LazySource>>,
-    ) -> Result<Self, EntryError> {
-        Self::built(schema, lazy, KernelConfig::default().load_check, None, None, ProgramHalves::Whole)
-    }
-
-    /// [`Self::new`] on a host that states whether another kernel runs the other half of the program (EXEC-TICK-3).
+    /// [`Self::new`] on a host that states whether another kernel runs the other half of the program (EXEC-TICK-3) and
+    /// which threads run its turns (EXEC-CONC-2). A program's `uses lazy` orbitals load through `lazy` on the first
+    /// dispatch that reaches them (EXEC-LOAD-2); without a source a lazy page is the client's to open.
     pub fn with_halves(
         schema: OrbitalSchema,
         halves: ProgramHalves,
+        scheduler: HostScheduler,
         lazy: Option<Arc<dyn crate::kernel::lazy::LazySource>>,
     ) -> Result<Self, EntryError> {
-        Self::built(schema, lazy, KernelConfig::default().load_check, None, None, halves)
+        Self::built(schema, lazy, crate::config::LoadCheck::default(), None, None, halves, scheduler)
     }
 
     /// [`Self::new`] whose kernel answers row asks from `source` itself; service and substrate asks stay the host's.
-    pub fn with_source(schema: OrbitalSchema, source: Arc<dyn EntitySource>) -> Result<Self, EntryError> {
-        Self::built(schema, None, KernelConfig::default().load_check, None, Some(source), ProgramHalves::Whole)
+    pub fn with_source(schema: OrbitalSchema, source: Arc<dyn EntitySource>, scheduler: HostScheduler) -> Result<Self, EntryError> {
+        Self::built(schema, None, crate::config::LoadCheck::default(), None, Some(source), ProgramHalves::Whole, scheduler)
     }
 
     /// [`Self::new`] whose dispatches stamp `@now` from `clock` instead of the wall clock.
-    pub fn with_clock(schema: OrbitalSchema, clock: crate::config::DispatchClock) -> Result<Self, EntryError> {
-        Self::built(schema, None, KernelConfig::default().load_check, Some(clock), None, ProgramHalves::Whole)
+    pub fn with_clock(schema: OrbitalSchema, clock: crate::config::DispatchClock, scheduler: HostScheduler) -> Result<Self, EntryError> {
+        Self::built(schema, None, crate::config::LoadCheck::default(), Some(clock), None, ProgramHalves::Whole, scheduler)
     }
 
     /// The entries the schedule this server's kernel follows recorded, as the kernel recorded them
@@ -1247,8 +1267,8 @@ impl EmbeddedServer {
     }
 
     /// [`Self::new`] whose registration runs the check at load in `load_check` mode (EXEC-LOAD-3).
-    pub fn with_load_check(schema: OrbitalSchema, load_check: crate::config::LoadCheck) -> Result<Self, EntryError> {
-        Self::built(schema, None, load_check, None, None, ProgramHalves::Whole)
+    pub fn with_load_check(schema: OrbitalSchema, load_check: crate::config::LoadCheck, scheduler: HostScheduler) -> Result<Self, EntryError> {
+        Self::built(schema, None, load_check, None, None, ProgramHalves::Whole, scheduler)
     }
 
     fn built(
@@ -1258,12 +1278,13 @@ impl EmbeddedServer {
         clock: Option<crate::config::DispatchClock>,
         rows: Option<Arc<dyn EntitySource>>,
         halves: ProgramHalves,
+        scheduler: HostScheduler,
     ) -> Result<Self, EntryError> {
         if schema.orbitals.is_empty() {
             return Err(EntryError::NoOrbitals);
         }
         orbital_core_eval::language_loader::preflight().map_err(EntryError::Language)?;
-        let (host, config) = host_answered(rows);
+        let (host, config) = host_answered(rows, scheduler);
         let source = host.clone();
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, host, KernelConfig { load_check, clock, halves, ..config });
         kernel.answer_calls_by_host();
@@ -1282,7 +1303,7 @@ impl EmbeddedServer {
             source,
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
-            inbound_open: Mutex::default(),
+            inbound_open: Arc::default(),
         };
         server.core.hear_unposted();
         Ok(server)
@@ -1300,7 +1321,7 @@ impl EmbeddedServer {
     /// its mounted ticks and locales carry over, nothing a dispatch left does.
     pub fn fork_session(&self) -> Result<Self, EntryError> {
         let _call = self.kernel.host_drain();
-        let (host, config) = host_answered(Some(self.source.clone()));
+        let (host, config) = host_answered(Some(self.source.clone()), self.kernel.config().scheduler);
         let source = host.clone();
         let kernel = self.kernel.fork_session(host, config).map_err(EntryError::ForkSession)?;
         kernel.answer_calls_by_host();
@@ -1310,7 +1331,7 @@ impl EmbeddedServer {
             source,
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
-            inbound_open: Mutex::default(),
+            inbound_open: Arc::default(),
         };
         server.core.tickets = Arc::clone(&self.core.tickets);
         server.core.traces = Arc::clone(&self.core.traces);
@@ -1324,7 +1345,7 @@ impl EmbeddedServer {
         if schema.orbitals.is_empty() {
             return Err(EntryError::NoOrbitals);
         }
-        let (host, config) = host_answered(Some(self.source.clone()));
+        let (host, config) = host_answered(Some(self.source.clone()), self.kernel.config().scheduler);
         let source = host.clone();
         let kernel = self
             .kernel
@@ -1337,7 +1358,7 @@ impl EmbeddedServer {
             source,
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
-            inbound_open: Mutex::default(),
+            inbound_open: Arc::default(),
         };
         server.core.hear_unposted();
         Ok(server)
@@ -1420,15 +1441,7 @@ impl EmbeddedServer {
     /// `None` while nothing is due ever. A host sleeps until then, and asks again after each request it posts.
     pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
         let _call = self.kernel.host_drain();
-        let released = (!self.released.lock().is_empty()).then_some(0);
-        self.kernel
-            .next_wake_in_ms(now_ms)
-            .into_iter()
-            .chain(self.kernel.next_host_reply_due_in_ms())
-            .chain(self.guests_next_wake_in_ms(now_ms))
-            .chain(released)
-            .chain(self.kernel.has_published_live().then_some(0))
-            .min()
+        self.due_in_ms(now_ms)
     }
 
     /// One wake of the program's clock at monotonic `now_ms`: the ticks due ([`Self::tick_pass`]), the live items the
@@ -1490,81 +1503,65 @@ impl EmbeddedServer {
         to_js_readable_json(&self.drive_due(now_ms))
     }
 
-    /// Whether a `[background]` tick may still answer a delivery at `now_ms`: one waits on a state its trait is in, as the
-    /// program's own message reads it, and the clock still has something due.
-    fn tick_may_answer(&self, now_ms: u64) -> Result<bool, String> {
-        let awaited = self.settle_after(self.kernel.awaits_background_tick()).map_err(|refused| refused.to_string())?;
-        Ok(awaited && self.next_wake_in_ms(now_ms).is_some())
-    }
-
-    /// The delivery whose handler event the host just evaluated: its answer, or an id the kernel keeps it open under until
-    /// [`Self::inbound_settle`] answers it. The host's wake timer already names the instant the next tick is due.
-    pub fn inbound_hold(&self, route: orbital_core_base::inbound::InboundRoute, emitted: Vec<crate::kernel::contract_query::EmittedEventQuery>, error: Option<String>, now_ms: u64) -> Result<InboundHeld, String> {
+    /// The delivery whose handler event the host just evaluated: `answered` hears its answer, now or once a later
+    /// [`Self::inbound_settle`] makes it due. The host's wake timer already names the instant the next tick is due.
+    pub fn inbound_hold(&self, route: orbital_core_base::inbound::InboundRoute, emitted: Vec<crate::kernel::contract_query::EmittedEventQuery>, error: Option<String>, now_ms: u64, answered: InboundAnswered) {
         let _call = self.kernel.host_drain();
-        let tick_may_answer = !inbound_answered(&route, &emitted, error.as_deref()) && self.tick_may_answer(now_ms)?;
-        if let Some(answer) = inbound_step(&route, &emitted, error.as_deref(), tick_may_answer) {
-            return Ok(InboundHeld::Answer(answer));
-        }
-        let mut open = self.inbound_open.lock();
-        open.next += 1;
-        let id = open.next;
-        open.open.insert(id, OpenInbound { route, emitted, error });
-        Ok(InboundHeld::Pending(id))
+        let id = {
+            let mut open = self.inbound_open.lock();
+            open.next += 1;
+            let id = open.next;
+            open.open.insert(id, OpenInbound { route, emitted, error, answered });
+            id
+        };
+        self.judge_inbound(vec![id], None, now_ms);
     }
 
     /// What the host's wake evaluated (`emitted`, the events the due ticks emitted) is added to every open delivery; those
-    /// whose answer is now due are closed and returned. `failure` is why one of those ticks failed: a delivery
-    /// `emitted` does not answer is closed with it.
-    pub fn inbound_settle(&self, emitted: &[crate::kernel::contract_query::EmittedEventQuery], failure: Option<&str>, now_ms: u64) -> Result<Vec<InboundSettled>, String> {
+    /// whose answer is now due are answered. `failure` is why one of those ticks failed: a delivery `emitted` does not
+    /// answer is closed with it.
+    pub fn inbound_settle(&self, emitted: &[crate::kernel::contract_query::EmittedEventQuery], failure: Option<&str>, now_ms: u64) {
         let _call = self.kernel.host_drain();
-        // The read below runs a message, so no lock is held across it; a delivery held meanwhile is left to the next call.
-        let (judged, unanswered) = {
+        let ids = {
             let mut open = self.inbound_open.lock();
-            let mut unanswered = false;
             for delivery in open.open.values_mut() {
                 delivery.emitted.extend(emitted.iter().cloned());
-                unanswered |= !inbound_answered(&delivery.route, &delivery.emitted, delivery.error.as_deref());
             }
-            (open.open.keys().copied().collect::<Vec<_>>(), unanswered)
+            open.open.keys().copied().collect()
         };
-        let tick_may_answer = unanswered && self.tick_may_answer(now_ms)?;
-        let mut open = self.inbound_open.lock();
-        let mut settled = Vec::new();
-        for id in judged {
-            let Some(delivery) = open.open.get(&id) else { continue };
-            let error = match inbound_answered(&delivery.route, &delivery.emitted, delivery.error.as_deref()) {
-                true => delivery.error.as_deref(),
-                false => failure,
-            };
-            if let Some(answer) = inbound_step(&delivery.route, &delivery.emitted, error, tick_may_answer) {
-                open.open.remove(&id);
-                settled.push(InboundSettled { id, answer });
-            }
+        self.judge_inbound(ids, failure.map(str::to_string), now_ms);
+    }
+
+    /// Answer those of `ids` that are due. Whether a `[background]` tick may still answer one is read by the program's own
+    /// message, which this thread does not wait for.
+    fn judge_inbound(&self, ids: Vec<u64>, failure: Option<String>, now_ms: u64) {
+        let open = self.inbound_open.lock();
+        let unanswered = ids.iter().filter_map(|id| open.open.get(id)).any(|delivery| !inbound_answered(&delivery.route, &delivery.emitted, delivery.error.as_deref()));
+        drop(open);
+        if !unanswered {
+            close_inbound(&self.inbound_open, &ids, failure.as_deref(), Ok(false));
+        } else {
+            let (open, core) = (Arc::clone(&self.inbound_open), self.weakly());
+            self.kernel.when_background_tick_read(Box::new(move |read| {
+                let tick_may_answer = read.map_err(|refused| refused.to_string()).map(|awaited| awaited && core.upgrade().is_some_and(|core| core.due_in_ms(now_ms).is_some()));
+                close_inbound(&open, &ids, failure.as_deref(), tick_may_answer);
+            }));
+            self.settle_after(());
         }
-        Ok(settled)
     }
 
-    /// [`Self::inbound_hold`] over JSON: `{ route, emitted, error? }` in, `{ answer }` or `{ pending }` out.
-    pub fn inbound_hold_json(&self, hold_json: &str, now_ms: u64) -> Result<String, String> {
+    /// [`Self::inbound_hold`] over JSON: `{ route, emitted, error? }` in; `answered` hears the answer as JSON.
+    pub fn inbound_hold_json(&self, hold_json: &str, now_ms: u64, answered: Box<dyn FnOnce(Result<String, String>) + Send>) -> Result<(), String> {
         let hold: InboundHoldQuery = orbital_core_base::json_value::parse_deep_json(hold_json, "hold_json")?;
-        to_js_readable_json(&self.inbound_hold(hold.route, hold.emitted, hold.error, now_ms)?)
+        self.inbound_hold(hold.route, hold.emitted, hold.error, now_ms, Box::new(move |answer| answered(answer.and_then(|answer| to_js_readable_json(&answer)))));
+        Ok(())
     }
 
-    /// [`Self::inbound_settle`] over JSON: `{ emitted, failure? }` in, `[{ id, answer }]` out.
-    pub fn inbound_settle_json(&self, settle_json: &str, now_ms: u64) -> Result<String, String> {
+    /// [`Self::inbound_settle`] over JSON: `{ emitted, failure? }` in.
+    pub fn inbound_settle_json(&self, settle_json: &str, now_ms: u64) -> Result<(), String> {
         let settle: InboundSettleQuery = orbital_core_base::json_value::parse_deep_json(settle_json, "settle_json")?;
-        to_js_readable_json(&self.inbound_settle(&settle.emitted, settle.failure.as_deref(), now_ms)?)
-    }
-
-    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-    fn guests_next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
-        self.kernel.guests_next_wake_in_ms(now_ms)
-    }
-
-    /// A native build keeps each hosted guest's clock itself ([`RuntimeKernel::keep_guest_clock`]).
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    fn guests_next_wake_in_ms(&self, _now_ms: u64) -> Option<u64> {
-        None
+        self.inbound_settle(&settle.emitted, settle.failure.as_deref(), now_ms);
+        Ok(())
     }
 
     fn take_released(&self) -> Vec<Released> {
@@ -2762,11 +2759,41 @@ pub struct DriveDue {
     pub next_wake_in_ms: Option<u64>,
 }
 
-/// An inbound delivery the kernel keeps open: its route and every event emitted for it so far.
+/// Hears a delivery's answer, or why it could not be judged, once.
+pub type InboundAnswered = Box<dyn FnOnce(Result<orbital_core_base::inbound::InboundAnswer, String>) + Send>;
+
+/// An inbound delivery not answered yet: its route, every event emitted for it so far and who hears its answer.
 struct OpenInbound {
     route: orbital_core_base::inbound::InboundRoute,
     emitted: Vec<crate::kernel::contract_query::EmittedEventQuery>,
     error: Option<String>,
+    answered: InboundAnswered,
+}
+
+/// Answer and close those of `ids` still open that are due. No lock is held while one hears its answer.
+fn close_inbound(open: &Mutex<OpenInbounds>, ids: &[u64], failure: Option<&str>, tick_may_answer: Result<bool, String>) {
+    let mut due = Vec::new();
+    {
+        let mut open = open.lock();
+        for id in ids {
+            let Some(delivery) = open.open.get(id) else { continue };
+            let done = inbound_answered(&delivery.route, &delivery.emitted, delivery.error.as_deref());
+            // A read that failed concerns only a delivery still waiting on it.
+            let may_answer = match &tick_may_answer {
+                Ok(may_answer) => Ok(*may_answer),
+                Err(_) if done => Ok(false),
+                Err(unread) => Err(unread.clone()),
+            };
+            let error = if done { delivery.error.as_deref() } else { failure };
+            let Some(answer) = may_answer.map(|may_answer| inbound_step(&delivery.route, &delivery.emitted, error, may_answer)).transpose() else { continue };
+            if let Some(delivery) = open.open.remove(id) {
+                due.push((delivery.answered, answer));
+            }
+        }
+    }
+    for (answered, answer) in due {
+        answered(answer);
+    }
 }
 
 #[derive(Default)]
@@ -2788,22 +2815,6 @@ fn inbound_step(route: &orbital_core_base::inbound::InboundRoute, emitted: &[cra
     let empty = Value::object(orbital_core_base::value::ValueMap::default());
     let emits: Vec<(&str, &Value)> = emitted.iter().map(|e| (e.event.as_str(), e.payload.as_ref().unwrap_or(&empty))).collect();
     Some(orbital_core_base::inbound::answer_of_response(route, emits, error))
-}
-
-/// An inbound delivery answered, or kept open under an id.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum InboundHeld {
-    Answer(orbital_core_base::inbound::InboundAnswer),
-    Pending(u64),
-}
-
-/// A kept-open inbound delivery the host's wake closed, with its answer.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InboundSettled {
-    pub id: u64,
-    pub answer: orbital_core_base::inbound::InboundAnswer,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -2883,7 +2894,7 @@ mod program_context_tests {
         entity.create_policy = entity.read_policy.clone();
         schema.os_grants = Some(from_json_value(&json!({"exec":["parent-only"]})).unwrap());
         schema.egress = Some(vec!["https://parent.example".to_string()]);
-        EmbeddedServer::new(schema).unwrap()
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     fn request(trait_name: &str) -> EventRequest {
@@ -3074,6 +3085,20 @@ mod program_context_tests {
         assert!(parent.fork_program(plain()).is_ok());
     }
 
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_forked_server_runs_on_the_scheduler_its_opener_states() {
+        let forks = |scheduler: HostScheduler| {
+            let app = program("App", "AppOrbital", "Note", "AppTrait", json!(["emit", "APP_DONE", {}]));
+            let parent = EmbeddedServer::with_halves(app, ProgramHalves::Whole, scheduler, None).unwrap();
+            let control = program("Control", "ControlOrbital", "ControlRow", "ControlTrait", json!(["emit", "CONTROL_DONE", {}]));
+            let child = parent.fork_program(control).unwrap();
+            [child.kernel.config().scheduler, parent.fork_session().unwrap().kernel.config().scheduler]
+        };
+        assert_eq!(forks(HostScheduler::Threads), [HostScheduler::Threads; 2]);
+        assert_eq!(forks(HostScheduler::CallingThread), [HostScheduler::CallingThread; 2], "control");
+    }
+
     fn asking_server() -> EmbeddedServer {
         asking_server_ticking(json!([]))
     }
@@ -3138,7 +3163,7 @@ mod program_context_tests {
             }]
         }))
         .unwrap();
-        EmbeddedServer::new(schema).unwrap()
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     fn asking_request() -> EventRequest {
@@ -3174,7 +3199,7 @@ mod program_context_tests {
                             { "from": "hit", "to": "hit", "event": "OK" }, { "from": "hit", "to": "hit", "event": "BAD" }] } }],
                 "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Target" }] }] }] }))
         .unwrap();
-        let server = EmbeddedServer::new(schema).unwrap();
+        let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
         mounted(&server, "ana");
         server
     }
@@ -3229,7 +3254,7 @@ mod program_context_tests {
                         { "from": "idle", "to": "idle", "event": "SAY", "effects": [["set", "@entity.words", ["str/concat", "@entity.words", "@payload.word"]]] }] } }],
                 "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Log" }] }] }] }))
         .unwrap();
-        EmbeddedServer::new(schema).unwrap()
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     fn placed(client: &str, by: &str, number: u64, floor: u64) -> EventRequest {
@@ -3457,7 +3482,7 @@ mod program_context_tests {
                         { "from": "idle", "to": "idle", "event": "SAY", "effects": [["set", "@entity.words", ["str/concat", "@entity.words", "@payload.word"]]] }] } }],
                 "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Log" }] }] }] }))
         .unwrap();
-        let server = EmbeddedServer::new(schema).unwrap();
+        let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
         let mount = EventRequest { route: Some("/".to_string()), ..mount_of("ana", "k", 1, 1) };
         let (flight, requests) = awaiting(server.start("Desk", mount));
         queued(server.start("Desk", say("ana", "k", 2, 1)));
@@ -3627,7 +3652,7 @@ mod program_context_tests {
             }]
         }))
         .unwrap();
-        let server = EmbeddedServer::new(schema).unwrap();
+        let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
         let kernel = server.kernel();
         let mut stream = kernel.open_live_stream("tab-a", None).unwrap();
         let user = |id: &str| from_json_value::<Value>(&json!({ "id": id })).unwrap();
@@ -3746,7 +3771,7 @@ mod program_context_tests {
 
     /// Post `GO` of `effect` as a dispatch nobody waits on, drain once, and hear the host's wake.
     fn woken_by_an_unposted_turn(effect: Json, within: std::time::Duration) -> Result<(), std::sync::mpsc::RecvTimeoutError> {
-        let server = EmbeddedServer::new(program("App", "AppOrbital", "Note", "AppTrait", effect)).unwrap();
+        let server = EmbeddedServer::new(program("App", "AppOrbital", "Note", "AppTrait", effect), crate::support::SCHEDULER).unwrap();
         let (woke, heard) = std::sync::mpsc::channel();
         server.on_ready(Arc::new(move || {
             let _ = woke.send(());
@@ -3792,7 +3817,7 @@ mod program_context_tests {
             }]
         }))
         .unwrap();
-        EmbeddedServer::new(schema).unwrap()
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     fn routed_call(extra: Json) -> Json {
@@ -3899,8 +3924,8 @@ mod program_context_tests {
         }))
         .unwrap();
         match rows {
-            Some(rows) => EmbeddedServer::with_source(schema, rows).unwrap(),
-            None => EmbeddedServer::new(schema).unwrap(),
+            Some(rows) => EmbeddedServer::with_source(schema, rows, crate::config::HostScheduler::CallingThread).unwrap(),
+            None => EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap(),
         }
     }
 
@@ -4040,7 +4065,7 @@ mod program_context_tests {
             }]
         }))
         .unwrap();
-        let server = EmbeddedServer::new(schema).unwrap();
+        let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
         mounted(&server, "ana");
         mounted(&server, "bo");
         let request = |event: &str, client: &str| EventRequest { event: event.to_string(), target_trait: Some("AppTrait".to_string()), client_id: Some(client.to_string()), ..Default::default() };
@@ -4126,7 +4151,7 @@ mod program_context_tests {
             }]
         }))
         .unwrap();
-        let server = EmbeddedServer::new(schema).unwrap();
+        let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
         mounted(&server, "tab-1");
         let request = EventRequest { client_id: Some("tab-1".to_string()), ..asking_request() };
         let (flight, requests) = awaiting(server.start_as("Main", request, RequestCaller { wire, client: Some(false), ..Default::default() }));
@@ -4193,7 +4218,7 @@ mod program_context_tests {
     }
 
     fn lazy_server() -> EmbeddedServer {
-        EmbeddedServer::with_lazy_source(lazy_schema(), Some(std::sync::Arc::new(LateFile))).unwrap()
+        EmbeddedServer::with_halves(lazy_schema(), crate::config::ProgramHalves::Whole, crate::config::HostScheduler::CallingThread, Some(std::sync::Arc::new(LateFile))).unwrap()
     }
 
     fn surface_orbitals(server: &EmbeddedServer) -> Json {
@@ -4220,7 +4245,7 @@ mod program_context_tests {
         let program = || crate::kernel::lazy::LazySource::read(&LateFile, "lazy/Late.orb").unwrap().schema;
         let mut stub = lazy_schema();
         stub.lazy_pages.iter_mut().flatten().for_each(|page| page.browser_stores = [("Kept".to_string(), "kept".to_string())].into());
-        let server = EmbeddedServer::with_lazy_source(stub, Some(std::sync::Arc::new(crate::HostReadLazy))).unwrap();
+        let server = EmbeddedServer::with_halves(stub, crate::config::ProgramHalves::Whole, crate::config::HostScheduler::CallingThread, Some(std::sync::Arc::new(crate::HostReadLazy))).unwrap();
         let stores = |server: &EmbeddedServer| server.kernel().contract_query(crate::kernel::contract_query::ContractQuery::BrowserStores).unwrap();
         assert_eq!(stores(&server), json!({ "Kept": "kept" }), "the stub names the store before the file is loaded");
         server.load_lazy_file("lazy/Late.orb", program()).unwrap();
@@ -4268,7 +4293,7 @@ mod program_context_tests {
                 "pages": [{ "name": "Docs", "path": "/docs", "traits": [{ "ref": "Reader" }] }] }]
         }))
         .unwrap();
-        let server = EmbeddedServer::with_source(schema, Arc::new(crate::InMemoryEntityCache::new())).unwrap();
+        let server = EmbeddedServer::with_source(schema, Arc::new(crate::InMemoryEntityCache::new()), crate::config::HostScheduler::CallingThread).unwrap();
         server.seed_rows("Doc",&[from_json_value(&json!({ "id": "doc-ana", "owner": "ana" })).unwrap(), from_json_value(&json!({ "id": "doc-bo", "owner": "bo" })).unwrap()]).unwrap();
         server
     }
@@ -4398,7 +4423,7 @@ mod program_context_tests {
             }]
         }))
         .unwrap();
-        EmbeddedServer::new(schema).unwrap()
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     /// The answer's and the program's state of `Line` after `event`.
@@ -4525,7 +4550,7 @@ mod program_context_tests {
                         { "from": "idle", "to": "denied", "event": "DENIED" }] } }],
                 "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }] }] });
         json["orbitals"][0]["traits"][0]["config"] = config;
-        EmbeddedServer::new(from_json_value(&json).unwrap()).unwrap()
+        EmbeddedServer::new(from_json_value(&json).unwrap(), crate::support::SCHEDULER).unwrap()
     }
 
     fn released_go() -> EventRequest {
@@ -4567,7 +4592,7 @@ mod program_context_tests {
                         { "from": "idle", "to": "denied", "event": "DENIED" }] } }],
                 "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }] }] }))
         .unwrap();
-        EmbeddedServer::new(schema).unwrap()
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     fn minted_boot(server: &EmbeddedServer) -> EventRequest {
@@ -4625,7 +4650,7 @@ mod program_context_tests {
                         "effects": [["persist", "create", "Note", { "title": "x" }, { "emit": { "success": "SAVED", "failure": "DENIED" } }]] }] }],
                 "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }] }] }))
         .unwrap();
-        EmbeddedServer::new(schema).unwrap()
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     fn beat() -> EventRequest {
@@ -4669,7 +4694,7 @@ mod program_context_tests {
                         { "from": "idle", "to": "denied", "event": "DENIED" }] } }],
                 "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }] }] }))
         .unwrap();
-        EmbeddedServer::new(schema).unwrap()
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     /// The completion a JSON host posts for the call it deferred, echoing the site as it got it.
@@ -4724,7 +4749,7 @@ mod program_context_tests {
     fn a_served_request_is_one_operation_from_admission_to_its_run() {
         bounded(|| {
             let effect = json!(["call-service", "svc", "work", {}, { "key": "k1", "emit": { "success": "DONE", "failure": "FAILED" } }]);
-            let server = EmbeddedServer::new(program("App", "Main", "Job", "Host", effect)).unwrap();
+            let server = EmbeddedServer::new(program("App", "Main", "Job", "Host", effect), crate::support::SCHEDULER).unwrap();
             let _reader = hop_reader(&server);
             let (flight, requests) = awaiting(server.start("Main", asking_request()));
             let admitted = flight_op(&server, flight).expect("the admitted request has an operation");
@@ -5022,9 +5047,24 @@ mod program_context_tests {
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let into = Arc::clone(&ran);
         server.kernel.post_host_run(None, false, Box::new(move |_| into.store(true, Ordering::SeqCst)));
-        let held = server.inbound_hold(hook_route(), Vec::new(), error, 0).expect("the program's process is free");
-        assert!(matches!(held, InboundHeld::Answer(_)), "no tick waits, so the delivery is answered");
+        let (told, heard) = std::sync::mpsc::channel();
+        server.inbound_hold(hook_route(), Vec::new(), error, 0, Box::new(move |answer| drop(told.send(answer))));
+        heard.try_recv().expect("no tick waits, so the delivery is answered within the call").expect("answered");
         ran.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn an_inbound_delivery_is_answered_later_while_the_programs_process_is_busy() {
+        bounded(|| {
+            let server = asking_server();
+            let held = server.kernel.program_turn().hold_parked_owner(None).expect("the program's process is free");
+            let (told, heard) = std::sync::mpsc::channel();
+            server.inbound_hold(hook_route(), Vec::new(), None, 0, Box::new(move |answer| drop(told.send(answer))));
+            assert!(heard.try_recv().is_err(), "the call returned, its read still behind the held process");
+            drop(held);
+            server.kernel.settle_host_work();
+            heard.try_recv().expect("answered once the read ran").expect("answered");
+        });
     }
 
     #[test]
@@ -5219,7 +5259,7 @@ mod program_context_tests {
             }]
         }))
         .unwrap();
-        let server = EmbeddedServer::new(schema).unwrap();
+        let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
         mounted(&server, "ana");
         server
     }
@@ -5333,7 +5373,7 @@ mod published_live_tests {
                       "ticks": [{ "name": "beat", "interval": 1, "runsInBackground": true, "effects": [write] }] }],
                 "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Target" }, { "ref": "Pulse" }] }] }] }))
         .unwrap();
-        EmbeddedServer::new(schema).unwrap()
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     fn go(server: &EmbeddedServer) {
@@ -5415,11 +5455,137 @@ mod published_live_tests {
                         { "from": "idle", "to": "done", "event": "WORK", "effects": [["persist", "create", "Note", { "title": "x" }, { "emit": { "success": "NOTE_SAVED" } }]] }] } }],
                 "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Line" }] }] }] }))
         .unwrap();
-        let server = EmbeddedServer::new(schema).unwrap();
+        let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
         go(&server);
         server.kernel.settle_host_work();
         assert_eq!(server.get_state("Line", Some("k1")), "done", "the delivery ran");
         assert!(server.wake(0).relayed.is_empty());
+    }
+
+    /// `Line`, a keyed row of a route page fed by `Desk`; `ana` has row `k1` open, in the state its `BEAT` arm is on.
+    fn row_open_by_ana() -> EmbeddedServer {
+        row_open_running(json!([["emit", "BEATEN", {}]]))
+    }
+
+    /// [`row_open_by_ana`] whose row runs `beat` on `BEAT`, then hears what its asks answer.
+    fn row_open_running(beat: Json) -> EmbeddedServer {
+        let schema: OrbitalSchema = orbital_core_base::json_value::from_json_value(&json!({ "name": "watched", "typeContractVersion": 1, "orbitals": [{
+            "name": "Work",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Desk", "linkedEntity": "Job",
+                  "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key" }]] }] } },
+                { "name": "Line", "linkedEntity": "Job",
+                  "emits": [{ "event": "BEATEN", "scope": "external", "payloadSchema": [] }],
+                  "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } },
+                      { "event": "$MOUNT", "triggers": "OPEN", "key": "@payload.id" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "open" }, { "name": "done" }, { "name": "failed" }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "OPEN" },
+                      { "from": "open", "to": "open", "event": "OPEN" },
+                      { "from": "idle", "to": "open", "event": "WORK" },
+                      { "from": "open", "to": "open", "event": "BEAT", "effects": beat },
+                      { "from": "open", "to": "done", "event": "DONE" },
+                      { "from": "open", "to": "failed", "event": "FAILED" }] } }],
+            "pages": [{ "name": "Front", "path": "/line/:id", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
+        .unwrap();
+        let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
+        drop(server.kernel.host_turn(Some("ana")).admit_or_refuse(Some("ana"), true, false).expect("a mount sets the session up"));
+        server.mount_client("ana", "Work", vec!["Line".to_string()]);
+        {
+            let turn = server.kernel.host_turn(Some("ana"));
+            let seeds = turn.route_mounts("/line/k1");
+            turn.dispatch_route_mount(Some("/line/k1"), &seeds, None, Value::Null).unwrap();
+        }
+        server.kernel.settle_host_work();
+        let request = EventRequest {
+            event: "GO".to_string(),
+            target_trait: Some("Desk".to_string()),
+            client_id: Some("ana".to_string()),
+            payload: Some(orbital_core_base::json_value::from_json_value(&json!({ "key": "k1" })).unwrap()),
+            ..Default::default()
+        };
+        server.start("Work", request).unwrap();
+        server.kernel.settle_host_work();
+        server.wake(0);
+        server
+    }
+
+    /// The tabs sent a dispatch after `BEAT` on row `k1` through the request door, as a host runs a completion.
+    fn painted_after_a_beat(client: Option<&str>) -> Vec<String> {
+        let server = row_open_by_ana();
+        let request = EventRequest {
+            event: "BEAT".to_string(),
+            target_trait: Some("Line".to_string()),
+            entity_id: Some("k1".to_string()),
+            client_id: client.map(str::to_string),
+            ..Default::default()
+        };
+        server.start("Work", request).unwrap();
+        server.kernel.settle_host_work();
+        let relayed = server.wake(0).relayed;
+        relayed.into_iter().filter(|item| item.dispatch.is_some()).filter_map(|item| item.origin_client_id).collect()
+    }
+
+    #[test]
+    fn a_step_no_session_asked_for_on_an_open_row_is_relayed_to_the_page() {
+        let server = row_open_by_ana();
+        server.kernel.detached_turn().dispatch("Line", Some("k1"), "BEAT", Value::Null).unwrap();
+        server.kernel.settle_host_work();
+        let told: Vec<_> = server.wake(0).relayed.into_iter().filter(|item| item.dispatch.is_some()).filter_map(|item| item.origin_client_id).collect();
+        assert_eq!(told, ["ana"]);
+    }
+
+    /// A request that names no client is a signed-out visitor's: its session asked, so it is answered and nobody else is told.
+    #[test]
+    fn control_a_visitors_request_on_an_open_row_is_relayed_to_nobody() {
+        assert!(painted_after_a_beat(None).is_empty());
+    }
+
+    #[test]
+    fn control_a_tabs_own_request_is_answered_and_relays_no_paint() {
+        assert!(painted_after_a_beat(Some("ana")).is_empty());
+    }
+
+    fn beat_of_row_k1(server: &EmbeddedServer) -> ServerProgress {
+        let request = EventRequest {
+            event: "BEAT".to_string(),
+            target_trait: Some("Line".to_string()),
+            entity_id: Some("k1".to_string()),
+            client_id: Some("ana".to_string()),
+            ..Default::default()
+        };
+        server.start("Work", request).unwrap()
+    }
+
+    /// EXEC-DIST-9: the row is its own process, and the ask its step makes after reading a row reaches the caller's
+    /// host; the answer goes back to the row.
+    #[test]
+    fn a_route_pages_row_process_asks_its_callers_host_and_takes_the_answer() {
+        let server = row_open_running(json!([["fetch", "Job"], ["call-service", "svc", "work", {}, { "emit": { "success": "DONE", "failure": "FAILED" } }]]));
+        assert!(server.kernel.program().row_process_traits.contains("Line"), "the row is a process of its own");
+        let (flight, requests) = match beat_of_row_k1(&server) {
+            ServerProgress::Await { flight, requests } => (flight, requests),
+            other => panic!("the row's ask should reach the host, got {other:?}"),
+        };
+        assert!(matches!(&requests[..], [PendingRequest { request: IoRequest::CallService { .. }, .. }]), "the host is asked for the service and for no row: {requests:?}");
+        assert_eq!(server.get_state("Line", Some("k1")), "open", "nothing is committed before the answer");
+        let replies = requests.iter().map(|pending| IoReply { id: pending.id, answer: IoAnswer::Service(Ok(Value::Null)) }).collect();
+        let resumed = server.resume(flight, replies);
+        assert!(matches!(resumed, Ok(ServerProgress::Done(_))), "{resumed:?}");
+        server.kernel.settle_host_work();
+        assert_eq!(server.get_state("Line", Some("k1")), "done");
+        assert_eq!(server.in_flight(), 0);
+    }
+
+    #[test]
+    fn control_a_route_pages_row_step_that_only_reads_asks_no_host() {
+        let server = row_open_running(json!([["fetch", "Job"]]));
+        let progress = beat_of_row_k1(&server);
+        assert!(matches!(progress, ServerProgress::Done(_)), "{progress:?}");
+        assert!(server.next().is_none());
+        assert_eq!(server.in_flight(), 0);
     }
 
     #[test]
@@ -5453,7 +5619,7 @@ mod published_live_tests {
         let (told, heard) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let schema: OrbitalSchema = orbital_core_base::json_value::from_json_value(&schema).unwrap();
-            let server = EmbeddedServer::new(schema).unwrap();
+            let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
             if let Some(client) = client {
                 drop(server.kernel.host_turn(Some(client)).admit_or_refuse(Some(client), true, false).expect("a mount sets the session up"));
             }
@@ -5503,7 +5669,7 @@ mod tick_live_item_tests {
                     { "name": "Watcher", "linkedEntity": "Note", "dispatch": "client", "listens": [{ "event": "SENT", "source": { "kind": "any" } }],
                       "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] }] }))
         .unwrap();
-        EmbeddedServer::new(schema).unwrap()
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     fn post(server: &EmbeddedServer, request: EventRequest) {
@@ -5535,7 +5701,7 @@ mod tick_live_item_tests {
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "guard": ["=", 1, if guard { 1 } else { 2 }] }] } }] }] }))
         .unwrap();
-        EmbeddedServer::new(schema).unwrap()
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     fn go_stamped() -> EventRequest {
@@ -5559,7 +5725,7 @@ mod tick_live_item_tests {
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "other" }],
                         "transitions": [{ "from": "other", "to": "other", "event": "GO" }] } }] }] }))
         .unwrap();
-        let server = EmbeddedServer::new(schema).unwrap();
+        let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
         post(&server, go_stamped());
         assert!(window(&server).is_empty());
     }
@@ -5614,7 +5780,7 @@ mod tick_live_item_tests {
                         "listens": [{ "event": "MOVED", "source": { "kind": "trait", "trait": "Mover" } }],
                         "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] }] }))
         .unwrap();
-        let server = EmbeddedServer::new(schema).unwrap();
+        let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
         bind(&server, "ana");
         let row = orbital_core_base::value::ValueMap::from_iter([("id".into(), Value::from("row-bo")), ("owner".into(), Value::from("bo"))]);
         let request = EventRequest {
@@ -5655,7 +5821,7 @@ mod tick_live_item_tests {
                   "entity": { "name": "Secret", "persistence": "runtime", "access_waivers": { "read_server": "server only" }, "fields": fields },
                   "traits": [cell("Hidden", "Secret", json!([{ "event": "SAID" }]))] }] }))
         .unwrap();
-        EmbeddedServer::new(schema).unwrap()
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     fn posted_items(event: &str, named: &str) -> Vec<crate::effects::LiveBroadcastItem> {
@@ -5738,7 +5904,7 @@ mod tick_live_item_tests {
                     "ticks": [{ "name": "beat", "interval": 1000, "runsInBackground": true,
                         "effects": show(json!(["str/concat", ["i18n/t", "App:hello"], " tick"])) }] }] }] }))
         .unwrap();
-        let server = EmbeddedServer::new(schema).unwrap();
+        let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
         mounted(&server, "tab");
         server
     }
@@ -5819,7 +5985,7 @@ mod tick_live_item_tests {
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                         { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "SENT", { "one": { "id": "row-bo", "owner": "bo" } }]] }] } }] }] }))
         .unwrap();
-        let server = EmbeddedServer::new(schema).unwrap();
+        let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
         let mount = EventRequest { event: "INIT".to_string(), target_trait: Some("Sender".to_string()), client_id: Some(client.to_string()), ..Default::default() };
         server.start("Desk", mount).unwrap();
         bind(&server, client);
@@ -5872,7 +6038,7 @@ mod os_anchor_tests {
             }))
             .unwrap(),
         );
-        EmbeddedServer::new(schema).unwrap()
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
     }
 
     fn listen_on(port: u16) -> String {

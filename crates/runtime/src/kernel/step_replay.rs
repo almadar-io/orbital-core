@@ -1286,7 +1286,7 @@ mod tests {
         program: &str,
         steps: serde_json::Value,
     ) -> Result<serde_json::Value, StepRefusal> {
-        play_checked(program, steps, KernelConfig::default().load_check)
+        play_checked(program, steps, KernelConfig::new(crate::support::SCHEDULER).load_check)
     }
 
     /// [`play_refusable`] on a kernel whose check at load runs in `load_check` mode.
@@ -1303,7 +1303,7 @@ mod tests {
             KernelConfig {
                 clock: Some(clock.dispatch_clock()),
                 load_check,
-                ..Default::default()
+                ..crate::support::config()
             },
         );
         let defs = trait_definitions(&schema);
@@ -1338,7 +1338,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig { clock: Some(clock.dispatch_clock()), ..Default::default() },
+            KernelConfig { clock: Some(clock.dispatch_clock()), ..crate::support::config() },
         );
         kernel.set_lazy_source(Arc::new(LateFile));
         let defs = trait_definitions(&schema);
@@ -1414,7 +1414,7 @@ mod tests {
     }
 
     fn logged(event: &str) -> (serde_json::Value, Vec<(String, tracing::Level, String)>) {
-        logged_in(LOGGING, event, KernelConfig::default().load_check)
+        logged_in(LOGGING, event, KernelConfig::new(crate::support::SCHEDULER).load_check)
     }
 
     fn logged_in(program: &str, event: &str, load_check: crate::config::LoadCheck) -> (serde_json::Value, Vec<(String, tracing::Level, String)>) {
@@ -1455,7 +1455,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig { clock: Some(clock.dispatch_clock()), ..Default::default() },
+            KernelConfig { clock: Some(clock.dispatch_clock()), ..crate::support::config() },
         );
         let defs = trait_definitions(&schema);
         kernel.register_schema(schema).unwrap();
@@ -2013,7 +2013,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig { clock: Some(clock.dispatch_clock()), ..Default::default() },
+            KernelConfig { clock: Some(clock.dispatch_clock()), ..crate::support::config() },
         );
         let defs = trait_definitions(&schema);
         kernel.register_schema(schema).unwrap();
@@ -2103,7 +2103,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig { clock: Some(clock.dispatch_clock()), ..Default::default() },
+            KernelConfig { clock: Some(clock.dispatch_clock()), ..crate::support::config() },
         );
         let defs = trait_definitions(&schema);
         kernel.register_schema(schema).unwrap();
@@ -2145,7 +2145,7 @@ mod tests {
             let kernel = RuntimeKernel::new(
                 RuntimeEnvironment::Server,
                 Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-                KernelConfig { clock: Some(clock.dispatch_clock()), ..Default::default() },
+                KernelConfig { clock: Some(clock.dispatch_clock()), ..crate::support::config() },
             );
             let defs = trait_definitions(&schema);
             kernel.register_schema(schema).unwrap();
@@ -2199,7 +2199,7 @@ mod tests {
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
             KernelConfig {
                 clock: Some(clock.dispatch_clock()),
-                ..Default::default()
+                ..crate::support::config()
             },
         );
         let defs = trait_definitions(&schema);

@@ -10,7 +10,7 @@ use serde_json::{json, Value as Json};
 use crate::support::TestKernel;
 
 fn render_outcome(config: Json, slot: &str) -> EffectOutcome {
-    let kernel = TestKernel::client().config(KernelConfig::default()).build(json!({
+    let kernel = TestKernel::client().config(KernelConfig::new(crate::support::SCHEDULER)).build(json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
             "name": "O",

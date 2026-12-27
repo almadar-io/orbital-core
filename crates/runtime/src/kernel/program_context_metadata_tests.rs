@@ -15,13 +15,13 @@ fn program_context_and_its_session_fork_exclude_app_credential_catalog_and_schem
     let parent = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         source(),
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     parent.register_schema(schema("App")).unwrap();
     parent.set_managed_program(&serde_json::to_value(schema("Managed")).unwrap());
     assert_eq!(parent.program_credentials().len(), 2);
     let child = parent
-        .program_context(source(), KernelConfig::default(), schema("Control"))
+        .program_context(source(), KernelConfig::new(crate::support::SCHEDULER), schema("Control"))
         .unwrap();
     let credentials = child.program_credentials();
     assert_eq!(credentials.len(), 1);
@@ -30,7 +30,7 @@ fn program_context_and_its_session_fork_exclude_app_credential_catalog_and_schem
     assert!(child.grants.managed_credentials.read().is_empty());
     assert!(child.program().entity_policies.contains_key("App"));
     let fork = child
-        .fork_session(source(), KernelConfig::default())
+        .fork_session(source(), KernelConfig::new(crate::support::SCHEDULER))
         .unwrap();
     let credentials = fork.program_credentials();
     assert_eq!(credentials.len(), 1);

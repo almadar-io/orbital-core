@@ -59,7 +59,7 @@ fn opener() -> Arc<RuntimeKernel> {
         }]
     });
     let schema: OrbitalSchema = from_json_value(&program).unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     let rows = json!([
         { "entity": "Claim", "rows": [{ "id": "c1", "title": "Flood" }, { "id": "c2", "title": "Fire" }] },
@@ -141,7 +141,7 @@ fn granted_opener(grants: serde_json::Value) -> Arc<RuntimeKernel> {
         }]
     });
     let schema: OrbitalSchema = from_json_value(&program).unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     kernel
 }

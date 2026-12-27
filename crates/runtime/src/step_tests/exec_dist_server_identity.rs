@@ -150,7 +150,7 @@ struct Rig {
 
 impl Rig {
     fn new(persistence: &str, rows: Vec<serde_json::Value>) -> Rig {
-        let server = EmbeddedServer::new(schema(persistence)).unwrap();
+        let server = EmbeddedServer::new(schema(persistence), crate::support::SCHEDULER).unwrap();
         Rig { server, store: rows, mounted: Default::default() }
     }
 
@@ -318,7 +318,7 @@ fn finish_writing(server: &EmbeddedServer, request: EventRequest, store: &mut [s
 /// viewer it started as. `who` carries the viewer's id and role; the persisted row refreshes the frame's own fields.
 #[test]
 fn exec_identity_1_a_step_that_writes_another_identity_row_then_waits_replays_as_its_viewer() {
-    let server = EmbeddedServer::new(schema("persistent")).unwrap();
+    let server = EmbeddedServer::new(schema("persistent"), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab-a");
     let mut store = vec![person("user-1", "admin"), person("user-2", "member")];
     frames(&finish_writing(&server, request("SIGN_IN", "tab-a", credential("rs256_valid")), &mut store));
@@ -330,7 +330,7 @@ fn exec_identity_1_a_step_that_writes_another_identity_row_then_waits_replays_as
 
 #[test]
 fn exec_identity_1_control_a_step_that_writes_its_own_identity_row_leaves_the_next_step_reading_the_new_row() {
-    let server = EmbeddedServer::new(schema("persistent")).unwrap();
+    let server = EmbeddedServer::new(schema("persistent"), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab-a");
     let mut store = vec![person("user-1", "admin")];
     frames(&finish_writing(&server, request("SIGN_IN", "tab-a", credential("rs256_valid")), &mut store));
@@ -345,7 +345,7 @@ fn exec_identity_1_control_a_step_that_writes_its_own_identity_row_leaves_the_ne
 /// session, so its next run reads the written one.
 #[test]
 fn exec_identity_1_a_sign_in_read_in_flight_across_a_demotion_is_not_kept_by_the_session() {
-    let server = EmbeddedServer::new(schema("persistent")).unwrap();
+    let server = EmbeddedServer::new(schema("persistent"), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab-a");
     crate::support::mount_session(&server, "Main", "tab-b");
     let mut store = vec![person("user-1", "admin")];
@@ -373,7 +373,7 @@ fn exec_identity_1_a_sign_in_read_in_flight_across_a_demotion_is_not_kept_by_the
 
 #[test]
 fn exec_identity_1_control_a_sign_in_with_no_write_in_between_is_kept_by_the_session() {
-    let server = EmbeddedServer::new(schema("persistent")).unwrap();
+    let server = EmbeddedServer::new(schema("persistent"), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab-a");
     let mut store = vec![person("user-1", "admin")];
     frames(&finish_writing(&server, request("SIGN_IN", "tab-a", credential("rs256_valid")), &mut store));
@@ -482,7 +482,7 @@ fn self_cascade_schema() -> OrbitalSchema {
 
 #[test]
 fn exec_queue_2_a_trait_own_emit_carrying_a_verified_reaches_its_own_arm_with_the_sealed_value() {
-    let server = EmbeddedServer::new(self_cascade_schema()).unwrap();
+    let server = EmbeddedServer::new(self_cascade_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab-a");
     let response = finish(&server, request("CHECK", "tab-a", credential("rs256_valid")), &[]);
     assert_eq!(emitted(&response, "CHECKED"), json!({ "subject": "user-1" }), "the arm read the real subject, not a redacted stub");
@@ -538,7 +538,7 @@ fn store_bound_identity_schema(driver_page: Option<&str>) -> OrbitalSchema {
 }
 
 fn signed_in_read(driver_page: Option<&str>) -> serde_json::Value {
-    let server = EmbeddedServer::new(store_bound_identity_schema(driver_page)).unwrap();
+    let server = EmbeddedServer::new(store_bound_identity_schema(driver_page), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab-a");
     let outcome = frames(&finish(&server, request("SIGN_IN", "tab-a", credential("rs256_valid")), &[]))["Sink"]["outcome"].clone();
     assert_eq!(outcome, json!("user-1"), "the driver answered the sign-in's identity read");
@@ -562,7 +562,7 @@ fn control_a_boot_mounted_driver_answers_the_same_identity_read() {
 // viewer (the launchpad crash of 07:27) and is gone for the next one.
 #[test]
 fn a_request_naming_no_session_binds_a_store_identity_for_its_own_visit_alone() {
-    let server = EmbeddedServer::new(store_bound_identity_schema(None)).unwrap();
+    let server = EmbeddedServer::new(store_bound_identity_schema(None), crate::support::SCHEDULER).unwrap();
     let unnamed = |event: &str, payload: serde_json::Value| EventRequest { client_id: None, ..request(event, "unused", payload) };
     let outcome = frames(&finish(&server, unnamed("SIGN_IN", credential("rs256_valid")), &[]))["Sink"]["outcome"].clone();
     assert_eq!(outcome, json!("user-1"), "the driver answered the sign-in's identity read");
@@ -610,7 +610,7 @@ impl Counted {
         let kernel = orbital_core_runtime::kernel::RuntimeKernel::new(
             orbital_core_base::effect_types::RuntimeEnvironment::Server,
             std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
-            orbital_core_runtime::config::KernelConfig::default(),
+            crate::support::config(),
         );
         kernel.register_schema(schema).unwrap();
         let rows = std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new());
@@ -792,7 +792,7 @@ fn claimed_as(step_owner: Option<&str>) -> serde_json::Value {
     let kernel = orbital_core_runtime::kernel::RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new()),
-        Default::default(),
+        crate::support::config(),
     );
     kernel.register_schema(delivered_claim_schema(step_owner)).unwrap();
     crate::support::door::run(&kernel.host_turn(Some("tab-1")), "Viewer", None, "ASK", Value::Null).unwrap();
@@ -865,7 +865,7 @@ fn boot_signer() -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> 
     let kernel = orbital_core_runtime::kernel::RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new()),
-        Default::default(),
+        crate::support::config(),
     );
     kernel.register_schema(boot_signer_schema()).unwrap();
     kernel
@@ -981,7 +981,7 @@ fn header_schema() -> OrbitalSchema {
 
 #[test]
 fn exec_identity_4_folding_the_first_identity_frame_repaints_what_read_the_anonymous_viewer() {
-    let client = orbital_core_runtime::embed::EmbeddedKernel::new(header_schema(), "tab").unwrap();
+    let client = orbital_core_runtime::embed::EmbeddedKernel::new(header_schema(), "tab", crate::support::SCHEDULER).unwrap();
     client.dispatch("Header", None, "INIT", Value::Null).unwrap();
     let identity: orbital_core_runtime::effects::frame_delta::FrameIdentity =
         from_json_value(&json!({ "user": { "id": "u1", "name": "Ada" } })).unwrap();
@@ -1013,7 +1013,7 @@ fn reply_with_identity(identity: orbital_core_runtime::effects::frame_delta::Fra
 
 #[test]
 fn exec_identity_4_a_cached_identity_paints_the_first_render_and_the_first_server_frame_replaces_it() {
-    let client = orbital_core_runtime::embed::EmbeddedKernel::new(header_schema(), "tab").unwrap();
+    let client = orbital_core_runtime::embed::EmbeddedKernel::new(header_schema(), "tab", crate::support::SCHEDULER).unwrap();
     assert!(client.seed_cached_identity(&identity_frame(json!({ "id": "u1", "name": "Ada" }))), "a pending client takes the cached identity");
     let first = client.dispatch("Header", None, "INIT", Value::Null).unwrap();
     let painted = serde_json::to_value(&first.response.client_effects_by_trait).unwrap().to_string();
@@ -1027,7 +1027,7 @@ fn exec_identity_4_a_cached_identity_paints_the_first_render_and_the_first_serve
 
 #[test]
 fn control_a_cached_identity_never_replaces_one_a_server_frame_already_set() {
-    let client = orbital_core_runtime::embed::EmbeddedKernel::new(header_schema(), "tab").unwrap();
+    let client = orbital_core_runtime::embed::EmbeddedKernel::new(header_schema(), "tab", crate::support::SCHEDULER).unwrap();
     assert_eq!(client.session_identity_frame(), None, "pending before any frame");
     client.apply_server_response(&reply_with_identity(identity_frame(json!({ "id": "u2", "name": "Grace" })), 1), &std::collections::HashSet::new()).unwrap();
     assert!(!client.seed_cached_identity(&identity_frame(json!({ "id": "u1", "name": "Ada" }))), "a held server identity stands");
@@ -1063,7 +1063,7 @@ fn control_one_viewer_asking_twice_with_one_call_key_steps_one_row() {
 #[test]
 fn a_ported_client_asks_its_host_to_keep_the_identity_only_when_it_changes() {
     use orbital_core_runtime::client::{ClientIn, ClientOut, ClientPort, LegAnswer};
-    let port = ClientPort::new(header_schema(), "tab").unwrap();
+    let port = ClientPort::new(header_schema(), "tab", crate::support::SCHEDULER).unwrap();
     let kept = |port: &ClientPort| -> Vec<Option<serde_json::Value>> {
         port.run(0);
         std::iter::from_fn(|| port.take())
@@ -1100,7 +1100,7 @@ fn kept_identities(port: &orbital_core_runtime::client::ClientPort) -> Vec<Optio
 
 fn port_keeping_ada() -> orbital_core_runtime::client::ClientPort {
     use orbital_core_runtime::client::{ClientIn, ClientPort, LegAnswer};
-    let port = ClientPort::new(header_schema(), "tab").unwrap();
+    let port = ClientPort::new(header_schema(), "tab", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Kept { identity: Some(identity_frame(json!({ "id": "u1", "name": "Ada" }))), locale: None, trails: None, unread: None });
     assert_eq!(kept_identities(&port).len(), 1, "the identity is kept before the sign-out");
@@ -1156,7 +1156,7 @@ fn sweep_kernel() -> (std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel
     let kernel = orbital_core_runtime::kernel::RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         rows.clone() as std::sync::Arc<dyn EntitySource>,
-        orbital_core_runtime::config::KernelConfig::default(),
+        crate::support::config(),
     );
     kernel.register_schema(sweep_schema()).unwrap();
     rows.create("Budget", &from_json_value(&json!({ "id": "b1", "holder": "someone", "markedAt": "" })).unwrap()).unwrap();
@@ -1202,7 +1202,7 @@ fn derived_sweep_kernel() -> (std::sync::Arc<orbital_core_runtime::kernel::Runti
     let kernel = orbital_core_runtime::kernel::RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         rows.clone() as std::sync::Arc<dyn EntitySource>,
-        orbital_core_runtime::config::KernelConfig::default(),
+        crate::support::config(),
     );
     kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
     rows.create("Budget", &from_json_value(&json!({ "id": "b1", "holder": "someone", "markedAt": "", "used": 9 })).unwrap()).unwrap();
@@ -1443,7 +1443,7 @@ fn identity_rows(ids: &[&str]) -> orbital_core_runtime::entity_source::InMemoryE
 }
 
 fn signs_up_and_stays_signed_in(store_bound: bool) {
-    let server = EmbeddedServer::new(sign_up_in_one_request_schema(store_bound)).unwrap();
+    let server = EmbeddedServer::new(sign_up_in_one_request_schema(store_bound), crate::support::SCHEDULER).unwrap();
     let rows = identity_rows(&[]);
     let mut tab = Client::mounted(&server, &rows, "tab-a");
     let signed_up = tab.post("SIGN_UP", json!({ "id": "user-1" }));
@@ -1466,7 +1466,7 @@ fn the_request_that_created_its_identity_row_answers_signed_in_with_a_store_driv
 
 #[test]
 fn control_a_sign_in_with_an_existing_row_is_kept_across_requests() {
-    let server = EmbeddedServer::new(sign_up_in_one_request_schema(false)).unwrap();
+    let server = EmbeddedServer::new(sign_up_in_one_request_schema(false), crate::support::SCHEDULER).unwrap();
     let rows = identity_rows(&["user-1"]);
     let mut tab = Client::mounted(&server, &rows, "tab-a");
     tab.post("SIGN_IN", credential("rs256_valid"));
@@ -1478,7 +1478,7 @@ fn control_a_sign_in_with_an_existing_row_is_kept_across_requests() {
 
 #[test]
 fn another_sessions_identity_survives_an_unrelated_identity_write() {
-    let server = EmbeddedServer::new(sign_up_in_one_request_schema(false)).unwrap();
+    let server = EmbeddedServer::new(sign_up_in_one_request_schema(false), crate::support::SCHEDULER).unwrap();
     let rows = identity_rows(&["user-1"]);
     let mut a = Client::mounted(&server, &rows, "tab-a");
     a.post("SIGN_IN", credential("rs256_valid"));
@@ -1510,7 +1510,7 @@ impl Hosted {
             // A `call-service` parks the step on the host; with no handler it fails the step instead.
             orbital_core_runtime::config::KernelConfig {
                 service_handler: Some(std::sync::Arc::new(orbital_core_runtime::resumable::HostAnswered) as std::sync::Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
-                ..Default::default()
+                ..crate::support::config()
             },
         );
         kernel.register_schema(schema).unwrap();
@@ -1678,7 +1678,7 @@ fn fixture_sign_in() -> serde_json::Value {
 
 #[test]
 fn another_sessions_write_to_the_held_identity_row_is_what_the_next_request_sees() {
-    let server = EmbeddedServer::new(anyone_updates_schema(vec![set_role_arm()])).unwrap();
+    let server = EmbeddedServer::new(anyone_updates_schema(vec![set_role_arm()]), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab-a");
     crate::support::mount_session(&server, "Main", "tab-b");
     let mut store = vec![person("user-1", "admin")];
@@ -1702,7 +1702,7 @@ fn a_sign_in_after_a_park_does_not_hold_the_row_read_before_another_sessions_wri
         idle_arm("ROW_SEEN", vec![wait]),
         // The sign-in's step parks too, so it first runs while its ledger is blocked.
         idle_arm("WAITED", vec![json!(["call-service", "svc", "work", {}]), fixture_sign_in()]),
-    ]))
+    ]), crate::support::SCHEDULER)
     .unwrap();
     crate::support::mount_session(&server, "Main", "tab-a");
     crate::support::mount_session(&server, "Main", "tab-b");
@@ -1828,7 +1828,7 @@ fn is_ask(request: &IoRequest, hold: &str) -> bool {
 
 impl Race {
     fn new(schema: OrbitalSchema, sessions: &[&str]) -> Race {
-        let server = EmbeddedServer::new(schema).unwrap();
+        let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
         let mut mounted = std::collections::HashSet::new();
         for session in sessions.iter().filter(|session| mounted.insert(**session)) {
             crate::support::mount_session(&server, "Main", session);
@@ -1974,7 +1974,7 @@ fn control_a_deleted_identity_row_still_signs_its_session_out() {
     let drop_row = idle_arm("DROP", vec![json!(["persist", "delete", "Person", "@payload.id"])]);
     let mut app = serde_json::to_value(identity_schema_with(vec![drop_row])).unwrap();
     app["orbitals"][0]["entity"]["access_waivers"]["delete_anyone"] = json!(true);
-    let server = EmbeddedServer::new(from_json_value(&app).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&app).unwrap(), crate::support::SCHEDULER).unwrap();
     let rows = identity_rows(&["user-1"]);
     let mut a = Client::mounted(&server, &rows, "tab-a");
     a.post("SIGN_IN", credential("rs256_valid"));
@@ -2056,7 +2056,7 @@ mod a_read_still_in_flight_from_before_the_rows_write_landed {
 
     fn served() -> Served {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), Default::default());
+        let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), crate::support::config());
         kernel.register_schema(program()).unwrap();
         let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
         let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -2192,7 +2192,7 @@ fn finish_writes_that_land_then_fail(server: &EmbeddedServer, request: EventRequ
 
 /// `user-1` is signed in twice; `tab-b` demotes them with `write`, then `tab-a` edits `user-2`, which only an admin may.
 fn edit_after_a_demotion(write: fn(&EmbeddedServer, EventRequest, &mut [serde_json::Value])) -> serde_json::Value {
-    let server = EmbeddedServer::new(schema("persistent")).unwrap();
+    let server = EmbeddedServer::new(schema("persistent"), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab-a");
     crate::support::mount_session(&server, "Main", "tab-b");
     let mut store = vec![person("user-1", "admin"), person("user-2", "member")];

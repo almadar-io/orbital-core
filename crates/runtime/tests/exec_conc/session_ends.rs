@@ -439,7 +439,7 @@ mod in_flight {
     fn served() -> Served {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         // With no service handler the kernel fails a `call-service` itself and the host is never asked.
-        let mut config = orbital_core_runtime::config::KernelConfig::default();
+        let mut config = crate::support::config();
         config.service_handler = Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>);
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, config);
         kernel.register_schema(pages()).unwrap();

@@ -58,7 +58,7 @@ fn program() -> OrbitalSchema {
 }
 
 fn registered(asked: &Arc<Asked>) -> Arc<RuntimeKernel> {
-    let mut config = KernelConfig::default();
+    let mut config = KernelConfig::new(crate::support::SCHEDULER);
     config.substrate_handler = Some(Arc::clone(asked) as Arc<dyn SubstrateHandler>);
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
     kernel.register_schema(program()).expect("the program registers");
@@ -143,7 +143,7 @@ fn access_program() -> OrbitalSchema {
 }
 
 fn access_fact() -> Json {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(access_program()).expect("the program registers");
     value_to_json(&kernel.owners_fact())
 }
@@ -255,7 +255,7 @@ fn proc_program(grants: Json) -> OrbitalSchema {
 }
 
 fn proc_kernel(grants: Json) -> Arc<RuntimeKernel> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(proc_program(grants)).expect("the program registers");
     kernel.serve_here();
     kernel
@@ -781,7 +781,7 @@ fn monitored() -> Arc<RuntimeKernel> {
 }
 
 fn monitored_of(program: OrbitalSchema) -> Arc<RuntimeKernel> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(program).expect("the program registers");
     kernel.serve_here();
     submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "create": { "kind": "row", "key": "Watch#w1" } }]));
@@ -813,7 +813,7 @@ fn proc_down_a_monitored_rows_failed_turn_is_heard_as_crashed_with_its_error() {
 
 #[test]
 fn control_proc_down_an_unmonitored_crash_tells_no_listener_and_a_live_row_is_not_down() {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(monitor_program()).expect("the program registers");
     kernel.serve_here();
     submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "create": { "kind": "row", "key": "Watch#w1" } }]));
@@ -892,7 +892,7 @@ fn unkeyed_probe_program() -> OrbitalSchema {
 }
 
 fn unkeyed_probe_kernel() -> Arc<RuntimeKernel> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(unkeyed_probe_program()).expect("the program registers");
     kernel.serve_here();
     submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
@@ -957,7 +957,7 @@ impl SubstrateHandler for Gated {
 fn a_settle_returns_while_another_dispatchs_ask_is_out_and_that_dispatch_waits_for_it() {
     let (entered, began) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel();
-    let mut config = KernelConfig::default();
+    let mut config = KernelConfig::new(crate::support::SCHEDULER);
     config.substrate_handler = Some(Arc::new(Gated { entered, release: Mutex::new(released) }) as Arc<dyn SubstrateHandler>);
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
     kernel.register_schema(program()).expect("the program registers");
@@ -999,7 +999,7 @@ impl ServiceHandler for Settling {
 fn every_turn_of_a_calling_thread_kernel_runs_on_a_host_callers_thread() {
     let (entered, began) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel();
-    let mut config = KernelConfig::default();
+    let mut config = KernelConfig::new(crate::support::SCHEDULER);
     config.substrate_handler = Some(Arc::new(Gated { entered, release: Mutex::new(released) }) as Arc<dyn SubstrateHandler>);
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
     kernel.register_schema(program()).expect("the program registers");
@@ -1036,7 +1036,7 @@ fn every_turn_of_a_calling_thread_kernel_runs_on_a_host_callers_thread() {
 fn a_keyed_service_handler_that_settles_returns() {
     let (returned, heard) = std::sync::mpsc::channel();
     let handler = Arc::new(Settling { kernel: std::sync::OnceLock::new(), returned });
-    let mut config = KernelConfig::default();
+    let mut config = KernelConfig::new(crate::support::SCHEDULER);
     config.service_handler = Some(Arc::clone(&handler) as Arc<dyn ServiceHandler>);
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
     kernel

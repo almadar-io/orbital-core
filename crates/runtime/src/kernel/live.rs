@@ -2,12 +2,15 @@
 //! items are numbered and replayed after a reopen. A host holds the socket and sends what this hands it.
 
 use orbital_core_base::bus_event::BusEventSource;
+use super::drawing::Painted;
 use super::hop::{DeclaredByRef, DeclaredKind, HopFacts, HopKind, HopOutcome, HopProcess, HopReason};
 use super::process::ProcessId;
 use super::request::RequestCaller;
 use super::row_gate::RowsCut;
 use super::*;
 use crate::effects::{EventResponse, LiveBroadcastItem};
+use orbital_core_base::client_effect::ClientEffect;
+use orbital_core_base::collections::IndexMap;
 use orbital_core_base::value_serialize::ValueSerializeError;
 use std::collections::VecDeque;
 
@@ -80,6 +83,7 @@ impl RuntimeKernel {
         let mut items = LiveBroadcastItem::persisted(&stamped, client_id);
         let emits = unpersisted(self.server_run_emits(&stamped));
         let (own, peers) = if session.is_some() || a_viewers_step(response) { (emits, Vec::new()) } else { (Vec::new(), emits) };
+        let peers: Vec<_> = peers.into_iter().filter(|emitted| self.route_row_emit(emitted).is_none()).collect();
         items.extend(LiveBroadcastItem::program_wide(peers, client_id));
         if let Some(session) = session.filter(|session| client_id != Some(*session)) {
             let to_its_own = LiveBroadcastItem::program_wide(own, None).into_iter();
@@ -126,7 +130,9 @@ impl RuntimeKernel {
         boot.retain(|emitted| emitted.source.as_ref().and_then(|source| source.r#trait.as_deref()).is_some_and(|emitter| self.program_wide(emitter)));
         // A completion someone asked for answers them alone; one nobody asked for is for every page that listens.
         if client_id.is_none() && !a_viewers_step(&response) {
-            items.extend(LiveBroadcastItem::program_wide(unpersisted(emits), None));
+            let mut peers = unpersisted(emits);
+            peers.retain(|emitted| self.route_row_emit(emitted).is_none());
+            items.extend(LiveBroadcastItem::program_wide(peers, None));
         }
         let asked = LiveBroadcastItem::program_wide_completion(boot, client_id);
         items.extend(asked.into_iter().filter(|item| item.target == crate::effects::LiveTarget::Origin));
@@ -146,6 +152,35 @@ impl RuntimeKernel {
         self.stamp_emitted_sources(&mut response);
         self.host_turn(client_id).seal_pushed(ran.trait_name, &mut response, outcomes, client_id);
         self.live_items_of_completion(ran, response, client_id)
+    }
+
+    /// Tell the sessions with a fired route row open what a step no session asked for changed (EXEC-DIST-9): each is sent
+    /// the change, and judges, seals and publishes it in its own turn ([`crate::kernel::Turn::watched_items`]).
+    pub(crate) fn send_to_watchers(&self, ran: &HostRan<'_>, outcomes: &[(String, ProcessEventResult)]) {
+        let fired: Vec<&(String, ProcessEventResult)> = outcomes.iter().filter(|(trait_name, result)| result.executed && self.a_shown_row(trait_name, &result.entity_id)).collect();
+        let viewers: std::collections::BTreeSet<Arc<str>> = fired.iter().flat_map(|(trait_name, result)| self.watchers_of(trait_name, &result.entity_id)).collect();
+        if viewers.is_empty() {
+            return;
+        }
+        if self.owner_runner.read().is_none() {
+            return;
+        }
+        // A host that drives its one lane itself has the mail run, or is told of it, as this call leaves.
+        let _door = self.host_drain();
+        let stepping = self.host_turn(None);
+        let news = Arc::new(RowNews { event: ran.event.to_string(), payload: ran.payload.clone(), steps: fired.into_iter().map(|step| stepping.watched_step(step)).collect() });
+        for viewer in viewers {
+            let Some(session) = super::dispatch_scope::table_key(Some(&viewer)) else { continue };
+            let news = Arc::clone(&news);
+            stepping.post_render_write(&session, move |turn, session| turn.judge_watched(session.clone(), viewer, news));
+        }
+    }
+
+    /// The route row that emitted `emitted`: its trait and key. None for any other emit.
+    fn route_row_emit<'e>(&self, emitted: &'e orbital_core_base::bus_event::EmittedEvent) -> Option<(&'e str, &'e str)> {
+        let source = emitted.source.as_ref()?;
+        let (trait_name, row) = (source.r#trait.as_deref()?, source.instance_key.as_deref()?);
+        self.a_shown_row(trait_name, row).then_some((trait_name, row))
     }
 
     /// One live message of a running `call-service` (its site's `emit.onMessage`): `event` stamped as the calling trait
@@ -210,6 +245,346 @@ fn op_of_name(name: &str) -> Option<super::OpId> {
     let op = super::OpId::of(number.get()).in_kernel(kernel);
     // A number with the untraced bit set names no kernel.
     (op.kernel() == kernel).then(|| if untraced { op.untraced() } else { op })
+}
+
+/// What a step on shown rows changed, as the process that ran it reports it to each watching session.
+struct RowNews {
+    event: String,
+    payload: Value,
+    steps: Vec<WatchedStep>,
+}
+
+impl RowNews {
+    fn shares_row(&self, other: &RowNews) -> bool {
+        self.steps.iter().any(|told| other.steps.iter().any(|of| told.step.1.entity_id == of.step.1.entity_id))
+    }
+}
+
+/// The pushes a session's mail took while a membership read was owed, in the order it took them (EXEC-DIST-9). One that
+/// shares a row with an earlier one leaves after it, so the page hears a row's steps in the order the row made them.
+#[derive(Default)]
+pub(super) struct WaitingPushes(Vec<WaitingPush>);
+
+struct WaitingPush {
+    news: Arc<RowNews>,
+    /// `None` while the store has not answered.
+    judged: Option<Vec<Option<Verdicts>>>,
+}
+
+impl WaitingPushes {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn hold(&mut self, news: Arc<RowNews>) {
+        self.0.push(WaitingPush { news, judged: None });
+    }
+
+    /// Takes the verdicts on `news` (`None`: it could not be judged, and gives up its place) and returns the pushes that
+    /// nothing earlier holds back any more, in order.
+    fn judged(&mut self, news: &Arc<RowNews>, judged: Option<Vec<Option<Verdicts>>>) -> Vec<(Arc<RowNews>, Vec<Option<Verdicts>>)> {
+        let Some(at) = self.0.iter().position(|push| Arc::ptr_eq(&push.news, news)) else { return Vec::new() };
+        match judged {
+            Some(judged) => self.0[at].judged = Some(judged),
+            None => drop(self.0.remove(at)),
+        }
+        let mut ready = Vec::new();
+        let mut at = 0;
+        while at < self.0.len() {
+            if self.0[at].judged.is_none() || self.0[..at].iter().any(|earlier| earlier.news.shares_row(&self.0[at].news)) {
+                at += 1;
+                continue;
+            }
+            let push = self.0.remove(at);
+            ready.extend(push.judged.map(|judged| (push.news, judged)));
+        }
+        ready
+    }
+}
+
+struct WatchedStep {
+    /// The step, with the row as it left it: what a session judges `@read` on.
+    step: (String, ProcessEventResult),
+    /// The fields it wrote, by frame key, and the frames of rows it dropped.
+    fields: IndexMap<String, ValueMap>,
+    gone: Vec<String>,
+    /// The row's own sibling instances its saved update refreshed, with the row they now hold.
+    siblings: Vec<(String, SharedEntity)>,
+}
+
+/// What `@read` is asked of: an entity type and a value.
+type Asked = (String, Value);
+
+/// What `@read` is asked for one watched step: its row, the sibling rows it reports, and each row its updates saved,
+/// which a session's own sibling copies.
+struct RowAsks {
+    step: Option<Asked>,
+    siblings: Vec<Option<Asked>>,
+    saves: Vec<Asked>,
+}
+
+/// The verdicts on one [`RowAsks`].
+struct Verdicts {
+    step_refused: bool,
+    siblings_refused: Vec<bool>,
+    readable_saves: Vec<Asked>,
+}
+
+/// The verdicts on each step `asks` names. A read that fails is the error, never a refusal.
+fn judge_watched_rows(kernel: &RuntimeKernel, asks: &[Option<RowAsks>], user: &Value, step: Option<&BindingContext>) -> Result<Vec<Option<Verdicts>>, KernelError> {
+    let refuses = |(entity_type, value): &Asked| kernel.read_refuses(entity_type, value.clone(), user, step).map_err(|fault| KernelError::Internal(fault.to_string()));
+    let refused = |asked: &Option<Asked>| asked.as_ref().map_or(Ok(false), &refuses);
+    asks.iter()
+        .map(|asks| {
+            let Some(asks) = asks else { return Ok(None) };
+            let mut readable_saves = Vec::new();
+            for saved in &asks.saves {
+                if !refuses(saved)? {
+                    readable_saves.push(saved.clone());
+                }
+            }
+            let siblings_refused = asks.siblings.iter().map(&refused).collect::<Result<_, KernelError>>()?;
+            Ok(Some(Verdicts { step_refused: refused(&asks.step)?, siblings_refused, readable_saves }))
+        })
+        .collect()
+}
+
+fn unsent(viewer: &str, why: &str) {
+    tracing::error!(target: "almadar:trace:access", client = %viewer, why, "a watched row could not be judged; nothing is sent");
+}
+
+/// The row `saved` holds, as a frame.
+pub(super) fn saved_row(saved: &Value) -> SharedEntity {
+    let mut row = SharedEntity::empty_object();
+    for (k, v) in saved.as_object().into_iter().flat_map(|fields| fields.iter()) {
+        row.set_field(k.clone(), v.clone());
+    }
+    row
+}
+
+impl crate::kernel::Turn<'_> {
+    /// The process that stepped a shown row tells its watchers as the step commits, so they hear the row's steps in the
+    /// order it made them (EXEC-DIST-9). Nothing for a step a session asked for.
+    pub(super) fn tell_row_watchers(&self, trait_name: &str, event: &str, payload: &Value, result: &ProcessEventResult) {
+        if !result.executed || !result.ran_as.is_none() || !self.kernel().a_shown_row(trait_name, &result.entity_id) {
+            return;
+        }
+        if self.asking_session().is_some() || self.thread_context().host().is_some_and(|host| host.client().is_some()) {
+            return;
+        }
+        // Asked before the result is copied: a row nobody watches costs its step no allocation.
+        if self.kernel().watchers_of(trait_name, &result.entity_id).is_empty() {
+            return;
+        }
+        let ran = HostRan { orbital: None, trait_name, event, payload, entity_id: Some(&result.entity_id) };
+        self.kernel().send_to_watchers(&ran, &[(trait_name.to_string(), result.clone().released())]);
+    }
+
+    /// What the stepping process reports of `step`, its values the ones the step wrote and no later ones.
+    fn watched_step(&self, step: &(String, ProcessEventResult)) -> WatchedStep {
+        let outcomes = std::slice::from_ref(step);
+        let (fields, gone) = self.step_writes(outcomes, false);
+        let mut siblings = Vec::new();
+        let kernel = self.kernel();
+        self.sibling_writes(outcomes, |sibling, row| kernel.a_scheduled_row(sibling, row), |sibling, row, saved| self.session_copy_refused(sibling, row, saved), |sibling, _, saved| siblings.extend(saved.map(|saved| (sibling.to_string(), saved_row(saved)))));
+        WatchedStep { step: step.clone(), fields, gone, siblings }
+    }
+
+    /// Judges `@read` on the rows of `news` this session's page has open, then publishes the push from a turn of the
+    /// session (EXEC-DIST-7, -21): this one, else, where a membership may be asked of a store that answers later
+    /// (EXEC-STORE-4), one posted once the store has, in the place this turn took ([`WaitingPushes`]). A judgement that
+    /// fails sends nothing.
+    fn judge_watched(&self, session: orbital_core_base::session_key::SessionKey, viewer: Arc<str>, news: Arc<RowNews>) {
+        let kernel = self.kernel();
+        let asks: Vec<Option<RowAsks>> = news.steps.iter().map(|told| kernel.shows_row(&viewer, &told.step.0, &told.step.1.entity_id).then(|| self.row_asks(told))).collect();
+        if asks.iter().all(Option::is_none) {
+            return;
+        }
+        let Ok(user) = self.receiving_viewer() else { return unsent(&viewer, "the viewer could not be read") };
+        if !kernel.reads_by_membership() {
+            return match judge_watched_rows(kernel, &asks, &user, None) {
+                Ok(judged) => self.publish_watched(&viewer, &news, &judged),
+                Err(error) => unsent(&viewer, &error.to_string()),
+            };
+        }
+        let Some(own) = kernel.self_ref.read().clone() else { return unsent(&viewer, "no kernel takes the verdict") };
+        kernel.records.write(&session, |process| process.waiting_pushes.hold(Arc::clone(&news)));
+        kernel.forget_if_ended(&session);
+        self.judge_then(
+            move |kernel: &RuntimeKernel, step: &BindingContext| judge_watched_rows(kernel, &asks, &user, Some(step)),
+            move |judged| {
+                let judged = judged.map_err(|error| unsent(&viewer, &error.to_string())).ok();
+                let Some(kernel) = own.upgrade() else { return };
+                kernel.host_turn(None).post_render_write(&session, move |turn, session| turn.publish_in_place(session, &viewer, &news, judged));
+            },
+        );
+    }
+
+    /// Publishes, from the session's turn, what the verdicts on `news` let go ([`WaitingPushes::judged`]).
+    fn publish_in_place(&self, session: &orbital_core_base::session_key::SessionKey, viewer: &str, news: &Arc<RowNews>, judged: Option<Vec<Option<Verdicts>>>) {
+        let ready = self.kernel().records.write(session, |process| process.waiting_pushes.judged(news, judged));
+        for (news, judged) in ready {
+            self.publish_watched(viewer, &news, &judged);
+        }
+    }
+
+    fn row_asks(&self, told: &WatchedStep) -> RowAsks {
+        let (name, result) = &told.step;
+        RowAsks {
+            step: self.row_asked(name, &result.entity_id, &result.entity_data),
+            siblings: told.siblings.iter().map(|(sibling, saved)| self.row_asked(sibling, &result.entity_id, saved)).collect(),
+            saves: self
+                .saved_updates(std::slice::from_ref(&told.step))
+                .into_iter()
+                .map(|(_, entity_type, saved)| (entity_type.to_string(), saved_row(saved).to_value()))
+                .collect(),
+        }
+    }
+
+    fn publish_watched(&self, viewer: &str, news: &RowNews, judged: &[Option<Verdicts>]) {
+        let items = self.watched_items(viewer, news, judged);
+        if items.is_empty() {
+            return;
+        }
+        self.kernel().publish_pushed(items);
+    }
+
+    /// `news` as this session's page is sent it under `judged`: sealed and kept by the session's own turn.
+    fn watched_items(&self, viewer: &str, news: &RowNews, judged: &[Option<Verdicts>]) -> Vec<LiveBroadcastItem> {
+        let kernel = self.kernel();
+        // The page may have left a row while it was judged.
+        let (open, judged): (Vec<&WatchedStep>, Vec<&Verdicts>) = news
+            .steps
+            .iter()
+            .zip(judged)
+            .filter_map(|(told, judged)| judged.as_ref().map(|judged| (told, judged)))
+            .filter(|(told, _)| kernel.shows_row(viewer, &told.step.0, &told.step.1.entity_id))
+            .unzip();
+        let outcomes: Vec<(String, ProcessEventResult)> = open.iter().map(|told| told.step.clone()).collect();
+        let Some((trait_name, first)) = outcomes.first() else { return Vec::new() };
+        let refused: Vec<bool> = judged.iter().map(|judged| judged.step_refused).collect();
+        // A row the viewer may not read gives this push no emit, state, row or paint; the seal still tells the page to
+        // drop what it holds of it.
+        let mut readable: Vec<(String, ProcessEventResult)> = outcomes.iter().zip(&refused).filter(|(_, refused)| !**refused).map(|(outcome, _)| outcome.clone()).collect();
+        // A drawing over rows was cut for the stepping process's reader: this session draws it again for its own.
+        let mut drawn_again: Vec<String> = Vec::new();
+        for (name, result) in readable.iter_mut() {
+            let delivered = result.entry.as_ref().is_some_and(|entry| kernel.delivers_judged_rows(name, result.event.as_deref().unwrap_or(&news.event), &entry.view.event));
+            if !delivered && !kernel.holds_judged_rows(name) {
+                continue;
+            }
+            drawn_again.push(name.clone());
+            let painted = result.effect_results.iter().any(|er| matches!(er.effect, Effect::RenderUi { .. }));
+            result.effect_results.retain(|er| !matches!(er.effect, Effect::RenderUi { .. }));
+            if !painted {
+                continue;
+            }
+            match self.redrawn(name, result, &news.event) {
+                Ok(drawn) => result.effect_results.extend(drawn),
+                Err(_) => tracing::error!(target: "almadar:trace:access", trait_name = %name, row = %result.entity_id, "a watched row could not be drawn; its paint is not sent"),
+            }
+        }
+        let mut seen = EventResponse::from_process_results(&readable, trait_name, &news.event);
+        kernel.stamp_emitted_sources(&mut seen);
+        // Saved rows reach every page as `persisted` items; the dispatch does not raise them a second time.
+        seen.emitted_events = unpersisted(std::mem::take(&mut seen.emitted_events));
+        kernel.stamp_hops(&mut seen, &readable);
+        let writes = self.watched_writes(&open, &judged, &outcomes, &refused);
+        if kernel.a_browser_takes(trait_name, &seen) {
+            self.seal_frames(&mut seen, writes);
+        }
+        // A refused viewer with nothing to drop hears nothing of the step: not its event either.
+        if readable.is_empty() && seen.frames.as_ref().is_none_or(|delta| delta.ops.is_empty()) {
+            return Vec::new();
+        }
+        let emits = unpersisted(kernel.server_run_emits(&seen));
+        // The payload of a step on a row the viewer may not read goes to no page of theirs.
+        let payload = if readable.is_empty() { Value::Null } else { self.watched_payload(trait_name, first.event.as_deref().unwrap_or(&news.event), &news.payload) };
+        let of_row = HostRan { orbital: None, trait_name, event: &news.event, payload: &payload, entity_id: Some(&first.entity_id) };
+        let Some(item) = kernel.host_dispatch_item(&of_row, seen, Some(viewer)) else {
+            return LiveBroadcastItem::program_wide(emits, None)
+                .into_iter()
+                .map(|item| LiveBroadcastItem { target: crate::effects::LiveTarget::Origin, origin_client_id: Some(viewer.to_string()), ..item })
+                .collect();
+        };
+        // What the page is shown replaces what the session had kept of the slot.
+        // A redraw over rows is already kept, with its source, as this session's own render.
+        for painted in item.dispatch.iter().flat_map(|dispatch| dispatch.response.client_effects_by_trait.iter().flatten()).filter(|painted| !drawn_again.contains(&painted.trait_name)) {
+            if let ClientEffect::RenderUi { slot, config } = &painted.effect {
+                self.keep_host_paint(&painted.trait_name, slot, config.as_ref());
+            }
+        }
+        vec![item]
+    }
+
+    /// `result`'s drawings made again by this session over the row it was told about, cut to what its viewer may read,
+    /// and kept as its own renders: the step's payload and the `let`s around each are judged and evaluated for this viewer.
+    fn redrawn(&self, trait_name: &str, result: &ProcessEventResult, event: &str) -> Result<Vec<EffectResult>, Fault> {
+        let Some(def) = self.program().trait_definitions.get(trait_name).cloned() else { return Ok(Vec::new()) };
+        let row = result.entity_id.as_str();
+        let user = self.arm_user_value(None, None)?;
+        let reader = self.receiving_viewer()?;
+        let payload = if result.payload.is_null() { Value::object(ValueMap::default()) } else { Value::clone(&result.payload) };
+        let mut ctx = self.step_context(self.step_facts(&def, Some(row), &result.new_state, payload, &user, self.kernel().clock_now()));
+        if let Some(entry) = &result.entry {
+            entry.view.apply(&mut ctx);
+        }
+        ctx.set_config(self.config_for(&def, &user, Some(&reader)));
+        ctx.set_entity_shared(result.entity_data.clone());
+        let drew = result.drew.as_deref().map(Vec::as_slice).unwrap_or_default();
+        let (drawing, scopes) = self.watched_drawing(trait_name, result.event.as_deref().unwrap_or(event), reader, &ctx, drew)?;
+        let unresolved = drew.iter().map(|redraw| EffectResult::executed(Effect::RenderUi { slot: redraw.slot.clone(), content: redraw.content.clone() })).collect();
+        let Painted { drawn, sources, mut effect_results } = self.paint((trait_name, event, row), unresolved, scopes, Some(&drawing), &ctx)?;
+        self.stamp_render_fields(trait_name, &mut effect_results);
+        self.record_renders(trait_name, row, sources, &mut effect_results, drawn.as_ref().unwrap_or(&ctx), Some(&drawing));
+        Ok(effect_results)
+    }
+
+    /// The frame writes of a push: what each step reports, with this session's own siblings, removals and states.
+    fn watched_writes(&self, open: &[&WatchedStep], judged: &[&Verdicts], outcomes: &[(String, ProcessEventResult)], refused: &[bool]) -> Vec<(String, FrameWrite)> {
+        let kernel = self.kernel();
+        let mut written: IndexMap<String, ValueMap> = IndexMap::default();
+        let mut gone: Vec<String> = Vec::new();
+        let mut sibling = |name: &str, row: &str, saved: Option<&SharedEntity>| {
+            let key = kernel.row_frame_key(name, row);
+            let Some(saved) = saved else {
+                gone.push(key);
+                return;
+            };
+            if let Some(fields) = saved.fields() {
+                written.entry(key).or_default().extend(fields.iter().map(|(k, v)| (k.clone(), (**v).clone())));
+            }
+        };
+        for (told, judged) in open.iter().zip(judged) {
+            for ((name, saved), unreadable) in told.siblings.iter().zip(&judged.siblings_refused) {
+                sibling(name, &told.step.1.entity_id, Some(saved).filter(|_| !unreadable));
+            }
+        }
+        // A save no judgement found readable is refused.
+        let refused_copy = |name: &str, row: &str, saved: &Value| {
+            self.session_copy_judged(name, row) && !self.asked_of(name, &saved_row(saved)).is_some_and(|asked| judged.iter().any(|judged| judged.readable_saves.contains(&asked)))
+        };
+        self.sibling_writes(outcomes, |name, row| !kernel.a_scheduled_row(name, row), refused_copy, |name, row, saved| sibling(name, row, saved.map(saved_row).as_ref()));
+        for told in open {
+            for (key, fields) in &told.fields {
+                written.entry(key.clone()).or_default().extend(fields.clone());
+            }
+            gone.extend(told.gone.iter().cloned());
+        }
+        let mut removed = self.take_removed_rows();
+        for frame in gone {
+            if !removed.contains(&frame) {
+                removed.push(frame);
+            }
+        }
+        let mut writes: Vec<(String, FrameWrite)> = written.into_iter().map(|(key, fields)| (key, FrameWrite::Fields(fields))).collect();
+        writes.extend(removed.into_iter().map(|frame| (frame, FrameWrite::Removed)));
+        self.push_state_writes(outcomes, &|t: &str| kernel.program_wide(t), &mut writes);
+        for ((trait_name, outcome), _) in outcomes.iter().zip(refused).filter(|(_, refused)| **refused) {
+            self.cut_row(trait_name, &outcome.entity_id, &mut writes);
+        }
+        writes
+    }
 }
 
 /// `emits` less the persist successes, which peers receive as [`LiveBroadcastItem::persisted`] rows.
@@ -1204,7 +1579,7 @@ mod tests {
 
     fn kernel() -> Arc<RuntimeKernel> {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
         let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
             "name": "LiveFixture", "typeContractVersion": 1,
             "orbitals": [{
@@ -2028,7 +2403,7 @@ mod tests {
 
     /// A kernel whose identity rows cannot be read.
     fn unreadable_identity_kernel() -> Arc<RuntimeKernel> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(UnreadableStore) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(UnreadableStore) as Arc<dyn EntitySource>, crate::support::config());
         let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
             "name": "App", "typeContractVersion": 1,
             "orbitals": [{

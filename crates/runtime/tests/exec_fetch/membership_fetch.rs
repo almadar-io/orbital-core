@@ -100,7 +100,7 @@ fn kernel_over(source: Arc<dyn EntitySource>) -> Arc<RuntimeKernel> {
 }
 
 fn kernel_of(schema: OrbitalSchema, source: Arc<dyn EntitySource>) -> Arc<RuntimeKernel> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source, Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source, crate::support::config());
     kernel.register_schema(schema).unwrap();
     identity::enable(&kernel, &[]);
     for session in ["ann", "bob", "cy"] {

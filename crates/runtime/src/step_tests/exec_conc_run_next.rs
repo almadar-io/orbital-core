@@ -183,7 +183,7 @@ fn served() -> Served {
 fn host_answered() -> orbital_core_runtime::config::KernelConfig {
     orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
-        ..Default::default()
+        ..crate::support::config()
     }
 }
 
@@ -432,7 +432,7 @@ fn a_dispatch_parked_on_several_calls_ends_as_its_twin_waited_in_place() {
     assert_eq!(served.inits_asked.load(Ordering::SeqCst) - inits, 1, "the row's INIT ran other than once");
     assert_eq!(ran(&parked).iter().filter(|step| *step == "Line:INIT").count(), 1, "{:?}", ran(&parked));
     no_call_left(&served.kernel, "the parked dispatch ended");
-    let twin = in_place(&served, "twice-twin", "TWICE", json!({ "a": "tw", "b": "tw" }));
+    let twin = in_place(&served, "twice-twin", "TWICE", json!({ "a": "tw2", "b": "tw2" }));
     let alone = alone(session_program(), "twice-alone", "TWICE", json!({ "a": "tw", "b": "tw" })).expect("the dispatch on a kernel of its own");
     for other in [&twin, &alone] {
         assert_eq!(ran(&parked), ran(other), "the parked dispatch differs from its twin");
@@ -474,16 +474,15 @@ fn a_first_delivery_to_a_new_row_is_one_call() {
     no_call_left(&served.kernel, "the twin ended");
 }
 
-// A second session's first delivery to the same key initialises the row of that session (one call each, an `INIT` each);
-// the first session's next delivery finds its row `marked` and is one call with no `INIT`, as before.
+// A second session's first delivery to the same key finds the one row of that key: one call, no `INIT`.
 #[test]
-fn a_second_sessions_first_delivery_to_a_key_initialises_its_own_row_in_one_call() {
+fn a_second_sessions_first_delivery_to_a_key_finds_the_row_and_runs_no_init() {
     let _one_held = held_one_at_a_time();
     let served = served_with(session_program());
     served.rows.let_through(usize::MAX);
     ended(&begin(&served.kernel, "own-warm", "READ", json!({})), "the warm-up read");
     let mut runs = Vec::new();
-    for (session, inits) in [("own-a", 1), ("own-b", 1), ("own-a", 0)] {
+    for (session, inits) in [("own-a", 1), ("own-b", 0), ("own-a", 0)] {
         let (before, since) = (served.inits_asked.load(Ordering::SeqCst), last_park(&served));
         let go = ended(&begin(&served.kernel, session, "GO", json!({ "key": "k1" })), "a GO to k1");
         assert_eq!(parked_on(&served, since), [MARK], "{session}");
@@ -491,8 +490,8 @@ fn a_second_sessions_first_delivery_to_a_key_initialises_its_own_row_in_one_call
         runs.push(ran(&go));
     }
     assert_eq!(runs[0], ["View:GO", "Line:INIT", "Line:MARK", "View:SAW"]);
-    assert_eq!(runs[1], runs[0], "the second session's row was not its own");
-    assert_eq!(runs[2], ["View:GO", "Line:MARK", "View:SAW"]);
+    assert_eq!(runs[1], ["View:GO", "Line:MARK", "View:SAW"], "the second session made a row of its own");
+    assert_eq!(runs[2], runs[1]);
     for session in ["own-a", "own-b"] {
         assert_eq!(line_state(&served, session, "k1").as_deref(), Some("marked"), "{session}");
     }
@@ -531,8 +530,8 @@ fn an_init_that_fails_ends_the_dispatch_and_the_delivery_never_runs() {
 
 // EXEC-SEED-2 on a row owner: another delivery for a row whose owner is initialising it waits in that owner's mailbox
 // until the whole call (`INIT` and the delivery) has ended; it never steps between them. Session `a`'s call is held
-// inside its row's `probe/init`; session `b`'s call to the same key waits, parked, with nothing of it stepped; once
-// released, `a`'s `INIT` and `MARK` run, then `b`'s own `INIT` and `MARK`.
+// inside the row's `probe/init`; session `b`'s call to the same key waits, parked, with nothing of it stepped; once
+// released, `a`'s `INIT` and `MARK` run, then `b`'s `MARK` on the row `a` made.
 #[test]
 fn a_call_for_a_row_its_owner_is_initialising_waits_for_the_whole_call() {
     let _one_held = held_one_at_a_time();
@@ -551,11 +550,10 @@ fn a_call_for_a_row_its_owner_is_initialising_waits_for_the_whole_call() {
     served.inits.let_through(usize::MAX);
     let (a, b) = (ended(&a, "a's GO"), ended(&b, "b's GO"));
     let probes: Vec<String> = served.probes.lock().unwrap()[probes_base..].iter().map(|(method, _)| method.clone()).filter(|method| method != "view").collect();
-    assert_eq!(probes, ["init", "row", "init", "row"], "another call stepped between a row's INIT and its delivery");
+    assert_eq!(probes, ["init", "row", "row"], "another call stepped between the row's INIT and its delivery");
     assert_eq!(parked_on(&served, since), [MARK, MARK]);
-    for outcomes in [&a, &b] {
-        assert_eq!(ran(outcomes), ["View:GO", "Line:INIT", "Line:MARK", "View:SAW"]);
-    }
+    assert_eq!(ran(&a), ["View:GO", "Line:INIT", "Line:MARK", "View:SAW"]);
+    assert_eq!(ran(&b), ["View:GO", "Line:MARK", "View:SAW"]);
     no_call_left(&served.kernel, "both GOs ended");
 }
 

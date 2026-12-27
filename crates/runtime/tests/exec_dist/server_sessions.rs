@@ -65,7 +65,7 @@ fn name_in(response: &EventResponse) -> serde_json::Value {
 
 #[test]
 fn exec_dist_9_a_clients_frame_is_its_own_session_and_another_client_does_not_overwrite_it() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     mount_session(&server, "Main", "tab-b");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -76,7 +76,7 @@ fn exec_dist_9_a_clients_frame_is_its_own_session_and_another_client_does_not_ov
 
 #[test]
 fn exec_dist_9_a_session_is_freed_once_its_live_stream_drops_and_a_later_request_is_refused() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -89,7 +89,7 @@ fn exec_dist_9_a_session_is_freed_once_its_live_stream_drops_and_a_later_request
 
 #[test]
 fn exec_dist_9_control_a_session_with_an_open_stream_keeps_its_frame() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     let _stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -99,7 +99,7 @@ fn exec_dist_9_control_a_session_with_an_open_stream_keeps_its_frame() {
 
 #[test]
 fn exec_dist_9_a_parked_dispatch_keeps_its_session_until_it_ends() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -118,7 +118,7 @@ fn exec_dist_9_a_parked_dispatch_keeps_its_session_until_it_ends() {
 
 #[test]
 fn exec_dist_9_control_a_session_whose_stream_never_opened_is_never_freed_without_a_host_expiry() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     std::thread::sleep(std::time::Duration::from_millis(40));
@@ -138,7 +138,7 @@ fn past_the_expiry(server: &EmbeddedServer) {
 /// the host's tick pass; its next request is refused as an ended session's.
 #[test]
 fn exec_dist_9_a_session_whose_stream_never_opened_is_freed_once_quiet_past_the_hosts_expiry() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -151,7 +151,7 @@ fn exec_dist_9_a_session_whose_stream_never_opened_is_freed_once_quiet_past_the_
 
 #[test]
 fn exec_dist_9_control_a_session_with_an_open_stream_outlives_the_unconnected_expiry() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
     let _stream = server.open_session_stream("tab-a");
@@ -162,7 +162,7 @@ fn exec_dist_9_control_a_session_with_an_open_stream_outlives_the_unconnected_ex
 
 #[test]
 fn edge_a_session_whose_stream_opened_and_dropped_keeps_the_stream_rule_not_the_expiry() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(std::time::Duration::from_secs(3600)));
     let stream = server.open_session_stream("tab-a");
@@ -194,7 +194,7 @@ const LONG_EXPIRY: std::time::Duration = std::time::Duration::from_secs(3600);
 
 #[test]
 fn exec_dist_9_a_page_out_of_sight_keeps_its_session_when_its_stream_closes() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(LONG_EXPIRY));
     let stream = server.open_session_stream("tab-a");
@@ -210,7 +210,7 @@ fn exec_dist_9_a_page_out_of_sight_keeps_its_session_when_its_stream_closes() {
 
 #[test]
 fn exec_dist_9_a_page_out_of_sight_longer_than_the_expiry_loses_its_session() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
     let stream = server.open_session_stream("tab-a");
@@ -227,7 +227,7 @@ fn exec_dist_9_a_page_out_of_sight_longer_than_the_expiry_loses_its_session() {
 #[test]
 fn exec_dist_9_a_tab_closed_while_out_of_sight_ends_its_session_at_once() {
     for closed_first in [false, true] {
-        let server = EmbeddedServer::new(schema()).unwrap();
+        let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
         mount_session(&server, "Main", "tab-a");
         server.kernel().set_unconnected_session_expiry(Some(LONG_EXPIRY));
         let stream = server.open_session_stream("tab-a");
@@ -246,7 +246,7 @@ fn exec_dist_9_a_tab_closed_while_out_of_sight_ends_its_session_at_once() {
 
 #[test]
 fn edge_a_host_with_no_expiry_keeps_no_page_out_of_sight() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -257,7 +257,7 @@ fn edge_a_host_with_no_expiry_keeps_no_page_out_of_sight() {
 
 #[test]
 fn exec_dist_9_a_page_reloaded_while_out_of_sight_keeps_its_session_and_is_a_new_page() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(LONG_EXPIRY));
     let stream = server.open_session_stream("tab-a");
@@ -274,7 +274,7 @@ fn exec_dist_9_a_page_reloaded_while_out_of_sight_keeps_its_session_and_is_a_new
 
 #[test]
 fn exec_dist_9_a_page_closed_out_of_sight_with_its_last_word_lost_ends_after_the_hosts_expiry() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(std::time::Duration::from_secs(600)));
     let stream = server.open_session_stream("tab-a");
@@ -293,7 +293,7 @@ fn exec_dist_9_a_page_closed_out_of_sight_with_its_last_word_lost_ends_after_the
 
 #[test]
 fn exec_dist_9_a_page_out_of_sight_keeps_its_session_while_the_server_works_for_it() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
     let stream = server.open_session_stream("tab-a");
@@ -318,7 +318,7 @@ fn exec_dist_9_a_page_out_of_sight_keeps_its_session_while_the_server_works_for_
 
 /// A hidden page's stream closed; the server has a session of it with one value set.
 fn hidden_page(by: &str) -> EmbeddedServer {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.kernel().set_unconnected_session_expiry(Some(LONG_EXPIRY));
     done(server.start("Main", numbered(mount("tab-a", None), by, 1)).unwrap());
     let stream = server.open_session_stream("tab-a");
@@ -363,7 +363,7 @@ fn exec_dist_9_a_page_back_before_its_stream_opens_again_keeps_its_session() {
 /// The page hid and came back while its stream stayed open: a tab that dies then is a closed tab.
 #[test]
 fn exec_dist_9_a_page_back_in_sight_with_its_stream_open_is_no_longer_hidden() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(LONG_EXPIRY));
     let stream = server.open_session_stream("tab-a");
@@ -416,7 +416,7 @@ fn edge_a_late_word_of_the_page_before_says_nothing_of_the_new_one() {
 
 #[test]
 fn edge_a_pages_word_sets_up_no_session_and_revives_none() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.kernel().set_unconnected_session_expiry(Some(LONG_EXPIRY));
     page_says(&server, "nobody", PageSight::Hidden);
     let refused = server.start("Main", request("LOOK", "nobody", None)).expect_err("no mount set it up");
@@ -425,7 +425,7 @@ fn edge_a_pages_word_sets_up_no_session_and_revives_none() {
 
 #[test]
 fn edge_a_request_inside_the_expiry_restarts_its_quiet_time() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(LONG_EXPIRY));
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -440,7 +440,7 @@ fn edge_a_request_inside_the_expiry_restarts_its_quiet_time() {
 
 #[test]
 fn edge_a_parked_request_keeps_its_unconnected_session_past_the_expiry() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -461,7 +461,7 @@ fn edge_a_parked_request_keeps_its_unconnected_session_past_the_expiry() {
 // kernel's clock re-arms at 0 ms until it ends.
 #[test]
 fn a_session_past_the_expiry_kept_by_a_parked_request_names_no_wake() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -482,7 +482,7 @@ fn a_session_past_the_expiry_kept_by_a_parked_request_names_no_wake() {
 /// and again can log what holds it.
 #[test]
 fn a_session_past_its_expiry_and_not_yet_freed_is_named_as_the_zero_wake() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -499,7 +499,7 @@ fn a_session_past_its_expiry_and_not_yet_freed_is_named_as_the_zero_wake() {
 
 #[test]
 fn edge_an_expired_session_is_revived_by_a_mount_carrying_its_copy() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -521,7 +521,7 @@ fn mount(client: &str, carried: Option<&str>) -> EventRequest {
 
 #[test]
 fn exec_dist_9_a_mount_reviving_an_ended_session_keeps_the_carried_copy_and_runs_no_lifecycle_for_it() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -536,7 +536,7 @@ fn exec_dist_9_a_mount_reviving_an_ended_session_keeps_the_carried_copy_and_runs
 
 #[test]
 fn exec_dist_9_control_a_mount_reviving_with_no_carried_copy_runs_the_lifecycle_from_defaults() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -549,7 +549,7 @@ fn exec_dist_9_control_a_mount_reviving_with_no_carried_copy_runs_the_lifecycle_
 /// the mount that revives the session runs its lifecycle event from the restored state.
 #[test]
 fn exec_dist_9_a_revived_trait_whose_deferred_ask_died_with_its_session_hears_its_lifecycle() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -571,7 +571,7 @@ fn exec_dist_9_a_revived_trait_whose_deferred_ask_died_with_its_session_hears_it
 /// mount's carried copy is the client's own step, not a state this host held, so the lifecycle runs here.
 #[test]
 fn exec_dist_9_a_mount_reviving_a_session_that_held_no_state_runs_the_lifecycle_for_its_carried_traits() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let stream = server.open_session_stream("tab-a");
     server.close_session_stream(stream);
     done(server.start("Main", mount("tab-a", Some("client-made"))).unwrap());
@@ -580,7 +580,7 @@ fn exec_dist_9_a_mount_reviving_a_session_that_held_no_state_runs_the_lifecycle_
 
 #[test]
 fn exec_dist_9_a_request_waiting_for_its_process_keeps_its_session() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     mount_session(&server, "Main", "tab-b");
     let stream = server.open_session_stream("tab-a");
@@ -605,7 +605,7 @@ fn exec_dist_9_a_request_waiting_for_its_process_keeps_its_session() {
 
 #[test]
 fn exec_tick_4_a_freed_session_releases_the_traits_its_client_mounted() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", mount("tab-a", None)).unwrap());
     assert!(server.kernel().trait_mounted("Editor"));
@@ -615,7 +615,7 @@ fn exec_tick_4_a_freed_session_releases_the_traits_its_client_mounted() {
 
 #[test]
 fn exec_tick_4_control_another_clients_mount_outlives_a_freed_session() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let stream = server.open_session_stream("tab-a");
     let _other = server.open_session_stream("tab-b");
     done(server.start("Main", mount("tab-a", None)).unwrap());
@@ -645,7 +645,7 @@ fn exec_dist_9_a_fresh_mount_never_seeds_the_carried_state_of_a_trait_it_does_no
         }]
     }))
     .unwrap();
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     let mut carried = mount("tab-a", Some("client-made"));
     carried.traits = Some(vec![TraitFrom { r#trait: "Editor".to_string(), from: "busy".to_string(), event: Some("INIT".to_string()) }]);
     done(server.start("Main", carried).unwrap());
@@ -656,7 +656,7 @@ fn exec_dist_9_a_fresh_mount_never_seeds_the_carried_state_of_a_trait_it_does_no
 /// host program can drop what it keeps per client once that client's session is gone.
 #[test]
 fn exec_dist_9_the_inputs_read_names_the_sessions_the_kernel_freed() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     mount_session(&server, "Main", "tab-b");
     let stream = server.open_session_stream("tab-a");
@@ -672,7 +672,7 @@ fn exec_dist_9_the_inputs_read_names_the_sessions_the_kernel_freed() {
 /// refused as an ended session's request is, and makes nothing for it.
 #[test]
 fn g_cross_706_a_request_but_a_mount_for_a_session_this_kernel_never_saw_is_refused_and_makes_nothing() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let views = server.kernel().view_records_held();
     let refused = server.start("Main", request("SET", "tab-a", Some("app"))).expect_err("a never-seen session refuses a request");
     assert!(refused.code == "SESSION_ENDED", "{refused}");
@@ -683,7 +683,7 @@ fn g_cross_706_a_request_but_a_mount_for_a_session_this_kernel_never_saw_is_refu
 
 #[test]
 fn g_cross_706_control_a_mount_sets_up_a_fresh_session_and_a_request_then_runs() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     done(server.start("Main", mount("tab-a", None)).unwrap());
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("app"));
@@ -691,7 +691,7 @@ fn g_cross_706_control_a_mount_sets_up_a_fresh_session_and_a_request_then_runs()
 
 #[test]
 fn g_cross_706_a_live_stream_alone_does_not_set_up_a_session() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let _stream = server.open_session_stream("tab-a");
     let refused = server.start("Main", request("SET", "tab-a", Some("app"))).expect_err("a reopened stream is no mount");
     assert!(refused.code == "SESSION_ENDED", "{refused}");
@@ -700,7 +700,7 @@ fn g_cross_706_a_live_stream_alone_does_not_set_up_a_session() {
 
 #[test]
 fn g_cross_706_control_a_stream_opened_before_the_first_mount_keeps_the_session() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let _stream = server.open_session_stream("tab-a");
     done(server.start("Main", mount("tab-a", None)).unwrap());
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -709,7 +709,7 @@ fn g_cross_706_control_a_stream_opened_before_the_first_mount_keeps_the_session(
 
 #[test]
 fn g_cross_706_control_a_request_naming_no_client_still_runs() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let mut programs = request("SET", "tab-a", Some("app"));
     programs.client_id = None;
     let response = done(server.start("Main", programs).unwrap());
@@ -718,7 +718,7 @@ fn g_cross_706_control_a_request_naming_no_client_still_runs() {
 
 #[test]
 fn g_cross_706_control_a_mounted_live_session_still_runs_a_request() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     done(server.start("Main", mount("tab-a", None)).unwrap());
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("app"));
@@ -726,7 +726,7 @@ fn g_cross_706_control_a_mounted_live_session_still_runs_a_request() {
 
 #[test]
 fn g_cross_706_control_a_session_freed_by_its_host_keeps_refusing_until_a_mount() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     done(server.start("Main", mount("tab-a", None)).unwrap());
     server.kernel().free_session("tab-a");
     let refused = server.start("Main", request("LOOK", "tab-a", None)).expect_err("an ended session refuses a request");
@@ -737,7 +737,7 @@ fn g_cross_706_control_a_session_freed_by_its_host_keeps_refusing_until_a_mount(
 
 #[test]
 fn g_cross_706_edge_another_clients_mount_sets_up_only_its_own_session() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     done(server.start("Main", mount("tab-b", None)).unwrap());
     let refused = server.start("Main", request("SET", "tab-a", Some("app"))).expect_err("tab-b's mount is not tab-a's");
     assert!(refused.code == "SESSION_ENDED", "{refused}");
@@ -746,7 +746,7 @@ fn g_cross_706_edge_another_clients_mount_sets_up_only_its_own_session() {
 /// G-CROSS-706 (owner 2026-12-01): a never-seen session's request is refused every time until a mount sets it up.
 #[test]
 fn g_cross_706_a_never_seen_session_keeps_refusing_until_a_mount_sets_it_up() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     for event in ["SET", "LOOK"] {
         let refused = server.start("Main", request(event, "tab-a", Some("app"))).expect_err("a never-seen session refuses a request");
         assert!(refused.code == "SESSION_ENDED", "{refused}");
@@ -761,7 +761,7 @@ fn g_cross_706_a_never_seen_session_keeps_refusing_until_a_mount_sets_it_up() {
 /// fresh session up and records the trait it targets.
 #[test]
 fn g_cross_706_a_lone_lifecycle_event_sets_a_fresh_session_up() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     done(server.start("Main", request("INIT", "tab-a", None)).unwrap());
     assert!(server.kernel().trait_mounted("Editor"), "the lifecycle event mounted its trait");
     assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("fresh"));
@@ -777,7 +777,7 @@ fn paged_schema() -> OrbitalSchema {
 /// same (EXEC-TICK-6).
 #[test]
 fn g_cross_706_an_empty_route_mount_sets_a_fresh_session_up() {
-    let server = EmbeddedServer::new(paged_schema()).unwrap();
+    let server = EmbeddedServer::new(paged_schema(), crate::support::SCHEDULER).unwrap();
     let route_mount = EventRequest { event: "$MOUNT".to_string(), client_id: Some("tab-a".to_string()), mount: Some(Vec::new()), route: Some("/".to_string()), ..Default::default() };
     done(server.start("Main", route_mount).unwrap());
     assert!(server.kernel().trait_mounted("Editor"), "the opened page's trait is held");
@@ -788,7 +788,7 @@ fn g_cross_706_an_empty_route_mount_sets_a_fresh_session_up() {
 /// Control: an empty mount naming no route sets the session up too (the tests' `mount_session`).
 #[test]
 fn g_cross_706_control_an_empty_mount_naming_no_route_sets_a_fresh_session_up() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("app"));
@@ -797,7 +797,7 @@ fn g_cross_706_control_an_empty_mount_naming_no_route_sets_a_fresh_session_up() 
 /// Admission runs before the mount ledger records: a refused request for a never-seen session leaves no entry.
 #[test]
 fn g_cross_706_a_refused_request_for_a_never_seen_session_leaves_no_mount_ledger_entry() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.start("Main", request("LOOK", "tab-a", None)).expect_err("refused");
     assert!(!server.kernel().trait_mounted("Editor"), "the refused request left a mount-ledger entry");
 }
@@ -805,7 +805,7 @@ fn g_cross_706_a_refused_request_for_a_never_seen_session_leaves_no_mount_ledger
 /// The same for an ended session: once its end released its mounts, a refused request records none again.
 #[test]
 fn g_cross_706_a_refused_request_for_an_ended_session_leaves_no_mount_ledger_entry() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     done(server.start("Main", mount("tab-a", None)).unwrap());
     assert!(server.kernel().trait_mounted("Editor"), "control: the mount recorded its trait");
     server.kernel().free_session("tab-a");
@@ -817,7 +817,7 @@ fn g_cross_706_a_refused_request_for_an_ended_session_leaves_no_mount_ledger_ent
 /// A lone lifecycle event into an ended session is a mount, so it revives the session as a mount batch does.
 #[test]
 fn g_cross_706_a_lone_lifecycle_event_revives_an_ended_session() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     done(server.start("Main", mount("tab-a", None)).unwrap());
     server.kernel().free_session("tab-a");
     done(server.start("Main", request("INIT", "tab-a", None)).unwrap());
@@ -880,7 +880,7 @@ fn tab_a_ended_beside_tab_b(server: &EmbeddedServer, ending: Option<Ending>) -> 
 /// After `ending`, tab-a's request is refused and leaves nothing waiting, its reconnecting mount runs INIT and is answered
 /// with its frame, and both tabs are served after it.
 fn tab_a_reconnects_and_tab_b_is_served(ending: Option<Ending>) {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let _b_stream = tab_a_ended_beside_tab_b(&server, ending);
     let first = server.start("Main", request("LOOK", "tab-a", None));
     match ending {
@@ -931,7 +931,7 @@ fn g_cross_686_control_a_tab_never_freed_is_served_mounts_again_and_another_tab_
 /// nothing, and tab-a's reconnecting mount runs.
 #[test]
 fn g_cross_686_a_tab_freed_while_its_dispatch_holds_its_process_drops_it_and_the_other_tab_is_answered() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let _b_stream = tab_a_ended_beside_tab_b(&server, None);
     let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-a", None)).unwrap() else {
         panic!("tab-a's unkeyed call parks holding its process");
@@ -960,7 +960,7 @@ fn g_cross_686_a_tab_freed_while_its_dispatch_holds_its_process_drops_it_and_the
 /// tab-a's queued request runs.
 #[test]
 fn g_cross_686_control_a_parked_dispatch_of_a_live_tab_keeps_its_process_until_answered() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let _b_stream = tab_a_ended_beside_tab_b(&server, None);
     let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-a", None)).unwrap() else {
         panic!("tab-a's unkeyed call parks holding its process");
@@ -979,7 +979,7 @@ fn g_cross_686_control_a_parked_dispatch_of_a_live_tab_keeps_its_process_until_a
 /// mount is recorded again, since the end released the one recorded when it arrived (EXEC-DIST-9, EXEC-TICK-4).
 #[test]
 fn g_cross_686_a_mount_queued_before_its_session_ended_revives_it_when_it_starts() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-b");
     done(server.start("Main", mount("tab-a", None)).unwrap());
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -1005,7 +1005,7 @@ fn g_cross_686_a_mount_queued_before_its_session_ended_revives_it_when_it_starts
 /// Control: a mount queued behind its process's parked dispatch for a live session starts as it was admitted.
 #[test]
 fn g_cross_686_control_a_mount_queued_for_a_live_session_starts_as_admitted() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-b");
     done(server.start("Main", mount("tab-a", None)).unwrap());
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -1027,7 +1027,7 @@ fn g_cross_686_control_a_mount_queued_for_a_live_session_starts_as_admitted() {
 /// queues behind it, then tab-b's keyed answer arrives.
 #[test]
 fn exec_conc_2_a_resume_runs_before_a_later_start() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-b");
     let ServerProgress::Await { flight: keyed, requests: keyed_requests } = server.start("Main", request("ASK_LATER", "tab-b", None)).unwrap() else {
         panic!("the keyed call asks the host");
@@ -1055,7 +1055,7 @@ fn exec_conc_2_a_resume_runs_before_a_later_start() {
 /// Control: two starts queued behind their process's parked dispatch run in arrival order.
 #[test]
 fn exec_conc_2_control_two_starts_run_in_arrival_order() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-b");
     let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-b", None)).unwrap() else {
         panic!("tab-b's unkeyed call parks holding its process");
@@ -1097,7 +1097,7 @@ fn crossing_schema_calling(line_effects: serde_json::Value) -> OrbitalSchema {
 /// that goes idle while a process waits on the host.
 #[test]
 fn exec_conc_2_a_crossing_whose_callee_asks_the_host_hands_the_host_its_requests() {
-    let server = EmbeddedServer::new(crossing_schema()).unwrap();
+    let server = EmbeddedServer::new(crossing_schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Work", "tab-a");
     let go = EventRequest {
         event: "GO".to_string(),
@@ -1120,7 +1120,7 @@ fn exec_conc_2_a_crossing_whose_callee_asks_the_host_hands_the_host_its_requests
 /// Control: a crossing whose callee asks the host nothing ends in the one `start`.
 #[test]
 fn exec_conc_2_control_a_crossing_whose_callee_asks_nothing_completes_in_one_start() {
-    let server = EmbeddedServer::new(crossing_schema_calling(json!([]))).unwrap();
+    let server = EmbeddedServer::new(crossing_schema_calling(json!([])), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Work", "tab-a");
     let go = EventRequest {
         event: "GO".to_string(),
@@ -1146,7 +1146,7 @@ fn drafts_ref() -> orbital_core_base::row_set::RowSetRef {
 
 #[test]
 fn exec_dist_19_a_row_resolve_for_an_ended_session_is_refused_session_ended_409() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     let stream = server.open_session_stream("tab-a");
     assert!(server.close_session_stream(stream));
@@ -1156,7 +1156,7 @@ fn exec_dist_19_a_row_resolve_for_an_ended_session_is_refused_session_ended_409(
 
 #[test]
 fn exec_dist_19_control_a_row_resolve_for_a_live_session_is_answered() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     let _stream = server.open_session_stream("tab-a");
     assert!(server.resolve_rows(&drafts_ref(), Some("tab-a")).is_ok());
@@ -1164,7 +1164,7 @@ fn exec_dist_19_control_a_row_resolve_for_a_live_session_is_answered() {
 
 #[test]
 fn exec_dist_19_a_reserved_client_id_is_refused_invalid_request_400() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let refused = server.start("Main", request("LOOK", "$program", None)).expect_err("the program session is no client's");
     assert!((refused.code, refused.status) == ("INVALID_REQUEST", 400), "{refused}");
     let refused = server.resolve_rows(&drafts_ref(), Some("$program")).expect_err("the program session is no client's");
@@ -1190,7 +1190,7 @@ fn staged() -> OrbitalSchema {
 }
 
 fn staged_session(client: &str) -> EmbeddedServer {
-    let server = EmbeddedServer::new(staged()).unwrap();
+    let server = EmbeddedServer::new(staged(), crate::support::SCHEDULER).unwrap();
     let page = EventRequest {
         event: "INIT".to_string(),
         client_id: Some(client.to_string()),
@@ -1261,7 +1261,7 @@ fn store_outlives_a_server_dropped(parked: bool) -> bool {
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let held = Arc::downgrade(&store);
-    let server = EmbeddedServer::with_source(schema(), store).unwrap();
+    let server = EmbeddedServer::with_source(schema(), store, orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
     mount_session(&server, "Main", "tab-a");
     let asked = if parked { "ASK" } else { "LOOK" };
     let progress = server.start("Main", request(asked, "tab-a", None)).unwrap();
@@ -1284,7 +1284,7 @@ fn g_cross_632_control_a_server_dropped_with_nothing_parked_frees_its_kernel() {
 /// window revives with the carried copy; once the expiry prunes the mark, the same mount sets the session up fresh.
 #[test]
 fn k4_a_mount_inside_the_ended_expiry_revives_and_one_past_it_sets_the_session_up_fresh() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     for client in ["tab-a", "tab-b"] {
         mount_session(&server, "Main", client);
         let stream = server.open_session_stream(client);
@@ -1324,9 +1324,46 @@ fn presence_seen(server: &EmbeddedServer) -> serde_json::Value {
     }
 }
 
+/// The state of `Presence`'s row `tab-a` after that tab ends, `Presence` on a route page and keyed by the ended tab.
+fn route_presence_after_an_end(per: bool) -> String {
+    let mut program = schema_json();
+    let orbital = &mut program["orbitals"][0];
+    let mut listen = json!({ "event": "$SESSION_FREED", "triggers": "GONE" });
+    if per {
+        listen["key"] = json!("@payload.clientId");
+    }
+    orbital["traits"].as_array_mut().unwrap().push(json!({ "name": "Presence", "linkedEntity": "Draft", "listens": [listen],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "gone" }],
+            "transitions": [{ "from": "idle", "to": "gone", "event": "GONE" }] } }));
+    orbital["pages"] = json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Presence" }] }]);
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    let stream = server.open_session_stream("tab-a");
+    assert!(server.close_session_stream(stream));
+    mount_session(&server, "Main", "tab-z");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let state = server.get_state("Presence", Some("tab-a"));
+        if state == "gone" || std::time::Instant::now() > deadline {
+            return state;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn exec_dist_20_a_route_pages_shared_row_hears_a_sessions_end() {
+    assert_eq!(route_presence_after_an_end(true), "gone");
+}
+
+#[test]
+fn exec_dist_20_control_a_route_trait_with_one_instance_per_session_hears_nothing() {
+    assert_ne!(route_presence_after_an_end(false), "gone");
+}
+
 #[test]
 fn exec_dist_20_a_sessions_end_tells_a_listening_program_trait_the_client_id() {
-    let server = EmbeddedServer::new(presence_schema()).unwrap();
+    let server = EmbeddedServer::new(presence_schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     let stream = server.open_session_stream("tab-a");
     assert!(server.close_session_stream(stream));
@@ -1336,7 +1373,7 @@ fn exec_dist_20_a_sessions_end_tells_a_listening_program_trait_the_client_id() {
 
 #[test]
 fn exec_dist_20_control_a_session_with_an_open_stream_is_not_announced() {
-    let server = EmbeddedServer::new(presence_schema()).unwrap();
+    let server = EmbeddedServer::new(presence_schema(), crate::support::SCHEDULER).unwrap();
     mount_session(&server, "Main", "tab-a");
     let _stream = server.open_session_stream("tab-a");
     mount_session(&server, "Main", "tab-b");
@@ -1351,7 +1388,7 @@ fn presence_who(server: &EmbeddedServer) -> serde_json::Value {
 
 #[test]
 fn exec_dist_20_the_payload_carries_the_signed_in_members_id() {
-    let server = EmbeddedServer::new(presence_schema()).unwrap();
+    let server = EmbeddedServer::new(presence_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::identity::enable(server.kernel(), &[]);
     crate::support::identity::sign_in_server(&server, "tab-a", "u1", json!({}));
     server.kernel().free_session("tab-a");
@@ -1362,7 +1399,7 @@ fn exec_dist_20_the_payload_carries_the_signed_in_members_id() {
 
 #[test]
 fn exec_dist_20_control_a_session_with_no_signed_in_member_carries_no_user_id() {
-    let server = EmbeddedServer::new(presence_schema()).unwrap();
+    let server = EmbeddedServer::new(presence_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::identity::enable(server.kernel(), &[]);
     mount_session(&server, "Main", "tab-a");
     server.kernel().free_session("tab-a");

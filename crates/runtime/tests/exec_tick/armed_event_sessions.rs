@@ -39,7 +39,7 @@ fn schema(work: serde_json::Value) -> OrbitalSchema {
 
 /// Both tabs arm the same key, and the host starts the one due request the kernel mints for it.
 fn fired(work: serde_json::Value) -> EmbeddedServer {
-    let server = EmbeddedServer::new(schema(work)).unwrap();
+    let server = EmbeddedServer::new(schema(work), crate::support::SCHEDULER).unwrap();
     for tab in TABS {
         server.mount_client(tab, "Source", vec!["Waker".to_string()]);
         crate::support::door::run(&server.kernel().host_turn(Some(tab)), "Waker", None, "ARM", Value::Null).unwrap();

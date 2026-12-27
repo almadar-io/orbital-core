@@ -44,7 +44,7 @@ fn schema(worker_dispatch: &str, placed: bool) -> OrbitalSchema {
 }
 
 fn states_after_chain(worker_dispatch: &str, placed: bool) -> std::collections::BTreeMap<String, String> {
-    let server = EmbeddedServer::new(schema(worker_dispatch, placed)).unwrap();
+    let server = EmbeddedServer::new(schema(worker_dispatch, placed), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab-a");
     let go = EventRequest {
         event: "GO".to_string(),
@@ -96,7 +96,7 @@ fn a_client_worker_no_route_places_is_run_by_the_host_and_its_async_answer_and_n
 /// step and its PROGRESS emit must reach the server Listener on the host exactly as the server-run chain does.
 #[test]
 fn a_placed_client_worker_leg_answers_and_its_next_emit_reaches_the_server_listener() {
-    let server = EmbeddedServer::new(schema("client", true)).unwrap();
+    let server = EmbeddedServer::new(schema("client", true), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", "tab-a");
     let go = EventRequest {
         event: "GO".to_string(),
@@ -259,7 +259,7 @@ mod browser {
     }
 
     fn browser() -> (Client, Arc<Host>) {
-        let server = EmbeddedServer::new(program()).unwrap();
+        let server = EmbeddedServer::new(program(), crate::support::SCHEDULER).unwrap();
         server.set_stateful(true);
         let host = Arc::new(Host { server, deferred: Mutex::new(Vec::new()), states: Mutex::new(Default::default()) });
         let client = Client::new(program(), Some(Arc::new(Bridge(Arc::clone(&host))) as Arc<dyn ServerBridge>)).unwrap();
@@ -345,7 +345,7 @@ fn a_ported_second_click_is_posted_before_the_first_is_answered() {
     }))
     .unwrap();
     let add = || ClientIn::Dispatch { trait_name: "InvoiceList".into(), entity_id: None, event: "ADD".into(), payload: None };
-    let port = ClientPort::new(books, "port-test").unwrap();
+    let port = ClientPort::new(books, "port-test", crate::support::SCHEDULER).unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(add());
     port.post(add());

@@ -34,7 +34,7 @@ const SKIPPED_HOST_STEP: &str = "a host that carries no circuit state holds no s
 
 /// The browser kernel of a page that has a server.
 fn with_server(program: &Json) -> EmbeddedKernel {
-    EmbeddedKernel::with_halves(schema(program), CLIENT, None, ProgramHalves::Split).unwrap()
+    EmbeddedKernel::with_halves(schema(program), CLIENT, None, ProgramHalves::Split, crate::support::SCHEDULER).unwrap()
 }
 
 #[derive(Clone, Copy)]
@@ -169,7 +169,7 @@ fn run(host: &EmbeddedServer, orbital: &str, request: EventRequest) -> Result<Ev
 /// A host of `case`'s program; the client sets its own session up.
 fn host_of(case: &Json, topology: Topology) -> EmbeddedServer {
     let program = case.get("hostProgram").unwrap_or(&case["program"]);
-    let host = EmbeddedServer::new(schema(program)).unwrap();
+    let host = EmbeddedServer::new(schema(program), crate::support::SCHEDULER).unwrap();
     host.set_stateful(topology.holds_state());
     host
 }

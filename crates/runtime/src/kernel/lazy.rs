@@ -481,36 +481,53 @@ impl RuntimeKernel {
 
     /// The lazy programs a published registration loaded: a store driver among them answers none of its earlier
     /// definition's open calls (EXEC-STORE-4), and the host hears of each.
-    pub(super) fn lazy_landed(&self, loaded: Vec<LazyLoaded>) {
+    pub(super) fn lazy_landed(&self, loaded: Vec<LazyLoaded>, owed: Option<(Arc<super::scheduler::host_wait::OwnersAnswer>, Arc<super::call::CallSlot<()>>)>) -> Result<(), KernelError> {
+        let Some((answer, answered)) = owed else { return Ok(()) };
         let observer = self.lazy.observer.get();
         for lazy in loaded {
-            self.refuse_held_frames_that_misfit(&lazy.traits);
             self.show_waiting_states(&lazy.traits);
-            self.drivers_registered_again(&lazy.orbitals);
+            self.drivers_registered_again(&lazy.orbitals, &answer);
             if let (Some(observer), Some(schema)) = (&observer, self.registered_schema(&lazy.schema)) {
                 observer(self, &schema);
             }
             info!(orbital = %lazy.orbital, file = %lazy.file, "loaded lazy orbital");
         }
+        drop(answer);
+        self.wait_for_owners(&answered)
     }
 
     /// Every session's frames held for `traits` while their orbital was pending (EXEC-LOAD-2) meet the entity they now
     /// have: a frame whose row does not fit it is refused, as `check_server_delta` refuses a declared frame's, and its removal is owed to the session's painter as a frame removal on the session's next seal (`removed_rows`).
-    fn refuse_held_frames_that_misfit(&self, traits: &[String]) {
-        let mut held: Vec<(ProcessId, String, String, Value)> = Vec::new();
-        self.records.each(|key, record| {
+    /// Each record is read and written by its owner, in a judgement of its mailbox. Posted before `program` is visible
+    /// (`publish_after`), so a judgement reads `program`, never the registered one.
+    pub(super) fn refuse_held_frames_that_misfit(&self, program: &Arc<ProgramSnapshot>, loaded: &[LazyLoaded], answer: &Arc<super::scheduler::host_wait::OwnersAnswer>) {
+        let traits: Arc<Vec<String>> = Arc::new(loaded.iter().flat_map(|lazy| lazy.traits.iter().cloned()).collect());
+        for key in self.records.keys() {
             if key.is_store_call() {
-                return;
+                continue;
             }
-            for (slot, frame) in record.frames.iter().filter(|(slot, _)| traits.contains(&slot.0)) {
-                held.push((key.clone(), slot.0.clone(), slot.1.clone(), frame.to_value()));
-            }
-        });
-        for (key, trait_name, row, value) in held {
-            let Some((_, entity_type)) = self.frame_home_of(&trait_name) else { continue };
+            let (answer, traits, program) = (Arc::clone(answer), Arc::clone(&traits), Arc::clone(program));
+            self.post_judgement(
+                key.clone(),
+                Box::new(move |turn| {
+                    turn.kernel().refuse_own_held_frames(&program, &key, &traits);
+                    drop(answer);
+                }),
+            );
+        }
+    }
+
+    /// [`Self::refuse_held_frames_that_misfit`] for the record of `key`, in a turn of its owner.
+    fn refuse_own_held_frames(&self, program: &ProgramSnapshot, key: &ProcessId, traits: &[String]) {
+        let held: Vec<(String, String, Value)> = self
+            .records
+            .read_at(key.borrowed(), |record| record.frames.iter().filter(|(slot, _)| traits.contains(&slot.0)).map(|(slot, frame)| (slot.0.clone(), slot.1.clone(), frame.to_value())).collect())
+            .unwrap_or_default();
+        for (trait_name, row, value) in held {
+            let Some((_, entity_type)) = Self::frame_home_of(program, &trait_name) else { continue };
             let keyed = match value {
                 Value::Object(mut map) => {
-                    for field in self.fields_unset_by(&entity_type, &map) {
+                    for field in Self::fields_unset_in(program, &entity_type, &map) {
                         map.shift_remove(field.as_str());
                     }
                     if !map.contains_key("id") {
@@ -520,10 +537,10 @@ impl RuntimeKernel {
                 }
                 other => other,
             };
-            if let Some(misfit) = self.rows_misfit(&entity_type, [&keyed]) {
+            if let Some(misfit) = (super::row_intake::RowCheck { program }).misfit(&entity_type, super::row_intake::row_id(&keyed), &keyed) {
                 tracing::warn!(trait_name = %trait_name, %misfit, "refused a frame held for a lazy page: it does not fit the page's entity");
                 let frame = if row == RUNTIME_SINGLETON { trait_name.clone() } else { format!("{trait_name}{}{row}", super::keyed_rows::ROW_FRAME_SEPARATOR) };
-                self.records.drop_refused_frame(&key, &trait_name, &row, frame);
+                self.records.drop_refused_frame(key, &trait_name, &row, frame);
             }
         }
     }
@@ -601,6 +618,32 @@ impl RuntimeKernel {
         let declares = |stub: &Stub| stub.route_patterns().any(|path| path == best);
         let owns = |stub: &Stub| stub.traits.iter().any(|t| bound.iter().any(|name| t.name == name.as_str()));
         pending.iter().filter(|stub| declares(stub) || owns(stub)).map(|s| (s.orbital.clone(), s.file.clone())).collect()
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// Load `trait_name`'s pending orbital, then run the judgements this turn's own mailbox holds, before it steps: a
+    /// load by this turn, an earlier one of it or another thread's is judged the same way.
+    pub(super) fn load_trait(&self, trait_name: &str) -> Result<(), KernelError> {
+        self.kernel().ensure_trait_loaded(trait_name)?;
+        self.run_own_judgements();
+        Ok(())
+    }
+
+    /// [`Self::load_trait`] by the orbital's name.
+    pub(super) fn load_orbital(&self, orbital: &str) -> Result<(), KernelError> {
+        self.kernel().ensure_orbital_loaded(orbital)?;
+        self.run_own_judgements();
+        Ok(())
+    }
+
+    fn run_own_judgements(&self) {
+        if self.own_mailbox().is_none() {
+            return;
+        }
+        for judgement in self.kernel().owner_pool().take_judgements(&self.running_process()) {
+            judgement(self);
+        }
     }
 }
 
@@ -704,7 +747,7 @@ mod tests {
     }
 
     fn bare_kernel() -> Arc<RuntimeKernel> {
-        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
+        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER))
     }
 
     fn kernel_with(source: Option<Arc<Files>>, ticks: bool) -> Arc<RuntimeKernel> {
@@ -827,7 +870,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         kernel.set_lazy_source(source.clone());
         let main = orbital(
@@ -891,7 +934,7 @@ mod tests {
         let eager = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         let main = orbital(
             "Main",
@@ -1020,7 +1063,7 @@ mod tests {
         let fork = kernel
             .fork_session(
                 Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-                KernelConfig::default(),
+                KernelConfig::new(crate::support::SCHEDULER),
             )
             .unwrap();
         assert_eq!(fork.lazy_pending(), ["Late"]);
@@ -1054,7 +1097,7 @@ mod tests {
             let eager = RuntimeKernel::new(
                 RuntimeEnvironment::Server,
                 Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-                KernelConfig::default(),
+                KernelConfig::new(crate::support::SCHEDULER),
             );
             eager.register_schema(program(eager_order, serde_json::json!([]))).unwrap();
             let expected = fan_out(&eager);
@@ -1063,7 +1106,7 @@ mod tests {
             let lazy = RuntimeKernel::new(
                 RuntimeEnvironment::Server,
                 Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-                KernelConfig::default(),
+                KernelConfig::new(crate::support::SCHEDULER),
             );
             lazy.set_lazy_source(files(false, false));
             let mut page = late_page(false);
@@ -1080,7 +1123,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         kernel.set_lazy_source(files(false, false));
         let mut page = late_page(false);
@@ -1101,7 +1144,7 @@ mod tests {
         let fresh = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         fresh.set_lazy_source(source.clone());
         fresh.register_schema(program(vec![main], client)).unwrap();
@@ -1115,7 +1158,7 @@ mod tests {
         let boot = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         boot.set_lazy_source(source.clone());
         boot.register_schema(program(vec![main], unrouted)).unwrap();
@@ -1224,12 +1267,12 @@ mod tests {
         let parent = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         );
         parent.set_lazy_source(files(false, false));
         parent.register_schema(program(vec![main, listener_orbital("Before", "Pre"), listener_orbital("After", "Post")], page)).unwrap();
         let fork = parent
-            .fork_session(Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
+            .fork_session(Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER))
             .unwrap();
         assert_eq!(fan_out(&fork), fan_out(&parent));
     }
@@ -1254,6 +1297,207 @@ mod tests {
         kernel.load_orbital_from("Late", LazyProgram { schema: late_program(false) }).unwrap();
         assert_eq!(fan_out(&kernel), ["Emitter", "Hear"], "once the host opened the page the listener is delivered to");
         assert_eq!(kernel.program_turn().get_state("Hear", None).unwrap().current_state, "heard");
+    }
+
+    struct MemoHeard;
+
+    impl LazySource for MemoHeard {
+        fn read(&self, _file: &str) -> Result<LazyProgram, String> {
+            let mut def = hear(false);
+            def["linkedEntity"] = serde_json::json!("Memo");
+            let schema = serde_json::json!({ "name": "Late", "typeContractVersion": 1, "orbitals": [orbital("Late", "Memo", def, serde_json::json!([]))] });
+            Ok(LazyProgram { schema: from_json_value(&schema).map_err(|e| e.to_string())? })
+        }
+    }
+
+    fn holding_a_frame(row: serde_json::Value) -> (Arc<RuntimeKernel>, crate::kernel::process::ProcessId) {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(Arc::new(MemoHeard));
+        kernel.register_schema(program(vec![orbital("Main", "Note", emitter(), serde_json::json!([]))], late_page(false))).unwrap();
+        let key = crate::kernel::process::ProcessId::viewer("ana");
+        kernel.records.write_states_with(&key, |_| {});
+        let row: Value = from_json_value(&row).unwrap();
+        kernel.records.write_frames_with(key.borrowed(), |frames| frames.insert(("Hear".to_string(), RUNTIME_SINGLETON.to_string()), crate::shared_entity::SharedEntity::from_value(row)));
+        (kernel, key)
+    }
+
+    fn holds_the_frame(kernel: &RuntimeKernel, key: &crate::kernel::process::ProcessId) -> bool {
+        kernel.records.read_at(key.borrowed(), |record| record.frames.get_at("Hear", RUNTIME_SINGLETON).is_some()) == Some(true)
+    }
+
+    fn answers_within_bound<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (told, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || told.send(work()));
+        done.recv_timeout(std::time::Duration::from_secs(5)).expect("the wait never ended")
+    }
+
+    #[test]
+    fn a_lazy_load_has_a_held_owner_refuse_its_misfit_frame_and_returns() {
+        use crate::kernel::owners::ProcCommand;
+        use crate::kernel::process::ProcessId;
+        let (kernel, key) = holding_a_frame(serde_json::json!({ "id": 5 }));
+        kernel.proc_command(&ProcCommand::Hold { id: key.clone() }, &ProcessId::Program).expect("held");
+        let loading = Arc::clone(&kernel);
+        answers_within_bound(move || loading.ensure_orbital_loaded("Late")).unwrap();
+        assert!(!holds_the_frame(&kernel, &key));
+    }
+
+    #[test]
+    fn a_judgement_runs_before_the_mail_queued_ahead_of_it() {
+        let (kernel, key) = holding_a_frame(serde_json::json!({ "id": 5 }));
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (put, own) = (Arc::clone(&seen), key.clone());
+        kernel.post_process_run(key.clone(), Box::new(move |turn| *put.lock().unwrap() = Some(holds_the_frame(turn.kernel(), &own))));
+        kernel.ensure_orbital_loaded("Late").unwrap();
+        kernel.settle_host_work();
+        assert_eq!(*seen.lock().unwrap(), Some(false));
+    }
+
+    #[test]
+    fn control_a_lazy_load_refuses_a_misfit_frame_and_keeps_a_fitting_one() {
+        for (row, kept) in [(serde_json::json!({ "id": 5 }), false), (serde_json::json!({ "id": "a" }), true)] {
+            let (kernel, key) = holding_a_frame(row);
+            kernel.ensure_orbital_loaded("Late").unwrap();
+            assert_eq!(holds_the_frame(&kernel, &key), kept);
+        }
+    }
+
+    /// A store that stops a load where it binds `Memo`'s collection: the part is published, the loader has done nothing
+    /// more.
+    struct StopsAtBind {
+        inner: InMemoryEntityCache,
+        reached: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl EntitySource for StopsAtBind {
+        fn read(&self, entity_type: &str, id: &str) -> Result<Arc<Value>, String> {
+            self.inner.read(entity_type, id)
+        }
+        fn write(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+            self.inner.write(entity_type, id, data)
+        }
+        fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+            self.inner.create(entity_type, data)
+        }
+        fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
+            self.inner.delete(entity_type, id)
+        }
+        fn clear(&self) {
+            self.inner.clear();
+        }
+        fn count(&self) -> Result<usize, String> {
+            self.inner.count()
+        }
+        fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String> {
+            self.inner.list(entity_type)
+        }
+        fn bind_collection(&self, entity_type: &str, collection: &str) {
+            self.inner.bind_collection(entity_type, collection);
+            if entity_type == "Memo" {
+                self.reached.lock().unwrap().send(()).unwrap();
+                self.release.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5)).expect("never released");
+            }
+        }
+    }
+
+    struct StoredMemoHeard;
+
+    impl LazySource for StoredMemoHeard {
+        fn read(&self, _file: &str) -> Result<LazyProgram, String> {
+            let mut def = hear(false);
+            def["linkedEntity"] = serde_json::json!("Memo");
+            let mut part = orbital("Late", "Memo", def, serde_json::json!([]));
+            part["entity"]["collection"] = serde_json::json!("memos");
+            let schema = serde_json::json!({ "name": "Late", "typeContractVersion": 1, "orbitals": [part] });
+            Ok(LazyProgram { schema: from_json_value(&schema).map_err(|e| e.to_string())? })
+        }
+    }
+
+    #[test]
+    fn a_lazy_parts_judgement_is_in_its_owners_mailbox_when_the_part_becomes_visible() {
+        let (reached, at_bind) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let store = StopsAtBind { inner: InMemoryEntityCache::new(), reached: std::sync::Mutex::new(reached), release: std::sync::Mutex::new(released) };
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(store) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
+        kernel.set_lazy_source(Arc::new(StoredMemoHeard));
+        kernel.register_schema(program(vec![orbital("Main", "Note", emitter(), serde_json::json!([]))], late_page(false))).unwrap();
+        let key = crate::kernel::process::ProcessId::viewer("ana");
+        kernel.records.write_states_with(&key, |_| {});
+        assert!(kernel.owner_pool().take_judgements(&key).is_empty(), "control: nothing to judge before the load");
+        let loading = Arc::clone(&kernel);
+        let load = std::thread::spawn(move || loading.ensure_orbital_loaded("Late"));
+        at_bind.recv_timeout(std::time::Duration::from_secs(5)).expect("the load never bound the part's store");
+        assert!(kernel.lazy_pending().is_empty(), "a turn can see the part");
+        assert_eq!(kernel.owner_pool().take_judgements(&key).len(), 1, "and its owner's judgement is already there");
+        release.send(()).unwrap();
+        load.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn control_a_refused_lazy_load_posts_no_judgement() {
+        let kernel = kernel_with(Some(files(false, true)), false);
+        let key = crate::kernel::process::ProcessId::viewer("ana");
+        kernel.records.write_states_with(&key, |_| {});
+        kernel.ensure_orbital_loaded("Late").unwrap_err();
+        assert!(kernel.owner_pool().take_judgements(&key).is_empty());
+    }
+
+    #[test]
+    fn a_judgement_reads_the_program_it_was_posted_with_not_the_registered_one() {
+        let (loaded, _) = holding_a_frame(serde_json::json!({ "id": "a" }));
+        loaded.ensure_orbital_loaded("Late").unwrap();
+        for (row, kept) in [(serde_json::json!({ "id": 5 }), false), (serde_json::json!({ "id": "a" }), true)] {
+            let (pending, key) = holding_a_frame(row);
+            pending.refuse_own_held_frames(&loaded.program(), &key, &["Hear".to_string()]);
+            assert_eq!(holds_the_frame(&pending, &key), kept);
+            assert_eq!(pending.lazy_pending(), ["Late"]);
+        }
+    }
+
+    #[test]
+    fn a_turn_judges_its_own_frames_before_it_steps_even_when_the_load_came_earlier() {
+        for (row, kept) in [(serde_json::json!({ "id": 5 }), false), (serde_json::json!({ "id": "a" }), true)] {
+            let (kernel, key) = holding_a_frame(row);
+            let seen = Arc::new(std::sync::Mutex::new(None));
+            let (put, own) = (Arc::clone(&seen), key.clone());
+            kernel.post_process_run(
+                key.clone(),
+                Box::new(move |turn| {
+                    turn.kernel().ensure_trait_loaded("Hear").expect("loaded");
+                    turn.load_trait("Hear").expect("loaded");
+                    *put.lock().unwrap() = Some(holds_the_frame(turn.kernel(), &own));
+                }),
+            );
+            kernel.settle_host_work();
+            assert_eq!(*seen.lock().unwrap(), Some(kept));
+        }
+    }
+
+    #[test]
+    fn a_reregistration_has_a_held_driver_take_its_end_and_returns() {
+        use crate::kernel::owners::ProcCommand;
+        use crate::kernel::process::ProcessId;
+        use crate::kernel::scheduler::host_wait::OwnersAnswer;
+        let kernel = kernel_with(None, false);
+        let driver = ProcessId::driver("Memo");
+        // Mail makes the driver's process, which a hold needs to exist.
+        kernel.owner_pool().tell_driver(driver.clone(), crate::kernel::store_park::DriverMail::Registered(OwnersAnswer::pair().0));
+        kernel.proc_command(&ProcCommand::Hold { id: driver }, &ProcessId::Program).expect("held");
+        let again = Arc::clone(&kernel);
+        answers_within_bound(move || again.reregister_schema(program(vec![orbital("Main", "Note", emitter(), serde_json::json!([]))], late_page(false)))).unwrap();
+    }
+
+    #[test]
+    fn a_wait_for_owners_that_nothing_runnable_can_end_is_refused_not_slept_on() {
+        use crate::kernel::scheduler::host_wait::OwnersAnswer;
+        let kernel = bare_kernel();
+        let (answer, answered) = OwnersAnswer::pair();
+        let (waiting, slot) = (Arc::clone(&kernel), Arc::clone(&answered));
+        let refused = answers_within_bound(move || waiting.wait_for_owners(&slot));
+        assert!(matches!(refused, Err(KernelError::SelfWait(_))));
+        drop(answer);
+        kernel.wait_for_owners(&answered).unwrap();
     }
 
     struct Named(&'static str);

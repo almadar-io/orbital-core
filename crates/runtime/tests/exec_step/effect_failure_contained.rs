@@ -62,7 +62,7 @@ fn mount() -> EventRequest {
 }
 
 fn run(schema: OrbitalSchema) -> EventResponse {
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     let mut progress = server.start("PageOrbital", mount()).unwrap();
     loop {
         match progress {
@@ -353,7 +353,7 @@ fn heard_schema(payload: Json) -> OrbitalSchema {
 }
 
 fn go(schema: OrbitalSchema) -> EventResponse {
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     let request = EventRequest { event: "GO".to_string(), target_trait: Some("Broken".to_string()), ..Default::default() };
     match server.start("PageOrbital", request).unwrap() {
         ServerProgress::Done(response) => response,
@@ -379,7 +379,7 @@ fn control_a_listener_hears_an_emit_whose_payload_evaluates() {
 // G-ORBITAL-CORE-169: an effect the kernel cannot parse is an effect-failed rejection naming the operator, never a silent skip.
 #[test]
 fn an_effect_that_does_not_parse_is_refused_at_load_naming_the_operator() {
-    let refused = match EmbeddedServer::new(schema(vec![json!(["despawn"]), render("after")])) {
+    let refused = match EmbeddedServer::new(schema(vec![json!(["despawn"]), render("after")]), crate::support::SCHEDULER) {
         Ok(_) => panic!("an unreadable effect loads"),
         Err(error) => format!("{error:?}"),
     };

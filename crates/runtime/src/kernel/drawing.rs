@@ -5,6 +5,18 @@ use super::*;
 use crate::entity_access::{Judge, ReadFault};
 use orbital_core_eval::evaluator::context::{binding_may_hold_rows, LocalScope};
 
+/// The bindings of one `let` around a drawing: each name, its expression, and the value the step gave it.
+pub(crate) type LetBindings = Vec<(String, SExpression, Value)>;
+
+/// One `render-ui` a step ran, as a watching session draws it again for its own viewer: its slot, its unresolved content
+/// and the `let`s around it, outermost first.
+#[derive(Debug, Clone)]
+pub(crate) struct Redraw {
+    pub(crate) slot: String,
+    pub(crate) content: Value,
+    pub(crate) lets: LetBindings,
+}
+
 /// The judged side of the step in hand. Held only by a step whose trait declares rows in its entity's fields, or that
 /// was delivered a row its viewer may not read.
 pub(crate) struct Drawing {
@@ -20,6 +32,8 @@ pub(crate) struct Drawing {
     scope: Option<LocalScope>,
     /// The judged scope each drawing ran under, by its position in the step's results.
     scopes: Vec<(usize, LocalScope)>,
+    /// The `let`s around each drawing, by its place among the step's drawings; kept only while a page has the row open.
+    lets: Vec<(usize, LetBindings)>,
     fault: Option<Fault>,
 }
 
@@ -42,6 +56,17 @@ pub(super) struct Painted {
 }
 
 impl Drawing {
+    /// The judged side of a drawing no step is composing: rows of `trait_name`'s entity cut to what `viewer` may read.
+    pub(super) fn for_viewer(trait_name: &str, viewer: Value) -> Self {
+        Drawing { trait_name: trait_name.to_string(), viewer, composed: None, payload: None, scope: None, scopes: Vec::new(), lets: Vec::new(), fault: None }
+    }
+
+    /// The renders `sources` of a step, each with the `let`s around it.
+    pub(super) fn redraws(drawing: Option<&Drawing>, sources: &[RenderSource]) -> Vec<Redraw> {
+        let lets = |at: usize| drawing.and_then(|drawing| drawing.lets.iter().find(|(held, _)| *held == at)).map(|(_, lets)| lets.clone()).unwrap_or_default();
+        sources.iter().enumerate().map(|(at, (slot, content, _))| Redraw { slot: slot.clone(), content: content.clone(), lets: lets(at) }).collect()
+    }
+
     /// The id of the viewer the drawings are for; null for the anonymous one.
     pub(super) fn viewer_id(&self) -> &Value {
         self.viewer.get("id").unwrap_or(&Value::Null)
@@ -96,6 +121,9 @@ impl crate::kernel::Turn<'_> {
             None => scopes,
         };
         let mut sources = render_sources(&effect_results, &scopes);
+        // A step nobody asked for draws for no one: the push to each page that has the row open judges it.
+        // The row judged is the one drawn, as this step leaves it: its frame is written only after the paint.
+        let hidden = self.asking_session().is_some() && self.row_refused(trait_name, entity_id, &ctx.entity);
         let mut shared = sources.iter_mut();
         let effect_results = effect_results
             .into_iter()
@@ -106,6 +134,10 @@ impl crate::kernel::Turn<'_> {
                 }
                 let judged = whole.as_ref().map(|whole| (whole, er.clone()));
                 let resolved = self.resolve_render_result(trait_name, event_name, entity_id, er, &scoped(shown, scope_at(&scopes, index)), &mut shared);
+                if let (true, Effect::RenderUi { slot, .. }) = (hidden, &resolved.effect) {
+                    withheld(slot);
+                    return EffectResult::executed(Effect::RenderUi { slot: slot.clone(), content: Value::Null });
+                }
                 match (judged, &resolved.effect) {
                     (Some((whole, er)), Effect::RenderUi { slot, .. }) if resolved.is_failed() => {
                         if resolve_effect_result(er, &scoped(ctx, scope_at(whole, index))).is_failed() {
@@ -161,7 +193,85 @@ impl crate::kernel::Turn<'_> {
             true => self.judged(self.drawn_composition(&trait_name, ctx, viewer))?,
             false => None,
         };
-        Ok(Some(Box::new(Drawing { viewer: user, composed, trait_name, payload, scope: None, scopes: Vec::new(), fault: None })))
+        Ok(Some(Box::new(Drawing { viewer: user, composed, trait_name, payload, scope: None, scopes: Vec::new(), lets: Vec::new(), fault: None })))
+    }
+
+    /// The `let` just left, `bindings` as `bound` holds them, is around each drawing from `from` on in `results`. Kept for
+    /// a watcher to evaluate again, only for a step no session asked for on a row some page has open.
+    pub(super) fn keep_let(&self, bindings: Option<&SExpression>, bound: &BindingContext, results: &[EffectResult], from: usize) {
+        let drawn = |results: &[EffectResult]| results.iter().filter(|result| matches!(result.effect, Effect::RenderUi { .. })).count();
+        if drawn(&results[from..]) == 0 || self.asking_session().is_some() {
+            return;
+        }
+        let Some(SExpression::Array(bindings)) = bindings else { return };
+        let scratch = self.scratch();
+        let mut drawing = scratch.drawing.write();
+        let Some(drawing) = drawing.as_mut() else { return };
+        let row = scratch.step_frame.read().clone();
+        let row = row.as_deref().unwrap_or(RUNTIME_SINGLETON);
+        if !self.kernel().a_shown_row(&drawing.trait_name, row) || self.kernel().watchers_of(&drawing.trait_name, row).is_empty() {
+            return;
+        }
+        let outer: LetBindings = bindings
+            .iter()
+            .filter_map(|binding| {
+                let SExpression::Array(pair) = binding else { return None };
+                let (Some(SExpression::String(name)), Some(expr)) = (pair.first(), pair.get(1)) else { return None };
+                Some((name.to_string(), expr.clone(), bound.resolve(name).unwrap_or(Value::Null)))
+            })
+            .collect();
+        for at in drawn(&results[..from])..drawn(results) {
+            match drawing.lets.iter_mut().find(|(held, _)| *held == at) {
+                Some((_, inner)) => drop(inner.splice(0..0, outer.iter().cloned())),
+                None => drawing.lets.push((at, outer.clone())),
+            }
+        }
+    }
+
+    /// The drawing of a step another process ran, made for `viewer`: the step's payload judged as its own drawing judges
+    /// it, and each `let` around a render evaluated again over what `viewer` may read. With it, the scope each render
+    /// ran under, for [`Self::paint`].
+    pub(super) fn watched_drawing(&self, trait_name: &str, event: &str, viewer: Value, ctx: &BindingContext, drew: &[Redraw]) -> Result<(Drawing, Vec<(usize, LocalScope)>), Fault> {
+        let mut drawing = Drawing::for_viewer(trait_name, viewer);
+        if self.kernel().delivers_judged_rows(trait_name, event, &ctx.event) {
+            let judge = Judge { user: &drawing.viewer, program: false, step: Some(ctx) };
+            drawing.payload = self.judged(self.kernel().drawn_payload(trait_name, event, ctx, judge))?;
+        }
+        let mut scopes = Vec::new();
+        if drew.iter().all(|redraw| redraw.lets.is_empty()) {
+            return Ok((drawing, scopes));
+        }
+        let shown = self.drawn_ctx(Some(&drawing), ctx)?;
+        let evaluator = Evaluator::new();
+        for (at, redraw) in drew.iter().enumerate().filter(|(_, redraw)| !redraw.lets.is_empty()) {
+            let mut whole = ctx.child();
+            let mut drawn = shown.as_ref().unwrap_or(ctx).child();
+            for (name, expr, value) in &redraw.lets {
+                self.bind_drawn(&mut drawn, &evaluator, name, expr, value);
+                whole.set_local(name.as_str(), value.clone());
+            }
+            scopes.extend(whole.local_scope().map(|scope| (at, scope)));
+            drawing.scopes.extend(drawn.local_scope().map(|scope| (at, scope)));
+        }
+        Ok((drawing, scopes))
+    }
+
+    /// The payload of a step on `trait_name` as the viewer a push is for may read it; null when it cannot be judged.
+    pub(super) fn watched_payload(&self, trait_name: &str, event: &str, payload: &Value) -> Value {
+        let kernel = self.kernel();
+        let rows = self.program().trait_definitions.get(trait_name).and_then(|def| kernel.composed_rows(def, event));
+        if !kernel.any_judged(&rows) {
+            return payload.clone();
+        }
+        let mut shown = payload.clone();
+        let judged = self.receiving_viewer().and_then(|user| self.judged(kernel.cut_rows(&rows, &mut shown, Judge { user: &user, program: false, step: None })));
+        match judged {
+            Ok(_) => shown,
+            Err(_) => {
+                tracing::error!(target: "almadar:trace:access", trait_name, event, "a payload could not be judged; it is withheld");
+                Value::Null
+            }
+        }
     }
 
     /// The payload `trait_name` was composed with, and its config, as `viewer` may read them; `None` when it reads both
@@ -281,6 +391,96 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
+    /// Whether `trait_name`'s instance `row` is a shared row (a process of its own) that the viewer this turn answers may
+    /// not read: the one judgment of a shared row's own fields, asked by the seal, the paint and the push to the pages that
+    /// have it open. A row that cannot be judged is withheld.
+    pub(in crate::kernel) fn row_hidden(&self, trait_name: &str, row: &str, stepped: &SharedEntity) -> bool {
+        if !self.judges_row(trait_name, row) {
+            return false;
+        }
+        // A row dropped when quiet (EXEC-STEP-1b) holds no frame: the row its step ran on is judged.
+        let held = self.held_frame_entity(trait_name, row);
+        self.row_refused(trait_name, row, if held.is_null() { stepped } else { &held })
+    }
+
+    /// [`Self::row_hidden`] for a step whose own emits and states are sent: the row that step left is judged, not one a
+    /// later step left.
+    pub(in crate::kernel) fn step_row_hidden(&self, trait_name: &str, row: &str, stepped: &SharedEntity) -> bool {
+        if stepped.is_null() {
+            return self.row_hidden(trait_name, row, stepped);
+        }
+        self.row_refused(trait_name, row, stepped)
+    }
+
+    /// [`Self::step_row_hidden`], or the row held now where a later step left another: the frames carry its values.
+    pub(in crate::kernel) fn step_or_held_row_hidden(&self, trait_name: &str, row: &str, stepped: &SharedEntity) -> bool {
+        if self.step_row_hidden(trait_name, row, stepped) {
+            return true;
+        }
+        if stepped.is_null() || !self.judges_row(trait_name, row) {
+            return false;
+        }
+        let held = self.held_frame_entity(trait_name, row);
+        !held.is_null() && held != *stepped && self.row_refused(trait_name, row, &held)
+    }
+
+    fn judges_row(&self, trait_name: &str, row: &str) -> bool {
+        let kernel = self.kernel();
+        !kernel.effect_executor.environment().is_client() && kernel.a_scheduled_row(trait_name, row) && !kernel.program().endpoint_traits.contains(trait_name)
+    }
+
+    /// Whether the viewer this turn answers may not read `entity` as `trait_name`'s shared row `row`.
+    fn row_refused(&self, trait_name: &str, row: &str, entity: &SharedEntity) -> bool {
+        self.judges_row(trait_name, row) && self.refused_to_viewer(trait_name, row, entity)
+    }
+
+    /// What `@read` is asked of for `entity` as `trait_name`'s shared row `row`; `None` where it is not judged.
+    pub(in crate::kernel) fn row_asked(&self, trait_name: &str, row: &str, entity: &SharedEntity) -> Option<(String, Value)> {
+        if !self.judges_row(trait_name, row) {
+            return None;
+        }
+        self.asked_of(trait_name, entity)
+    }
+
+    /// What `@read` is asked of for `entity`, which `trait_name` would give a viewer; `None` for no row.
+    pub(in crate::kernel) fn asked_of(&self, trait_name: &str, entity: &SharedEntity) -> Option<(String, Value)> {
+        (!entity.is_null()).then(|| (self.kernel().linked_entity_of(trait_name).unwrap_or_else(|| trait_name.to_string()), entity.to_value()))
+    }
+
+    /// Whether `trait_name`'s instance `row` is a copy the session this turn runs for is given by its own instance. A
+    /// row's own instance is judged where the row is shown.
+    pub(in crate::kernel) fn session_copy_judged(&self, trait_name: &str, row: &str) -> bool {
+        let kernel = self.kernel();
+        !kernel.effect_executor.environment().is_client()
+            && self.thread_session().is_some()
+            && !kernel.a_scheduled_row(trait_name, row)
+            && !kernel.program().endpoint_traits.contains(trait_name)
+    }
+
+    /// Whether the session this turn runs for may not be given `saved` by its own instance `trait_name`.
+    pub(in crate::kernel) fn session_copy_refused(&self, trait_name: &str, row: &str, saved: &Value) -> bool {
+        self.session_copy_judged(trait_name, row) && self.refused_to_viewer(trait_name, row, &super::live::saved_row(saved))
+    }
+
+    /// Whether the viewer this turn answers is refused `entity` of `trait_name`, judged in place.
+    fn refused_to_viewer(&self, trait_name: &str, row: &str, entity: &SharedEntity) -> bool {
+        if entity.is_null() {
+            return false;
+        }
+        let entity_type = self.kernel().linked_entity_of(trait_name).unwrap_or_else(|| trait_name.to_string());
+        if !self.kernel().judges(&entity_type) {
+            return false;
+        }
+        let judged = self.receiving_viewer().and_then(|user| self.judged(self.kernel().read_refuses(&entity_type, entity.to_value(), &user, None)));
+        match judged {
+            Ok(hidden) => hidden,
+            Err(_) => {
+                tracing::error!(target: "almadar:trace:access", trait_name, row, "a row could not be judged; it is withheld");
+                true
+            }
+        }
+    }
+
     /// `entity` of `trait_name` as the viewer a repaint is for may read it.
     pub(super) fn repainted_entity(&self, trait_name: &str, entity: SharedEntity, user: Option<&Value>) -> Result<SharedEntity, ReadFault> {
         if self.kernel().effect_executor.environment().is_client() || !self.kernel().holds_judged_rows(trait_name) {
@@ -297,5 +497,15 @@ impl crate::kernel::Turn<'_> {
             true => Fault::Suspended,
             false => Fault::Kernel(KernelError::Internal(fault.to_string())),
         })
+    }
+}
+
+impl crate::kernel::RuntimeKernel {
+    /// `@read` of `entity_type` over `value` for `user`: the one judgment of a row given to a viewer. With `step`, a
+    /// membership a store holds is asked as that step, so the asker may park (EXEC-STORE-4).
+    pub(in crate::kernel) fn read_refuses(&self, entity_type: &str, value: Value, user: &Value, step: Option<&BindingContext>) -> Result<bool, ReadFault> {
+        let mut rows = vec![value];
+        self.retain_readable_by(entity_type, &mut rows, Judge { user, program: false, step })?;
+        Ok(rows.is_empty())
     }
 }

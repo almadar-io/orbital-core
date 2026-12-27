@@ -516,7 +516,7 @@ impl RuntimeKernel {
     /// (EXEC-DIST-9) and the asking step's own authority unchanged (EXEC-FIELD-3); `None` when `context` stands.
     pub(crate) fn program_wide_context(&self, site: &crate::resumable::CallSite, context: &Arc<RunContext>) -> Option<Arc<RunContext>> {
         let session = context.session_held()?;
-        if !self.program_wide(&site.trait_name) {
+        if !self.program_side(&site.trait_name, &site.entity_id) {
             return None;
         }
         let asker = context.asker().unwrap_or(session);
@@ -955,7 +955,7 @@ mod program_step_tests {
     use orbital_core_base::effect_types::RuntimeEnvironment;
 
     fn kernel() -> Arc<RuntimeKernel> {
-        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default())
+        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config())
     }
 
     #[test]

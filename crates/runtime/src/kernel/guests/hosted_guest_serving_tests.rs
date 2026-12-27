@@ -5,7 +5,7 @@
     use std::time::Duration;
 
     fn kernel() -> Arc<RuntimeKernel> {
-        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default())
+        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER))
     }
 
     /// A turn of the opener posts work to the guest; the host's one drain of the opener's scheduler follows.

@@ -87,7 +87,7 @@ struct Files {
 
 impl Files {
     fn new(declares: bool, sessions: &[&str]) -> Files {
-        let server = EmbeddedServer::new(file_driver_schema(declares)).unwrap();
+        let server = EmbeddedServer::new(file_driver_schema(declares), crate::support::SCHEDULER).unwrap();
         for session in sessions {
             crate::support::mount_session(&server, "Main", session);
         }
@@ -283,7 +283,7 @@ fn creates_after_reregistering(next: OrbitalSchema) -> Files {
 
 #[test]
 fn control_a_driver_first_registered_with_no_write_capabilities_is_not_serial() {
-    let server = EmbeddedServer::new(file_driver_schema_without_capabilities()).unwrap();
+    let server = EmbeddedServer::new(file_driver_schema_without_capabilities(), crate::support::SCHEDULER).unwrap();
     for session in ["tab-a", "tab-b"] {
         crate::support::mount_session(&server, "Main", session);
     }

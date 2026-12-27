@@ -71,7 +71,7 @@ fn tab_state(server: &EmbeddedServer, trait_name: &str) -> String {
 }
 
 fn mounted() -> EmbeddedServer {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "TaskPage", CLIENT);
     let mount = EventRequest {
         event: "INIT".to_string(),

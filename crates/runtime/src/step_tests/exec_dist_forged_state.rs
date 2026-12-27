@@ -59,7 +59,7 @@ fn from_approved() -> EventRequest {
 
 /// Whether a host that holds the circuit state shipped the order for [`from_approved`].
 fn shipped(shape: Shape) -> bool {
-    let server = EmbeddedServer::new(schema(program(shape))).unwrap();
+    let server = EmbeddedServer::new(schema(program(shape)), crate::support::SCHEDULER).unwrap();
     server.set_stateful(true);
     crate::support::mount_session(&server, "Main", "c1");
     let request = EventRequest { client_id: Some("c1".into()), ..from_approved() };
@@ -97,7 +97,7 @@ fn control_a_browser_placed_traits_step_is_replayed_from_the_state_the_browser_n
 
 /// Whether a mount of `Order` that says it stands in `approved` ran its `INIT` from there.
 fn mounted_from_approved(shape: Shape) -> bool {
-    let server = EmbeddedServer::new(schema(program(shape))).unwrap();
+    let server = EmbeddedServer::new(schema(program(shape)), crate::support::SCHEDULER).unwrap();
     server.set_stateful(true);
     let request = EventRequest {
         event: "INIT".into(),

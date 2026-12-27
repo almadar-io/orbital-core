@@ -57,7 +57,7 @@ fn thread_loads(initial_filter_value: &str, active_channel: &str) -> Vec<String>
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         source as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     k.register_schema(schema).unwrap();
     crate::support::door::run(&k.program_turn(), "Composer", None, "PICK", Value::Null).unwrap();
@@ -132,7 +132,7 @@ fn scoped_loads_with(config: serde_json::Value) -> Vec<String> {
     for (id, channel) in [("m1", "room-a"), ("m2", "room-b"), ("m3", "room-a")] {
         source.create("Message", &from_json_value(&json!({ "id": id, "channel": channel })).unwrap()).unwrap();
     }
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, source as Arc<dyn EntitySource>, Default::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, source as Arc<dyn EntitySource>, crate::support::config());
     k.register_schema(schema).unwrap();
     let outcomes = crate::support::door::run(&k.program_turn(), "Thread", None, "INIT", Value::Null).unwrap();
     let mut ids: Vec<String> = outcomes

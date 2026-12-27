@@ -10,7 +10,7 @@
 
     #[test]
     fn a_guest_dispatch_whose_awaiting_sidecar_is_malformed_fails_and_is_not_run() {
-        let kernel = || RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let kernel = || RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
         let (opener, guest) = (kernel(), kernel());
         let session = super::GuestSession::fresh(guest, Arc::new(InMemoryEntityCache::new()), None);
         opener.guests.write().insert("guest-1".to_string(), session);

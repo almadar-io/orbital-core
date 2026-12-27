@@ -31,7 +31,7 @@ impl Driver for R0ClientDriver {
             .iter()
             .filter_map(|t| t.trait_name().map(str::to_string))
             .collect();
-        let kernel = EmbeddedKernel::new(schema, "bench")
+        let kernel = EmbeddedKernel::new(schema, "bench", orbital_core::runtime::config::HostScheduler::CallingThread)
             .map_err(|e| format!("{}: EmbeddedKernel::new: {e}", fixture.name))?;
         Ok(EmbeddedSession {
             kernel,

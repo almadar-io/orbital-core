@@ -80,7 +80,7 @@ fn kernel(ticking: usize) -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    let k = EmbeddedKernel::new(schema, "bench").unwrap();
+    let k = EmbeddedKernel::new(schema, "bench", crate::support::SCHEDULER).unwrap();
     k.remount((0..ticking).map(|i| format!("FrameTicker{i}")).collect()).unwrap();
     k
 }
@@ -281,7 +281,7 @@ fn browse_wire_sizes() {
         .flat_map(|o| o.traits.iter())
         .filter_map(|t| t.trait_name().map(|n| (n.to_string(), None)))
         .collect();
-    let server = EmbeddedServer::new(schema).unwrap();
+    let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
     let report = |label: &str, response: &orbital_core_runtime::effects::EventResponse| {
         let Some(delta) = &response.frames else {
             println!("BROWSE {label}: no frames");
@@ -457,7 +457,7 @@ fn load_memory_of_a_resolved_program() {
     alloc_meter::set_metering(true);
     let before_kernel = alloc_meter::totals().live;
     alloc_meter::reset_peak(before_kernel);
-    let kernel = EmbeddedKernel::new(schema, "load").expect("registers");
+    let kernel = EmbeddedKernel::new(schema, "load", crate::support::SCHEDULER).expect("registers");
     let t = alloc_meter::totals();
     println!("register: live +{:.1} MB, peak +{:.1} MB; total live {:.1} MB", mb(t.live - before_kernel), mb(t.peak - before_kernel), mb(t.live - base));
     let before_mount = t.live;
@@ -506,7 +506,7 @@ fn guest_open_memory_of_a_resolved_program() {
         }]
     }))
     .unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, std::sync::Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, std::sync::Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(opener).unwrap();
     let read = || {
         let bytes = std::fs::read(&path).expect("reads the program");
@@ -568,7 +568,7 @@ fn a_closed_guest_keeps_none_of_its_program() {
             ] } }] }]
     }))
     .unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, std::sync::Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, std::sync::Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(opener).unwrap();
     alloc_meter::set_metering(true);
     let held = |kernel: &std::sync::Arc<RuntimeKernel>| {
@@ -682,7 +682,7 @@ fn list_kernel(rows: usize) -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "list").unwrap()
+    EmbeddedKernel::new(schema, "list", crate::support::SCHEDULER).unwrap()
 }
 
 /// Allocations of one repaint that changes the title above a list of `rows` rows the change does not touch.

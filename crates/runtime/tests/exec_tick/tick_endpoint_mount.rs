@@ -66,7 +66,7 @@ fn minted(server: &EmbeddedServer) -> Vec<EventRequest> {
 
 #[test]
 fn a_boot_trait_s_tick_fires_with_no_client_mounted() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let due = minted(&server);
     let names: Vec<&str> = due.iter().filter_map(|r| r.run_tick.as_ref()).map(|t| t.trait_name.as_str()).collect();
     assert_eq!(names, ["Booted"]);
@@ -86,7 +86,7 @@ fn control_a_route_trait_s_tick_waits_for_a_client_and_a_trait_on_no_page_never_
         "listens": [{ "event": "Routed_PULSE", "triggers": "PULSED", "source": { "kind": "trait", "trait": "Routed" } }]
     }));
     program["orbitals"][0]["pages"][1]["traits"] = json!([{ "ref": "Routed" }, { "ref": "Heard" }]);
-    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
     assert!(emitted(&server, "Routed").is_empty());
     assert!(emitted(&server, "Orphan").is_empty());
     server.mount_client("tab", "Main", vec!["Routed".to_string(), "Heard".to_string()]);
@@ -124,7 +124,7 @@ fn endpoint_create(step_owner: Option<&str>) -> (EventResponse, bool) {
     }))
     .unwrap();
     let cache = std::sync::Arc::new(InMemoryEntityCache::new());
-    let server = EmbeddedServer::with_source(program, cache.clone() as std::sync::Arc<dyn EntitySource>).unwrap();
+    let server = EmbeddedServer::with_source(program, cache.clone() as std::sync::Arc<dyn EntitySource>, orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
     crate::support::mount_session(&server, "Main", "tab");
     let request = EventRequest {
         event: "ADD".to_string(),
@@ -158,7 +158,7 @@ fn control_r3_a_step_owner_program_trait_is_the_program() {
 // pass before it fires nothing.
 #[test]
 fn the_server_names_the_instant_its_next_tick_pass_fires() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     assert_eq!(server.next_wake_in_ms(0), Some(0), "an uncaptured tick asks for a pass now");
     server.tick_pass(0);
     assert_eq!(server.next_wake_in_ms(4), Some(6));
@@ -172,7 +172,7 @@ fn the_server_names_the_instant_its_next_tick_pass_fires() {
 #[test]
 fn a_wake_on_the_port_fires_the_due_tick_and_names_the_next_instant() {
     use orbital_core_runtime::embed::host_port::{HostPort, Origin, PortIn, PortOut};
-    let mut port = HostPort::new(EmbeddedServer::new(schema()).unwrap());
+    let mut port = HostPort::new(EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap());
     port.post(PortIn::Wake, 0);
     std::iter::from_fn(|| port.take()).for_each(drop);
     port.post(PortIn::Wake, 10);
@@ -188,7 +188,7 @@ fn a_wake_on_the_port_fires_the_due_tick_and_names_the_next_instant() {
 #[test]
 fn control_a_wake_before_the_named_instant_fires_nothing() {
     use orbital_core_runtime::embed::host_port::{HostPort, PortIn, PortOut};
-    let mut port = HostPort::new(EmbeddedServer::new(schema()).unwrap());
+    let mut port = HostPort::new(EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap());
     port.post(PortIn::Wake, 0);
     std::iter::from_fn(|| port.take()).for_each(drop);
     port.post(PortIn::Wake, 4);
@@ -199,7 +199,7 @@ fn control_a_wake_before_the_named_instant_fires_nothing() {
 // Control: a paused clock with no deadline armed names no instant: the host sleeps until told otherwise.
 #[test]
 fn control_a_paused_server_names_no_wake() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.tick_pause();
     assert_eq!(server.next_wake_in_ms(0), None);
 }
@@ -213,7 +213,7 @@ fn a_route_traits_tick_names_no_wake_until_a_client_mounts_it_and_the_mount_ring
     for ticker in program["orbitals"][0]["traits"].as_array_mut().unwrap() {
         ticker["ticks"][0]["interval"] = json!("frame");
     }
-    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
     assert_eq!(server.next_wake_in_ms(0), None, "no client holds a ticking trait");
     assert!(server.kernel().zero_wake_sources(0).is_empty());
     let bell = server.kernel().host_wake();
@@ -235,7 +235,7 @@ fn busy_server() -> EmbeddedServer {
         ticker["ticks"][0]["interval"] = json!("frame");
         ticker["ticks"][0]["appliesTo"] = json!(["busy"]);
     }
-    EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap()
+    EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap()
 }
 
 fn go(server: &EmbeddedServer, trait_name: &str, client: Option<&str>) {

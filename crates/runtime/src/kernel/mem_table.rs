@@ -1502,7 +1502,7 @@ mod tests {
 
     fn program() -> Arc<RuntimeKernel> {
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
-        RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store, Default::default())
+        RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store, crate::support::config())
     }
 
     /// An owner apart from the others on one kernel: each of its turns steps in its one session and scratch.

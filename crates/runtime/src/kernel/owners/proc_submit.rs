@@ -188,7 +188,7 @@ impl RuntimeKernel {
         self.records.identity(&key)?.subject().cloned()
     }
 
-    /// A session ends (EXEC-DIST-20): each program-wide trait that listens for `$SESSION_FREED` is sent `{ clientId, userId? }` through
+    /// A session ends (EXEC-DIST-20): each program-wide trait, and each route page's shared-row trait, that listens for `$SESSION_FREED` is sent `{ clientId, userId? }` through
     /// the program's mailbox, in declared order, before the session's drop begins. A trait with one instance per session hears nothing: its instance goes with the session.
     pub(crate) fn notify_session_freed(&self, session: &str) {
         let mut fields = vec![("clientId".into(), Value::string(session))];
@@ -200,7 +200,7 @@ impl RuntimeKernel {
         self.program_turn().collect_listener_targets(&BusEventSource::default(), "", orbital_core_base::bus_event::SESSION_FREED_EVENT, &payload, &[], &mut heard);
         let op = if heard.is_empty() { None } else { self.root_op() };
         for item in heard {
-            if !self.program_wide(item.trait_name.as_str()) {
+            if !self.program_wide(item.trait_name.as_str()) && !self.a_shown_row_trait(item.trait_name.as_str()) {
                 continue;
             }
             let context = Arc::new(crate::kernel::viewer_dispatch::RunContext::detached().with_op(op));
@@ -405,7 +405,7 @@ mod tests {
     /// A served kernel holding the created process of row `Line#r9`, with a record.
     fn with_row() -> (Arc<RuntimeKernel>, ProcessId) {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
         kernel.serve_here();
         kernel.proc_command(&ProcCommand::Create { kind: "row".into(), key: "Line#r9".into() }, &ProcessId::Program).expect("the row is made");
         kernel.records.write_states_with(&ProcessId::row("Line", "r9"), |_| {});
@@ -473,7 +473,7 @@ mod tests {
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Watch" }] }] }] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
         kernel.register_schema(schema).expect("the program registers");
         for (kind, key) in [("session", "ana"), ("row", "Watch#w1")] {
             kernel.proc_command(&ProcCommand::Create { kind: kind.into(), key: key.into() }, &ProcessId::Program).expect("made");

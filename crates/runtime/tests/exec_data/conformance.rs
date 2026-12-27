@@ -225,7 +225,7 @@ fn seeded_note_kernel() -> orbital_core_runtime::embed::EmbeddedKernel {
         }]
     }))
     .unwrap();
-    orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap()
+    orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap()
 }
 
 /// EXEC-DATA-1: a host seed makes its rows as a create makes them.
@@ -261,7 +261,7 @@ fn pulse_kernel(persistence: &str, clock: std::sync::Arc<std::sync::atomic::Atom
     }
     TestKernel::server()
         .config({
-            let mut c = orbital_core_runtime::config::KernelConfig::default();
+            let mut c = crate::support::config();
             c.clock = Some(std::sync::Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst) as f64));
             c
         })

@@ -65,7 +65,7 @@ fn completed(server: &EmbeddedServer, completion: &Json) -> Json {
 
 #[test]
 fn an_embedded_reply_from_a_later_dispatch_releases_the_call_at_a_wake() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let completion = deferred(&server);
     assert!(completed(&server, &completion).is_null(), "parked until the reply");
     assert!(server.wake(0).completions.is_empty(), "control: no reply yet");
@@ -87,7 +87,7 @@ fn an_embedded_reply_wait_runs_out_at_a_wake_named_by_the_kernel() {
     let now = Arc::new(AtomicU64::new(1_000));
     let read = Arc::clone(&now);
     let clock: DispatchClock = Arc::new(move || read.load(Ordering::SeqCst) as f64);
-    let server = EmbeddedServer::with_clock(schema(), clock).unwrap();
+    let server = EmbeddedServer::with_clock(schema(), clock, orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
     let completion = deferred(&server);
     assert!(completed(&server, &completion).is_null());
     assert_eq!(server.next_wake_in_ms(0), Some(100));

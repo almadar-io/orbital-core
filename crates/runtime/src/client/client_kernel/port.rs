@@ -8,7 +8,7 @@ use std::prelude::v1::*;
 
 use super::jobs::{Advance, Ask, Job, Post, Unit};
 use super::legs::{Answer, Purpose, Request, Requests, Revival, Sent};
-use super::{ClientKernel, Flight};
+use super::{Beginning, ClientKernel, Flight};
 use crate::client::bridge::{plan_reseed, resync_leg, ByTopology, HostTopology, SessionHeld};
 use crate::client::feed::{self, Seen};
 use crate::client::http::{BridgeError, FeedItem};
@@ -827,6 +827,8 @@ struct PortState {
     folding_job: Option<u64>,
     /// A revival mount whose fold parked, and the kernel it went to.
     reseeding: Option<(crate::embed::FoldSlot, LegResidence)>,
+    /// The dispatch input posted and not yet landed.
+    beginning: Option<(u64, Beginning)>,
     /// The session being set up again in each kernel that ended this client's.
     revivals: ByResidence<Option<Revival>>,
     /// Lazy orbitals whose file a prefetch asked for and the host has not answered.
@@ -910,7 +912,7 @@ impl PortState {
     }
 
     fn receives(&self, parked: bool) -> Receives {
-        Receives { registered: self.registered, reading: self.kept_wait.is_some(), folds: self.requests.folds_next(), parked }
+        Receives { registered: self.registered, reading: self.kept_wait.is_some(), folds: self.requests.folds_next(), parked: parked || self.beginning.is_some() }
     }
 
     fn cancel_reopen(&mut self) {
@@ -928,14 +930,14 @@ pub struct ClientPort {
 
 impl ClientPort {
     /// A port over a fresh client kernel for `schema`, whose session the host names `client_id`.
-    pub fn new(schema: OrbitalSchema, client_id: impl Into<String>) -> Result<Self, crate::kernel::EntryError> {
-        Self::reading_lazy(schema, client_id, None, crate::config::ProgramHalves::Whole)
+    pub fn new(schema: OrbitalSchema, client_id: impl Into<String>, scheduler: crate::config::HostScheduler) -> Result<Self, crate::kernel::EntryError> {
+        Self::reading_lazy(schema, client_id, None, crate::config::ProgramHalves::Whole, scheduler)
     }
 
     /// A port whose kernel reads the program's lazy files through `lazy` where it stands (a native host's files); with
     /// none, each one is asked of the host ([`ClientOut::ReadLazy`]).
-    pub fn reading_lazy(schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>, halves: crate::config::ProgramHalves) -> Result<Self, crate::kernel::EntryError> {
-        Ok(Self { kernel: ClientKernel::new(schema, client_id.into(), lazy, halves)?, state: Mutex::new(PortState::default()), draining: AtomicBool::new(false) })
+    pub fn reading_lazy(schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>, halves: crate::config::ProgramHalves, scheduler: crate::config::HostScheduler) -> Result<Self, crate::kernel::EntryError> {
+        Ok(Self { kernel: ClientKernel::new(schema, client_id.into(), lazy, halves, scheduler)?, state: Mutex::new(PortState::default()), draining: AtomicBool::new(false) })
     }
 
     /// The kernel behind the port, for the direct reads (state, circuits, theme).
@@ -1121,11 +1123,16 @@ impl ClientPort {
         state.inputs.take_where(|(_, posted)| receives.now(posted)).map(|entry| entry.item)
     }
 
+    /// Whether a run holds the program's process: a parked fold, or a dispatch not yet painted.
+    fn parked(&self) -> bool {
+        self.kernel.fold_parked() || self.state.lock().beginning.is_some()
+    }
+
     fn has_runnable_input(&self) -> bool {
         let parked = self.kernel.fold_parked();
         let state = self.state.lock();
         let receives = state.receives(parked);
-        (!parked && (state.reseeding.is_some() || state.folding_job.is_some())) || state.inputs.any(|(_, posted)| receives.now(posted))
+        (!parked && (state.beginning.is_some() || state.reseeding.is_some() || state.folding_job.is_some())) || state.inputs.any(|(_, posted)| receives.now(posted))
     }
 
     /// The host answered the register with `topology` (none: it has no host): name what the inputs begun before it
@@ -2095,7 +2102,7 @@ impl ClientPort {
     /// client's own running call is part of that call and never waits.
     fn holds(&self, item: &FeedItem, arrived_before: u64) -> bool {
         // Nothing folds over a parked fold, a live message of the running call included.
-        if self.kernel.fold_parked() {
+        if self.parked() {
             return true;
         }
         if let FeedItem::Origin(emitted) = item {
@@ -2115,7 +2122,7 @@ impl ClientPort {
 
     /// The oldest held item, once nothing it waits on is open: a gap still left is the fold's to resync.
     fn release_held(&self) -> Option<(u64, FeedItem)> {
-        if self.kernel.fold_parked() {
+        if self.parked() {
             return None;
         }
         let held = self.state.lock().feed.held.pop_front()?;
@@ -2280,6 +2287,9 @@ impl ClientPort {
         if self.kernel.fold_parked() {
             return false;
         }
+        if self.resume_begin() {
+            return true;
+        }
         let reseeding = self.state.lock().reseeding.take();
         if let Some((slot, at)) = reseeding {
             if let Some(landed) = self.kernel.take_fold(&slot) {
@@ -2434,7 +2444,24 @@ impl ClientPort {
     }
 
     fn dispatch(&self, input: u64, trait_name: &str, entity_id: Option<&str>, event: &str, payload: Value) {
-        match self.kernel.begin(trait_name, entity_id, event, payload) {
+        match self.kernel.post_begin(trait_name, entity_id, event, payload) {
+            Ok(beginning) => {
+                self.state.lock().beginning = Some((input, beginning));
+                self.resume_begin();
+            }
+            Err(e) => self.out(ClientOut::failed_by(input, None, &e)),
+        }
+    }
+
+    /// Paint and post what the landed dispatch made.
+    fn resume_begin(&self) -> bool {
+        let waiting = self.state.lock().beginning.take();
+        let Some((input, beginning)) = waiting else { return false };
+        let Some(landed) = self.kernel.take_begun(&beginning) else {
+            self.state.lock().beginning = Some((input, beginning));
+            return false;
+        };
+        match landed {
             Ok(begun) => {
                 if let Some(op) = begun.op {
                     self.state.lock().ops.insert(input, op);
@@ -2446,6 +2473,7 @@ impl ClientPort {
             }
             Err(e) => self.out(ClientOut::failed_by(input, None, &e)),
         }
+        true
     }
 
     /// Run `input`'s job, behind those made before it; it settles `flight`.
@@ -2694,7 +2722,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        ClientPort::new(schema, "t").unwrap()
+        ClientPort::new(schema, "t", crate::support::SCHEDULER).unwrap()
     }
 
     fn job(flight: Option<u64>) -> Posted {

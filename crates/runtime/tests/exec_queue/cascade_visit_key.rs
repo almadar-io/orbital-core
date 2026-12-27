@@ -254,7 +254,7 @@ fn persisting_fanner(n_value: Json) -> std::sync::Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     kernel.register_schema(schema).unwrap();
     kernel
@@ -457,7 +457,7 @@ fn a_two_hop_cascade_response_serializes_byte_identically() {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        Default::default(),
+        crate::support::config(),
     );
     kernel.register_schema(schema).unwrap();
     let payload: Value = from_json_value(&json!({ "left": 2 })).unwrap();

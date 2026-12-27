@@ -115,7 +115,7 @@ fn opened(server: &EmbeddedServer) -> EventResponse {
 
 #[test]
 fn control_g_orb_668_a_route_mount_runs_init_with_its_route_params_and_the_session_keeps_the_route() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     opened(&server);
     let turn = server.kernel().host_turn(Some("tab-a"));
     assert_eq!(turn.session_page().as_deref(), Some("Item"));
@@ -124,7 +124,7 @@ fn control_g_orb_668_a_route_mount_runs_init_with_its_route_params_and_the_sessi
 
 #[test]
 fn g_orb_668_a_remount_naming_no_route_runs_init_with_the_params_the_session_opened_the_page_with() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     opened(&server);
     let remounted = start(&server, mount("ItemView", None, None));
     assert!(remounted.success, "{:?}", remounted.error);
@@ -133,7 +133,7 @@ fn g_orb_668_a_remount_naming_no_route_runs_init_with_the_params_the_session_ope
 
 #[test]
 fn g_orb_668_a_lifecycle_event_naming_no_route_runs_with_the_params_the_session_opened_the_page_with() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     opened(&server);
     let rerun = start(&server, event("ItemView", "INIT"));
     assert!(rerun.success, "{:?}", rerun.error);
@@ -142,7 +142,7 @@ fn g_orb_668_a_lifecycle_event_naming_no_route_runs_with_the_params_the_session_
 
 #[test]
 fn control_g_orb_668_a_payload_key_wins_over_the_sessions_route_param() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     opened(&server);
     let remounted = start(&server, mount("ItemView", None, Some(json!({ "id": "9" }))));
     assert_eq!(seen(&remounted, "ItemView"), json!("9"));
@@ -150,7 +150,7 @@ fn control_g_orb_668_a_payload_key_wins_over_the_sessions_route_param() {
 
 #[test]
 fn control_g_orb_668_a_trait_of_no_page_the_session_opened_gets_none_of_its_route_params() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     opened(&server);
     let other = start(&server, mount("OtherView", None, Some(json!({ "id": "own" }))));
     assert_eq!(seen(&other, "OtherView"), json!("own"));
@@ -160,7 +160,7 @@ fn control_g_orb_668_a_trait_of_no_page_the_session_opened_gets_none_of_its_rout
 
 #[test]
 fn g_orb_668_a_route_mount_whose_payload_lacks_a_declared_route_param_passes_validation() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let mounted = start(&server, mount("ItemForm", Some("/forms/7"), Some(json!({}))));
     assert!(mounted.success, "{:?}", mounted.error);
     assert_eq!(seen(&mounted, "ItemForm"), json!("7"));
@@ -168,7 +168,7 @@ fn g_orb_668_a_route_mount_whose_payload_lacks_a_declared_route_param_passes_val
 
 #[test]
 fn control_g_orb_668_a_payload_wrong_with_the_route_params_merged_is_refused_with_the_same_error() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let payload = json!({ "id": 5 });
     let expected = server
         .kernel()
@@ -183,7 +183,7 @@ fn control_g_orb_668_a_payload_wrong_with_the_route_params_merged_is_refused_wit
 
 #[test]
 fn g_orb_668_an_ended_session_keeps_no_route_and_its_revival_mount_runs_with_the_route_it_names() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let stream = server.open_session_stream("tab-a");
     let mounted = start(&server, mount("ItemForm", Some("/forms/7"), Some(json!({}))));
     assert!(mounted.success, "{:?}", mounted.error);
@@ -210,7 +210,7 @@ fn remount(server: &EmbeddedServer, trait_name: &str) -> DispatchOutcomes {
 /// opened it with, as a request naming none does.
 #[test]
 fn g_orb_668_a_kernel_caller_naming_no_route_runs_init_with_the_params_the_session_opened_the_page_with() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     opened(&server);
     let outcomes = remount(&server, "ItemView");
     let init = outcomes.iter().find(|(t, r)| t == "ItemView" && r.event.as_deref() == Some("INIT")).expect("ItemView ran INIT");
@@ -219,7 +219,7 @@ fn g_orb_668_a_kernel_caller_naming_no_route_runs_init_with_the_params_the_sessi
 
 #[test]
 fn control_g_orb_668_a_kernel_caller_naming_no_route_gives_a_trait_of_another_page_none_of_the_params() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     opened(&server);
     let outcomes = remount(&server, "OtherView");
     let init = outcomes.iter().find(|(t, r)| t == "OtherView" && r.event.as_deref() == Some("INIT")).expect("OtherView ran INIT");
@@ -227,7 +227,7 @@ fn control_g_orb_668_a_kernel_caller_naming_no_route_gives_a_trait_of_another_pa
 }
 
 fn browser_seen(route: &str, payload: Value) -> String {
-    let client = EmbeddedKernel::new(schema_as("client"), "tab-a").unwrap();
+    let client = EmbeddedKernel::new(schema_as("client"), "tab-a", crate::support::SCHEDULER).unwrap();
     let wire = client.dispatch_route_mount(Some(route), &[seed("ItemView")], None, payload).unwrap();
     serde_json::to_string(&wire.seeds).unwrap()
 }

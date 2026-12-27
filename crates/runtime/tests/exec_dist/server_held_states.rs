@@ -29,7 +29,7 @@ fn schema() -> OrbitalSchema {
 }
 
 fn go() -> EventResponse {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     let request = EventRequest {
         event: "GO".to_string(),
         target_trait: Some("Mover".to_string()),

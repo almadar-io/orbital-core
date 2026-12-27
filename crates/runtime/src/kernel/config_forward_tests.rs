@@ -88,7 +88,7 @@ fn kernel_with(defs: Vec<TraitDefinition>) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(crate::entity_source::InMemoryEntityCache::new()),
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     for def in defs {
         kernel.register_trait(Arc::new(def)).expect("registers");

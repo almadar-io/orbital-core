@@ -43,7 +43,7 @@ fn kernel_counting(local: bool, count: serde_json::Value) -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c1").unwrap()
+    EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap()
 }
 
 fn added() -> EventResponse {
@@ -182,7 +182,7 @@ fn control_a_server_traits_dispatch_posts_only_its_own_leg_after_a_fold() {
 
 /// A client-run `Pager` hears the host's `ANSWERED` and asks again; `Fetcher` (server data) hears the ask in the fold.
 fn pager() -> EmbeddedKernel {
-    EmbeddedKernel::new(pager_schema(), "c1").unwrap()
+    EmbeddedKernel::new(pager_schema(), "c1", crate::support::SCHEDULER).unwrap()
 }
 
 fn pager_schema() -> OrbitalSchema {
@@ -271,7 +271,7 @@ fn framed(deep: bool) -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c1").unwrap()
+    EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap()
 }
 
 fn host_framed() -> EventResponse {
@@ -356,7 +356,7 @@ fn finder(resolver_init: bool) -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c1").unwrap()
+    EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap()
 }
 
 /// The page mounts every trait and seeds those with a lifecycle arm, as a route's mount does (EXEC-ENDPOINT-3).
@@ -417,7 +417,7 @@ fn figures() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c1").unwrap()
+    EmbeddedKernel::new(schema, "c1", crate::support::SCHEDULER).unwrap()
 }
 
 fn host_read() -> EventResponse {

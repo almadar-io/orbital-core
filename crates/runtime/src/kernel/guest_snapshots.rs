@@ -183,7 +183,7 @@ mod tests {
     /// A served kernel whose process `key` has a record and is held.
     fn held_process(key: &ProcessId) -> Arc<RuntimeKernel> {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
         kernel.serve_here();
         kernel.records.write_states_with(key, |_| {});
         kernel.proc_command(&ProcCommand::Hold { id: key.clone() }, &ProcessId::Program).expect("held");
@@ -213,7 +213,7 @@ mod tests {
 // Guards the snapshot half: red if the frame move is applied without the guest_snapshots edits.
     fn frame_comes_back(key: ProcessId) -> bool {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
         kernel.serve_here();
         kernel.records.write_frames_with(key.borrowed(), |frames| frames.insert_at("T", "k", SharedEntity::empty_object()));
         let (tx, rx) = mpsc::channel();

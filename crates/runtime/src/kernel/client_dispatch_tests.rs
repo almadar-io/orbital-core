@@ -150,7 +150,7 @@ fn client_kernel_with(schema: OrbitalSchema) -> (Arc<RuntimeKernel>, Arc<ServerL
     let config = KernelConfig {
         environment: RuntimeEnvironment::Client,
         delegate: Some(collector.clone() as Arc<dyn crate::effects::executor::EffectDelegate>),
-        ..KernelConfig::default()
+        ..KernelConfig::new(crate::support::SCHEDULER)
     };
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Client,
@@ -165,7 +165,7 @@ fn server_kernel_with(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(schema).unwrap();
     kernel
@@ -952,6 +952,7 @@ fn already_delivered_from_includes_local_emits_and_seed() {
         failure: None,
         written: SharedEntity::null(),
         callsite_payload: None,
+        drew: None,
     };
     result.previous_state = "idle".to_string();
     let outcomes = vec![("Persistor".to_string(), result)];
@@ -1478,7 +1479,7 @@ fn a_client_ui_event_whose_payload_contradicts_its_declaration_is_refused() {
 /// G-CROSS-335: an in-process seed is an entry too: a row that contradicts its entity refuses the seed, nothing written.
 #[test]
 fn an_in_process_seed_whose_row_contradicts_its_entity_is_refused() {
-    let bridge = crate::client::bridge::KernelBridge::new(counted_note_schema()).unwrap();
+    let bridge = crate::client::bridge::KernelBridge::new(counted_note_schema(), crate::support::SCHEDULER).unwrap();
     let rows = |v: serde_json::Value| -> Vec<Value> { from_json_value(&v).unwrap() };
     let refused = bridge.seed("Note", rows(serde_json::json!([{ "id": "n-1", "count": 1 }, { "id": "n-2", "count": "2" }])));
     assert!(refused.is_err_and(|e| e.contains("Note.count")));
@@ -2430,7 +2431,7 @@ fn program_claimer(schema: OrbitalSchema) -> OrbitalSchema {
 #[test]
 fn a_viewer_session_cannot_write_a_server_field_but_the_program_session_step_it_asked_for_can() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(program_claimer(server_field_schema())).unwrap();
     cache.write("Member", "u1", &from_json_value(&(serde_json::json!({ "id": "u1", "name": "Ada", "teamId": "" }))).unwrap()).unwrap();
     let turn = kernel.host_turn(Some("s1"));
@@ -2488,7 +2489,7 @@ fn a_boot_steps_batch_update_passes_an_update_rule_that_admits_the_program() {
         schema["orbitals"][1]["traits"][0]["stateMachine"]["transitions"] = serde_json::json!([{ "from": "idle", "to": "idle", "event": "CLAIMED",
             "effects": [["persist", "batch", ["array/map", ["array/range", 0, 1], ["fn", "i", ["array/concat", ["update", "Invite", "i-old"], [{ "name": "Grace" }]]]]]] }]);
         let cache = Arc::new(InMemoryEntityCache::new());
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
         let schema = from_json_value(&schema).unwrap();
         kernel.register_schema(if dispatcher == "program" { program_claimer(schema) } else { schema }).unwrap();
         cache.create("Invite", &from_json_value(&serde_json::json!({ "id": "i-old", "name": "Ada" })).unwrap()).unwrap();
@@ -2505,7 +2506,7 @@ fn a_boot_steps_batch_update_passes_an_update_rule_that_admits_the_program() {
 #[test]
 fn a_viewer_session_cannot_create_a_server_created_row_but_the_program_session_step_it_asked_for_can() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(program_claimer(server_create_schema())).unwrap();
     let turn = kernel.host_turn(Some("s1"));
     let tried = turn.dispatch("Viewer", None, "TRY", Value::Null).unwrap();
@@ -2535,7 +2536,7 @@ fn server_create_schema_owned(owner: &str, protocol: Option<&str>) -> OrbitalSch
 #[test]
 fn a_boot_trait_that_states_the_viewer_as_its_step_owner_is_no_program_session_step() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(server_create_schema_owned("viewer", Some("boot"))).unwrap();
     assert!(!kernel.program_wide("Claimer"), "the knob wins over the boot mount");
     let turn = kernel.host_turn(Some("s1"));
@@ -2546,7 +2547,7 @@ fn a_boot_trait_that_states_the_viewer_as_its_step_owner_is_no_program_session_s
 #[test]
 fn a_route_trait_that_states_the_program_as_its_step_owner_steps_in_the_program_session() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(server_create_schema_owned("program", None)).unwrap();
     assert!(kernel.program_wide("Claimer"), "the knob wins over the route mount");
     let turn = kernel.host_turn(Some("s1"));
@@ -2557,7 +2558,7 @@ fn a_route_trait_that_states_the_program_as_its_step_owner_steps_in_the_program_
 #[test]
 fn a_trait_that_states_no_step_owner_keeps_the_mount_rule() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(server_create_schema()).unwrap();
     assert!(kernel.program_wide("Claimer"), "mounted only on boot");
     assert!(!kernel.program_wide("Viewer"), "mounted on a route page");
@@ -2565,7 +2566,7 @@ fn a_trait_that_states_no_step_owner_keeps_the_mount_rule() {
 
 #[test]
 fn a_trait_that_states_the_row_as_its_step_owner_is_a_row_owner() {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(server_create_schema_owned("row", Some("boot"))).unwrap();
     assert_eq!(kernel.owner_class("Claimer"), crate::kernel::owners::OwnerClass::Row);
     assert!(!kernel.program_wide("Claimer"));
@@ -2576,7 +2577,7 @@ fn a_trait_that_states_the_row_as_its_step_owner_is_a_row_owner() {
 fn the_stored_owner_class_is_the_declared_placement() {
     use crate::kernel::owners::OwnerClass;
     let stored = |schema: OrbitalSchema| {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
         kernel.register_schema(schema).unwrap();
         kernel.program().owner_classes.get("Claimer").copied()
     };
@@ -2597,7 +2598,7 @@ fn the_stored_owner_class_is_the_declared_placement() {
 fn the_stored_owner_line_is_the_line_that_placed_the_trait() {
     use crate::kernel::DeclaredKind;
     let stored = |schema: OrbitalSchema| {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
         kernel.register_schema(schema).unwrap();
         kernel.program().owner_lines.get("Claimer").map(|line| (line.kind, line.page.is_some()))
     };
@@ -2616,7 +2617,7 @@ fn the_stored_owner_line_is_the_line_that_placed_the_trait() {
 #[test]
 fn registering_a_program_again_replaces_the_stored_owner_class() {
     use crate::kernel::owners::OwnerClass;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(server_create_schema_owned("program", None)).unwrap();
     assert_eq!(kernel.owner_class("Claimer"), OwnerClass::Shared);
     kernel.reregister_schema(server_create_schema_owned("row", None)).unwrap();
@@ -2661,7 +2662,7 @@ fn handover_schema() -> OrbitalSchema {
 #[test]
 fn a_route_event_a_session_sends_itself_reaches_the_program_session_step_with_its_payload() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(program_claimer(handover_schema())).unwrap();
     let turn = kernel.host_turn(Some("s1"));
     let forged: Value = from_json_value(&(serde_json::json!({ "id": "forged" }))).unwrap();
@@ -2672,7 +2673,7 @@ fn a_route_event_a_session_sends_itself_reaches_the_program_session_step_with_it
 #[test]
 fn control_a_session_dispatching_a_boot_only_trait_itself_is_not_a_program_session_step() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(handover_schema()).unwrap();
     let turn = kernel.host_turn(Some("s1"));
     let direct: Value = from_json_value(&(serde_json::json!({ "teamId": "direct" }))).unwrap();
@@ -2683,7 +2684,7 @@ fn control_a_session_dispatching_a_boot_only_trait_itself_is_not_a_program_sessi
 /// Whether `trait_name`'s `event` from a session creates the `Invite` `id`, posted by an outside caller to `posted_to`.
 fn created_when_posted(schema: OrbitalSchema, posted_to: Option<&str>, (trait_name, event): (&str, &str), payload: serde_json::Value, id: &str) -> bool {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     let turn = kernel.host_turn(Some("s1")).posted_to(posted_to.map(|name| [name.to_string()].into()));
     let _ = turn.dispatch(trait_name, None, event, from_json_value(&payload).unwrap()).unwrap();
@@ -2762,7 +2763,7 @@ fn checking_schema() -> OrbitalSchema {
 
 fn checking_kernel() -> (Arc<InMemoryEntityCache>, Arc<RuntimeKernel>) {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(program_claimer(checking_schema())).unwrap();
     for (id, owner) in [("t-own", "u1"), ("t-other", "u2")] {
         cache.write("Team", id, &from_json_value(&(serde_json::json!({ "id": id, "ownerId": owner }))).unwrap()).unwrap();
@@ -2830,7 +2831,7 @@ fn answering_schema() -> OrbitalSchema {
 #[test]
 fn a_program_session_steps_answer_is_heard_in_its_own_run_with_the_asker_as_user() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(answering_schema()).unwrap();
     cache.write("Team", "t-own", &from_json_value(&(serde_json::json!({ "id": "t-own", "ownerId": "u1" }))).unwrap()).unwrap();
     let turn = kernel.host_turn(Some("s1"));
@@ -2848,7 +2849,7 @@ fn a_program_session_steps_answer_is_heard_in_its_own_run_with_the_asker_as_user
 fn a_program_session_step_keeps_its_asker_and_its_standing_across_a_host_answered_read() {
     use crate::os_host::completion::{CompletionAnswerer, KernelCompletionSink, OsCompletionSink};
     use crate::resumable::BlockingHost;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(program_claimer(checking_schema())).unwrap();
     let host_rows = Arc::new(InMemoryEntityCache::new());
     host_rows.write("teams", "t-own", &from_json_value(&(serde_json::json!({ "id": "t-own", "ownerId": "u1" }))).unwrap()).unwrap();
@@ -3094,7 +3095,7 @@ fn control_a_server_seed_with_no_server_work_downstream_still_posts_its_own_leg(
 #[test]
 fn a_host_dispatch_to_a_boot_trait_is_not_a_program_step() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(server_create_schema()).unwrap();
     kernel.program_turn().dispatch("Claimer", None, "CLAIMED", Value::Null).unwrap();
     assert!(cache.find("Invite", "i-program").unwrap().is_none(), "a host dispatch created a server-created row");
@@ -3103,7 +3104,7 @@ fn a_host_dispatch_to_a_boot_trait_is_not_a_program_step() {
 #[test]
 fn control_a_host_dispatch_to_a_boot_trait_stating_program_is_a_program_step() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(server_create_schema_owned("program", Some("boot"))).unwrap();
     kernel.program_turn().dispatch("Claimer", None, "CLAIMED", Value::Null).unwrap();
     assert!(cache.find("Invite", "i-program").unwrap().is_some(), "the trait states the program, so its step created it");
@@ -3112,7 +3113,7 @@ fn control_a_host_dispatch_to_a_boot_trait_stating_program_is_a_program_step() {
 #[test]
 fn control_a_viewer_sessions_own_dispatch_to_a_boot_trait_is_not_a_program_step() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(server_create_schema()).unwrap();
     let turn = kernel.host_turn(Some("s1"));
     turn.dispatch("Claimer", None, "CLAIMED", Value::Null).unwrap();
@@ -3122,7 +3123,7 @@ fn control_a_viewer_sessions_own_dispatch_to_a_boot_trait_is_not_a_program_step(
 #[test]
 fn control_a_signed_in_program_session_dispatch_to_a_boot_trait_keeps_its_viewer() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(server_create_schema()).unwrap();
     kernel.program_turn().bind_test_identity(Value::object(ValueMap::from_iter([("id".into(), Value::string("u1")), ("role".into(), Value::string("member"))])));
     kernel.program_turn().dispatch("Claimer", None, "CLAIMED", Value::Null).unwrap();
@@ -3158,7 +3159,7 @@ fn own_followup_schema(protocol: Option<&str>) -> OrbitalSchema {
 }
 
 fn own_followup_of(protocol: Option<&str>) -> Vec<(String, ProcessEventResult)> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(own_followup_schema(protocol)).unwrap();
     let turn = kernel.host_turn(Some("s1"));
     turn.dispatch("Finder", None, "SEARCH", Value::Null).unwrap()
@@ -3213,7 +3214,7 @@ fn boot_set_then_fetch_schema() -> OrbitalSchema {
 #[test]
 fn a_boot_traits_set_is_seen_by_the_continuation_of_its_own_fetch() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(boot_set_then_fetch_schema()).unwrap();
     cache.write("Note", "seed", &from_json_value(&(serde_json::json!({ "id": "seed", "x": "" }))).unwrap()).unwrap();
     let turn = kernel.host_turn(Some("s1"));
@@ -3235,7 +3236,7 @@ fn boot_init_create_schema() -> OrbitalSchema {
 
 fn boot_init_kernel() -> (Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(boot_init_create_schema()).unwrap();
     (kernel, cache)
 }
@@ -3282,7 +3283,7 @@ fn endpoint_create_schema(also_on_a_route: bool) -> OrbitalSchema {
 #[test]
 fn a_viewer_sessions_dispatch_to_an_http_endpoint_trait_is_not_a_program_step() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(endpoint_create_schema(false)).unwrap();
     let turn = kernel.host_turn(Some("s1"));
     turn.dispatch("Claimer", None, "CLAIMED", Value::Null).unwrap();
@@ -3294,7 +3295,7 @@ fn control_an_endpoint_trait_sending_to_a_program_trait_creates_the_row() {
     let mut json = serde_json::to_value(server_create_schema_owned("program", Some("boot"))).unwrap();
     json["orbitals"][0]["pages"] = serde_json::json!([{ "name": "Api", "path": "", "protocol": "http", "traits": [{ "ref": "Viewer" }] }]);
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(from_json_value(&json).unwrap()).unwrap();
     kernel.host_turn(Some("s1")).dispatch("Viewer", None, "ASK", Value::Null).unwrap();
     assert!(cache.find("Invite", "i-program").unwrap().is_some(), "the program trait it sent to created the row");
@@ -3303,7 +3304,7 @@ fn control_an_endpoint_trait_sending_to_a_program_trait_creates_the_row() {
 #[test]
 fn control_an_endpoint_trait_a_route_also_mounts_is_not_a_program_step() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(endpoint_create_schema(true)).unwrap();
     let turn = kernel.host_turn(Some("s1"));
     turn.dispatch("Claimer", None, "CLAIMED", Value::Null).unwrap();
@@ -3313,7 +3314,7 @@ fn control_an_endpoint_trait_a_route_also_mounts_is_not_a_program_step() {
 #[test]
 fn control_a_program_session_dispatch_to_a_page_trait_is_not_a_program_step() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(server_create_schema()).unwrap();
     kernel.program_turn().dispatch("Viewer", None, "TRY", Value::Null).unwrap();
     assert!(cache.find("Invite", "i-viewer").unwrap().is_none(), "a route trait's create still needs a program-session step");
@@ -3571,7 +3572,7 @@ fn control_a_self_step_outside_a_client_dispatch_is_refused() {
 fn guarded_kernel(access: serde_json::Value, cache: Arc<InMemoryEntityCache>) -> Arc<RuntimeKernel> {
     let mut entity = serde_json::json!({ "name": "Note", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }, { "name": "kind", "type": "string" }] });
     entity.as_object_mut().unwrap().extend(access.as_object().unwrap().clone());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     let schema = from_json_value(&serde_json::json!({
         "name": "App", "typeContractVersion": 1,
         "orbitals": [{
@@ -3809,7 +3810,7 @@ fn vault_kernel() -> Arc<RuntimeKernel> {
     for (entity, id) in [("Secret", "r1"), ("Vault", "vault-row"), ("Open", "open-row")] {
         cache.create(entity, &Value::object(ValueMap::from_iter([("id".into(), Value::from(id)), ("owner".into(), Value::from("bo"))]))).unwrap();
     }
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     kernel
 }
@@ -4076,7 +4077,7 @@ fn parking_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     }
     let config = KernelConfig {
         service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
-        ..Default::default()
+        ..crate::support::config()
     };
     let cache = cache as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone(), config);
@@ -4216,7 +4217,7 @@ fn painting_kernel() -> Arc<RuntimeKernel> {
             "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Lister" }, { "ref": "Painter" }, { "ref": "Gone" }] }] }]
     }))
     .unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
     kernel.register_schema(schema).unwrap();
     kernel.mount_client("page-1", "Main", ["Lister", "Painter"]);
     kernel

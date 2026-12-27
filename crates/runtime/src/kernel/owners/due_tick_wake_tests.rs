@@ -10,7 +10,7 @@
         let kernel = RuntimeKernel::new(
             orbital_core_base::effect_types::RuntimeEnvironment::Server,
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
-            crate::config::KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..crate::config::KernelConfig::default() },
+            crate::config::KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..crate::support::config() },
         );
         let program = serde_json::json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
             "name": "Main",

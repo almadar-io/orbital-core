@@ -65,7 +65,7 @@ fn timer_kernel(clock: Arc<AtomicU64>) -> std::sync::Arc<RuntimeKernel> {
     }))
     .unwrap();
     TestKernel::server()
-        .config({ let mut c = KernelConfig::default(); c.clock = Some(Arc::new(move || clock.load(Ordering::SeqCst) as f64)); c })
+        .config({ let mut c = KernelConfig::new(crate::support::SCHEDULER); c.clock = Some(Arc::new(move || clock.load(Ordering::SeqCst) as f64)); c })
         .register(schema)
 }
 

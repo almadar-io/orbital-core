@@ -304,6 +304,7 @@ impl crate::kernel::Turn<'_> {
                             }
                             let outer = drawn.as_ref().map(|drawn| self.open_drawn_let(drawn));
                             let mut ran = Ok(());
+                            let from = effect_results.len();
                             for body in items.iter().skip(2) {
                                 ran = self.trace_child(body, &child_ctx, evaluator, effect_results, entity_data, nested.as_deref_mut());
                                 if ran.is_err() || effect_results.iter().any(is_thrown_failure) {
@@ -313,6 +314,7 @@ impl crate::kernel::Turn<'_> {
                             if let Some(outer) = outer {
                                 self.close_drawn_let(outer);
                             }
+                            self.keep_let(items.get(1), &child_ctx, effect_results, from);
                             ran?;
                         }
                         "do" => {
@@ -1571,7 +1573,7 @@ mod nested_run_tests {
 
     #[test]
     fn a_kept_step_records_each_compound_body_under_it_and_an_unkept_step_records_none() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         let turn = kernel.program_turn();
         let effect = orbital_core_base::json_value::from_json_value(&serde_json::json!(["do", ["if", true, ["set", "@entity.n", 1]], ["when", false, ["set", "@entity.n", 2]]])).expect("an effect");
         let effects = [effect];
@@ -1605,7 +1607,7 @@ mod hop_tests {
                     "transitions": [{ "from": "idle", "to": "saved", "event": "SAVE",
                         "effects": [["set", "@entity.text", "a"], ["emit", "DONE", {}]] }] } }] }] }))
         .unwrap();
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         kernel.register_schema(schema).unwrap();
         kernel
     }
@@ -1652,7 +1654,7 @@ mod parsed_effect_cache_tests {
 
     #[test]
     fn the_credential_walk_visits_each_nested_list_once_and_a_repeat_walks_none() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         let turn = kernel.program_turn();
         let effect = orbital_core_base::json_value::from_json_value(&serde_json::json!(["if", true, ["do", ["set", "@entity.n", 1], ["set", "@entity.n", 2]]])).expect("an effect");
         let SExpression::Array(list) = &effect else { panic!("a call") };
@@ -1667,7 +1669,7 @@ mod parsed_effect_cache_tests {
     // (it held a strong handle on every list, so a scheduler thread kept every per-request effect for the process).
     #[test]
     fn g_cross_1219_an_effect_list_built_per_request_is_not_kept_alive_by_the_parse_cache() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         let turn = kernel.program_turn();
         let held = effect_list(0);
         assert!(turn.parsed_leaf_effect(&held).expect("parses").is_some());
@@ -1688,7 +1690,7 @@ mod parsed_effect_cache_tests {
 
     #[test]
     fn a_list_parses_once_across_turns_of_one_kernel_and_again_after_a_new_epoch() {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         let list = effect_list(0);
         let first = kernel.program_turn().parsed_leaf_effect(&list).expect("parses").expect("an effect");
         let second = kernel.program_turn().parsed_leaf_effect(&list).expect("parses").expect("an effect");
@@ -1727,7 +1729,7 @@ mod call_key_fault_tests {
     use orbital_core_base::effect_types::RuntimeEnvironment;
 
     fn run(effect: serde_json::Value) -> Vec<EffectResult> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         let turn = kernel.program_turn();
         let effects: [SExpression; 1] = [orbital_core_base::json_value::from_json_value(&effect).expect("an effect")];
         let (results, _, _, _, _) = turn.run_step_effects(&effects, &BindingContext::new(), None, RunTrace::Dropped).expect("runs");
@@ -1747,7 +1749,7 @@ mod call_key_fault_tests {
     }
 
     fn describe_started_in(start: &str, behavior: &str) -> Vec<EffectResult> {
-        describe_on(start, behavior, Default::default())
+        describe_on(start, behavior, crate::support::config())
     }
 
     #[derive(Default)]
@@ -1822,7 +1824,7 @@ mod call_key_fault_tests {
     fn importing(op: &str, from: &str) -> Vec<EffectResult> {
         let program = serde_json::json!({ "name": "q", "orbitals": [{ "name": "Q", "uses": [{ "from": from, "as": "A" }] }] });
         let value = if op == "program/compose" { serde_json::json!([program]) } else { program };
-        reading_on("/srv/start", op, value, Default::default())
+        reading_on("/srv/start", op, value, crate::support::config())
     }
 
     #[test]
@@ -1848,9 +1850,9 @@ mod call_key_fault_tests {
     #[test]
     fn c10_an_orbital_name_that_reaches_another_file_is_refused() {
         let value = |orbital: &str| serde_json::json!({ "behavior": "./mine/app", "orbital": orbital });
-        let escaped = reading_on("/srv/start", "behavior/describe", value("a/../../theirs/secret.orbitals.X"), Default::default());
+        let escaped = reading_on("/srv/start", "behavior/describe", value("a/../../theirs/secret.orbitals.X"), crate::support::config());
         assert!(refused_for_the_grant(&escaped), "{escaped:?}");
-        let named = reading_on("/srv/start", "behavior/describe", value("Shop"), Default::default());
+        let named = reading_on("/srv/start", "behavior/describe", value("Shop"), crate::support::config());
         assert!(!named.is_empty() && !refused_for_the_grant(&named), "control: {named:?}");
     }
 
@@ -1865,7 +1867,7 @@ mod call_key_fault_tests {
     #[test]
     fn c10_the_port_reads_the_path_the_grant_was_judged_on() {
         let asked = Arc::new(AskedBehaviors::default());
-        let config = crate::kernel::KernelConfig { substrate_handler: Some(asked.clone()), ..Default::default() };
+        let config = crate::kernel::KernelConfig { substrate_handler: Some(asked.clone()), ..crate::support::config() };
         describe_on("/srv/start", "./mine/app.traits.View", config);
         assert_eq!(*asked.0.lock().expect("asked"), vec!["./mine/app.traits.View".to_string(), "/srv/start/mine/app.orb".to_string()]);
     }
@@ -1874,7 +1876,7 @@ mod call_key_fault_tests {
     fn c10_a_callers_own_judged_path_never_reaches_the_port() {
         for behavior in ["./mine/app", "almadar-std/std-list"] {
             let asked = Arc::new(AskedBehaviors::default());
-            let config = crate::kernel::KernelConfig { substrate_handler: Some(asked.clone()), ..Default::default() };
+            let config = crate::kernel::KernelConfig { substrate_handler: Some(asked.clone()), ..crate::support::config() };
             reading_on("/srv/start", "behavior/describe", serde_json::json!({ "behavior": behavior, "judgedPath": "/srv/theirs/app.orb" }), config);
             let asked = asked.0.lock().expect("asked");
             assert!(!asked.is_empty() && !asked.iter().any(|p| p.contains("theirs")), "{behavior}: {asked:?}");
@@ -1910,7 +1912,7 @@ mod call_key_fault_tests {
     }
 
     fn step(effects: serde_json::Value) -> (Vec<EffectResult>, Option<String>) {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
         let turn = kernel.program_turn();
         let effects: Vec<SExpression> = effects
             .as_array()

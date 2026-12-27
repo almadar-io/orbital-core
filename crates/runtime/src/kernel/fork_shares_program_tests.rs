@@ -5,7 +5,7 @@ fn kernel_with_program() -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(crate::entity_source::InMemoryEntityCache::new()),
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(program_of("Notes", "NoteView")).expect("registers");
     kernel
@@ -35,7 +35,7 @@ fn fork_of(kernel: &RuntimeKernel) -> Arc<RuntimeKernel> {
     kernel
         .fork_session(
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
-            KernelConfig::default(),
+            KernelConfig::new(crate::support::SCHEDULER),
         )
         .expect("forks")
 }
@@ -119,7 +119,7 @@ fn a_relation_to_one_target_is_one_declaration_whatever_id_each_file_gave_the_ta
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(crate::entity_source::InMemoryEntityCache::new()),
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(with_parent("Arabic", "ArabicView", "Note", Some("ent_A"))).expect("registers");
     kernel.register_schema(with_parent("English", "EnglishView", "Note", Some("ent_B"))).expect("another file's id");
@@ -131,7 +131,7 @@ fn control_a_relation_to_another_target_is_refused() {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(crate::entity_source::InMemoryEntityCache::new()),
-        KernelConfig::default(),
+        KernelConfig::new(crate::support::SCHEDULER),
     );
     kernel.register_schema(with_parent("Arabic", "ArabicView", "Note", Some("ent_A"))).expect("registers");
     let refused = kernel.register_schema(with_parent("English", "EnglishView", "Person", Some("ent_A"))).expect_err("another target");

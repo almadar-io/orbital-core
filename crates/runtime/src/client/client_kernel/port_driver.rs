@@ -116,6 +116,7 @@ pub struct PortDriver {
     schema: OrbitalSchema,
     lazy: Option<Arc<dyn crate::LazySource>>,
     halves: crate::config::ProgramHalves,
+    scheduler: crate::config::HostScheduler,
     keeper: Option<Arc<dyn PortKeeper>>,
     feed: Mutex<FeedSlot>,
     /// The host's wake, held so a client started afresh tells it too.
@@ -138,8 +139,9 @@ impl PortDriver {
         client_id: impl Into<String>,
         bridge: Option<Arc<dyn ServerBridge>>,
         lazy: Option<Arc<dyn crate::LazySource>>,
+        scheduler: crate::config::HostScheduler,
     ) -> Result<Self, crate::kernel::EntryError> {
-        Self::with_halves(schema, client_id, bridge, lazy, crate::config::ProgramHalves::Whole)
+        Self::with_halves(schema, client_id, bridge, lazy, crate::config::ProgramHalves::Whole, scheduler)
     }
 
     /// [`Self::new`] on a host that states the program's halves (EXEC-TICK-3).
@@ -149,8 +151,9 @@ impl PortDriver {
         bridge: Option<Arc<dyn ServerBridge>>,
         lazy: Option<Arc<dyn crate::LazySource>>,
         halves: crate::config::ProgramHalves,
+        scheduler: crate::config::HostScheduler,
     ) -> Result<Self, crate::kernel::EntryError> {
-        Ok(Self { port: ClientPort::reading_lazy(schema.clone(), client_id, lazy.clone(), halves)?, bridge, schema, lazy, halves, keeper: None, feed: Mutex::default(), landed: Default::default() })
+        Ok(Self { port: ClientPort::reading_lazy(schema.clone(), client_id, lazy.clone(), halves, scheduler)?, bridge, schema, lazy, halves, scheduler, keeper: None, feed: Mutex::default(), landed: Default::default() })
     }
 
     /// The one hook of a host that drives this port from its own loop: `told` is called on the answering thread when an
@@ -166,7 +169,7 @@ impl PortDriver {
     /// A new client of the same program on the same bridge, holding what this one's host kept and the credential it told:
     /// no row, state or answer of the last viewer's is in it (EXEC-IDENTITY-4).
     pub fn afresh(&self) -> Result<Self, crate::kernel::EntryError> {
-        let mut next = Self::with_halves(self.schema.clone(), super::next_client_id(), self.bridge.clone(), self.lazy.clone(), self.halves)?;
+        let mut next = Self::with_halves(self.schema.clone(), super::next_client_id(), self.bridge.clone(), self.lazy.clone(), self.halves, self.scheduler)?;
         if let Some(keeper) = &self.keeper {
             next.post(keeper.kept());
             next = next.keeping(Arc::clone(keeper));
@@ -391,7 +394,7 @@ mod tests {
             "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Title", "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }]
         }] });
-        let driver = PortDriver::new(orbital_core_base::json_value::from_json_value(&program).expect("a program"), "c1", None, None).expect("a driver");
+        let driver = PortDriver::new(orbital_core_base::json_value::from_json_value(&program).expect("a program"), "c1", None, None, crate::support::SCHEDULER).expect("a driver");
         driver.run(0);
         driver
     }
@@ -561,7 +564,7 @@ mod tests {
             "traits": [{ "name": "Title", "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }]
         }] });
         let schema = orbital_core_base::json_value::from_json_value(&program).expect("a program");
-        let driver = Arc::new(PortDriver::new(schema, "c1", None, None).expect("a driver"));
+        let driver = Arc::new(PortDriver::new(schema, "c1", None, None, crate::support::SCHEDULER).expect("a driver"));
         let seen = Arc::new(Mutex::new(Vec::new()));
         driver.replace_feed(Some(Box::new(ProbeFeed { driver: Arc::downgrade(&driver), seen: seen.clone(), events })));
         (driver, seen)
