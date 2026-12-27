@@ -1024,8 +1024,8 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    /// Read again the deadlines of every row this process stepped, for each deadline tick of its trait, each in the session
-    /// that owns the row: the session this dispatch stepped in, or the program session for a program-wide trait.
+    /// Read again the deadlines of every row this process stepped, for each deadline tick of its trait, each armed
+    /// under the process that owns the row, whoever's step moved it (EXEC-TICK-9).
     pub(super) fn rearm_deadlines(&self) {
         let stepped = std::mem::take(&mut *self.scratch().stepped_rows.write());
         if stepped.is_empty() {
@@ -1043,23 +1043,17 @@ impl crate::kernel::Turn<'_> {
         if touched.is_empty() {
             return;
         }
-        let stepped_in = self.thread_session();
         let now = self.stamp_now();
         let watch = self.kernel().armed_watch();
         for (def, state_entity, entity_id) in touched {
-            let session = match self.kernel().owner_class(&def.name) {
-                super::owners::OwnerClass::Shared => None,
-                _ if self.kernel().program_wide(&def.name) => None,
-                _ => stepped_in.clone(),
-            };
-            let _owner = match &session {
+            let Some(owner) = self.row_process(&def.name, &state_entity) else { continue };
+            let _owner = match owner.viewer_id() {
                 Some(session) => self.enter_session(session),
                 None => self.enter_program_session(),
             };
-            let Some(key) = table_key(session.as_deref()) else { continue };
             for tick in def.ticks.iter().flatten().filter(|tick| tick.is_deadline()) {
                 let due = self.row_deadline(&def, tick, &state_entity, &entity_id, now);
-                self.kernel().records.rearm_deadline(&key, &def.name, tick.name.as_str(), (state_entity.clone(), entity_id.clone()), due);
+                self.kernel().records.rearm_deadline(&owner, &def.name, tick.name.as_str(), (state_entity.clone(), entity_id.clone()), due);
             }
         }
         self.kernel().wake_moved();

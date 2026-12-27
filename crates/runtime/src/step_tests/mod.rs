@@ -64,5 +64,5 @@ mod exec_store_serial_writes;
 mod exec_tick_conformance;
 mod exec_tick_tick_applies_to_states;
 mod exec_tick_tick_browser_leg;
-mod exec_tick_tick_deadline;
+pub(crate) mod exec_tick_tick_deadline;
 mod public_layout_steps;

@@ -1197,6 +1197,7 @@ impl ProcessRecords {
                     }
                     #[cfg(test)]
                     self.visit_fact_holder();
+                    self.armed.forget_traits(process.borrowed(), traits);
                     let emptied = self.write_existing_slot(process.borrowed(), |record, published| {
                         clear(record, published);
                         matches!(process, ProcessId::Row(..)) && self.idle(&process.borrowed(), record)
@@ -1299,12 +1300,12 @@ impl ProcessRecords {
     }
 
     /// Arms `row` of `tick` at `due`, or disarms it when `due` is `None`.
-    pub(super) fn rearm_deadline(&self, session: &SessionKey, trait_name: &str, tick: impl Into<super::deadlines::DeadlineKey>, row: impl Into<super::deadlines::DeadlineRow>, due: Option<f64>) {
-        let (tick, row) = (tick.into(), row.into());
+    pub(super) fn rearm_deadline(&self, owner: impl Into<ProcessId>, trait_name: &str, tick: impl Into<super::deadlines::DeadlineKey>, row: impl Into<super::deadlines::DeadlineRow>, due: Option<f64>) {
+        let (owner, tick, row) = (owner.into(), tick.into(), row.into());
         match due {
             // Under the record's lock, so an ending process takes what was armed with it.
-            Some(due) => self.write(session, |record| self.armed.arm(ProcessId::from(session), record.life, trait_name, tick, row, due)),
-            None => self.armed.disarm(ProcessRef::of(session), trait_name, tick, row),
+            Some(due) => self.write_key(&owner, |record| self.armed.arm(owner.clone(), record.life, trait_name, tick, row, due)),
+            None => self.armed.disarm(owner.borrowed(), trait_name, tick, row),
         }
     }
 

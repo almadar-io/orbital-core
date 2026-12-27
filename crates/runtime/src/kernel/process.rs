@@ -164,6 +164,12 @@ impl<'a> From<&'a SessionKey> for ProcessRef<'a> {
     }
 }
 
+impl From<&ProcessId> for ProcessId {
+    fn from(process: &ProcessId) -> Self {
+        process.clone()
+    }
+}
+
 impl From<&SessionKey> for ProcessId {
     fn from(session: &SessionKey) -> Self {
         match session {

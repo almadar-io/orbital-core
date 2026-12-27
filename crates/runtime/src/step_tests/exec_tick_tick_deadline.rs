@@ -630,3 +630,67 @@ fn control_the_same_delivered_step_with_a_good_key_is_armed() {
     crate::support::door::run(&kernel.program_turn(), "Starter", None, "GO", from_json_value(&json!({ "who": "ana" })).unwrap()).unwrap();
     assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0));
 }
+
+/// `Desk` on a route page sends `Line`, one row per key on the boot page, the instant its row is due.
+pub(crate) fn shared_row_kernel(clock: &Arc<AtomicU64>) -> Arc<RuntimeKernel> {
+    let now = Arc::clone(clock);
+    let sent = json!([{ "name": "key", "type": "string" }, { "name": "ms", "type": "number" }]);
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "dueAt", "type": "string" }] },
+            "traits": [
+                { "name": "Desk", "linkedEntity": "Item",
+                  "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": sent }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key", "ms": "@payload.ms" }]] }] } },
+                { "name": "Line", "linkedEntity": "Item",
+                  "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "armed" }], "transitions": [
+                      { "from": "idle", "to": "armed", "event": "WORK", "effects": [["set", "@entity.dueAt", ["time/add", "@now", "@payload.ms", "ms"]]] },
+                      { "from": "armed", "to": "armed", "event": "WORK", "effects": [["set", "@entity.dueAt", ["time/add", "@now", "@payload.ms", "ms"]]] }] },
+                  "ticks": [{ "name": "fire", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"], "effects": [["set", "@entity.dueAt", null]] }] }
+            ],
+            "pages": [
+                { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] },
+                { "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] }
+            ]
+        }]
+    }))
+    .unwrap();
+    crate::support::TestKernel::server()
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .register(schema)
+}
+
+pub(crate) fn send_work(kernel: &RuntimeKernel, viewer: &str, ms: u64) {
+    crate::support::door::run(&kernel.host_turn(Some(viewer)), "Desk", None, "GO", from_json_value(&json!({ "key": "docs", "ms": ms })).unwrap()).unwrap();
+}
+
+#[test]
+fn a_shared_rows_deadline_is_one_whoever_stepped_it_last() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = shared_row_kernel(&clock);
+    send_work(&kernel, "ana", 500);
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "control: ana's step armed the row");
+    send_work(&kernel, "ben", 1000);
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_001_000.0), "the instant ben's step replaced is still armed for ana");
+    clock.store(1_800_000_001_000, Ordering::SeqCst);
+    fire_tick(&kernel, "Line", "fire");
+    assert_eq!(kernel.next_deadline_ms(), None, "the row fired and stays armed");
+}
+
+#[test]
+fn control_two_viewers_own_rows_keep_their_own_deadlines() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let now = Arc::clone(&clock);
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][0]["pages"] = json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Timer" }] }]);
+    let kernel = crate::support::TestKernel::server()
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .register(from_json_value(&program).unwrap());
+    arm(&kernel, Some("ana"), 500);
+    arm(&kernel, Some("ben"), 1000);
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "ben's own row took ana's deadline away");
+}

@@ -576,19 +576,6 @@ impl crate::kernel::Turn<'_> {
         Ok(())
     }
 
-    /// Row exit: the armed instants of `trait_name`'s `row` go with it, in every record one could have been armed in
-    /// (the thread's session, the program, the keyed row's own).
-    fn forget_row_deadlines(&self, trait_name: &str, row: &str) {
-        let session = self.thread_session();
-        if let Some(here) = table_key(session.as_deref()) {
-            self.kernel().records.forget_row_deadlines(ProcessRef::of(&here), trait_name, row);
-        }
-        if session.is_some() {
-            self.kernel().records.forget_row_deadlines(ProcessRef::Program, trait_name, row);
-        }
-        self.kernel().records.forget_row_deadlines(ProcessRef::Row(&self.kernel().row_owner(trait_name), row), trait_name, row);
-    }
-
     /// Drop the row of `trait_name` named `row`: its state, frame and entity row. The entity row stays while a live
     /// instance of any trait linked to the entity holds the key.
     pub(super) fn drop_keyed_row(&self, trait_name: &str, row: &str) -> Result<(), Fault> {
@@ -618,10 +605,11 @@ impl crate::kernel::Turn<'_> {
             self.kernel().session_lives.close_guests_of(process.borrowed());
         }
         if let Some(process) = &here {
+            // Its armed instants first: a record that holds one is not idle and would stay.
+            self.kernel().records.forget_row_deadlines(process.borrowed(), trait_name, row);
             self.kernel().records.remove_state(process.borrowed(), trait_name, row);
             self.kernel().records.exit_row(process.borrowed(), trait_name, row);
         }
-        self.forget_row_deadlines(trait_name, row);
         #[cfg(feature = "wire-drivers")]
         self.end_socket_holder_row(trait_name, row);
         self.kernel().notify_proc_down(&super::process::ProcessId::Row(self.kernel().row_owner(trait_name), row.into()), "ended", None);
@@ -1156,6 +1144,46 @@ mod session_end_tests {
         let kernel = rows_kernel();
         assert_ne!(kernel.program_turn().row_process("C", "r1"), kernel.program_turn().row_process("D", "r1"));
         assert_ne!(kernel.program_turn().row_process("A", "r1"), kernel.program_turn().row_process("A", "r2"), "control: one trait's two rows are two processes");
+    }
+
+    fn armed_owners(kernel: &RuntimeKernel) -> Vec<ProcessId> {
+        kernel.records.armed_table().into_iter().map(|(owner, ..)| owner).collect()
+    }
+
+    fn row_due_kernel() -> std::sync::Arc<RuntimeKernel> {
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+        let kernel = crate::step_tests::exec_tick_tick_deadline::shared_row_kernel(&clock);
+        crate::step_tests::exec_tick_tick_deadline::send_work(&kernel, "ana", 500);
+        kernel
+    }
+
+    #[test]
+    fn a_shared_rows_deadline_is_held_by_the_row_itself() {
+        assert_eq!(armed_owners(&row_due_kernel()), [ProcessId::row("Line", "docs")]);
+    }
+
+    #[test]
+    fn a_dropped_rows_deadline_and_its_record_go_with_it() {
+        let kernel = row_due_kernel();
+        let row = ProcessId::row("Line", "docs");
+        assert!(kernel.records.holds(row.borrowed()), "control: the row has a record");
+        let _ = kernel.program_turn().drop_keyed_row("Line", "docs");
+        assert!(armed_owners(&kernel).is_empty(), "the dropped row's deadline is still armed");
+        assert!(!kernel.records.holds(row.borrowed()), "the dropped row's record stayed for its deadline");
+    }
+
+    #[test]
+    fn a_programs_restart_of_a_trait_forgets_its_rows_deadlines() {
+        let kernel = row_due_kernel();
+        kernel.records.drop_instances_of_traits(&SessionKey::Program, &["Line".to_string()]);
+        assert!(armed_owners(&kernel).is_empty(), "a row that is gone still has its deadline armed");
+    }
+
+    #[test]
+    fn control_a_restart_of_another_trait_leaves_the_rows_deadline() {
+        let kernel = row_due_kernel();
+        kernel.records.drop_instances_of_traits(&SessionKey::Program, &["Desk".to_string()]);
+        assert_eq!(armed_owners(&kernel).len(), 1);
     }
 
     #[test]
