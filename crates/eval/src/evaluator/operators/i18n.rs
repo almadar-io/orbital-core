@@ -42,6 +42,8 @@ impl StrictOperator for I18nTOp {
             _ => lookup(ctx, &locale, &key),
         };
         let Some(message) = message else {
+            let read = plural_locale.unwrap_or("none");
+            tracing::warn!("i18n/t: no message for key `{key}` in locale `{read}`");
             return Ok(Value::Null);
         };
         let mut out = message.to_string();
@@ -222,6 +224,49 @@ mod tests {
         let c = ctx("sl", &[]);
         let v = eval_expr(&call(serde_json::json!(["i18n/t", "home:hero.title"])), &c).unwrap();
         assert_eq!(v, Value::Null);
+    }
+
+    struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    self.0 = format!("{value:?}");
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0.lock().unwrap().push(message.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn warnings_of(json: serde_json::Value) -> Vec<String> {
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Warnings(lines.clone()), || eval_expr(&call(json), &two()).unwrap());
+        let lines = lines.lock().unwrap();
+        lines.clone()
+    }
+
+    #[test]
+    fn a_missing_message_is_logged_with_its_key_and_locale() {
+        assert_eq!(warnings_of(serde_json::json!(["i18n/t", "home:absent"])), ["i18n/t: no message for key `home:absent` in locale `en`"]);
+        assert_eq!(
+            warnings_of(serde_json::json!(["i18n/t", "home:hi", { "locale": "sl" }])),
+            ["i18n/t: no message for key `home:hi` in locale `sl`"]
+        );
+        assert!(warnings_of(serde_json::json!(["i18n/t", "home:hi"])).is_empty(), "control: a found message logs nothing");
     }
 
     #[test]

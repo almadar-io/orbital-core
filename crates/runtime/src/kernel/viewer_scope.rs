@@ -72,8 +72,9 @@ pub(crate) struct RunContext {
     program_step: bool,
     /// The run steps on the seam, for no viewer: its `@user` is the anonymous viewer (EXEC-IDENTITY-1).
     seam: bool,
-    /// The dispatch's one `now` when the context was sent or called (EXEC-QUEUE-4).
-    now: f64,
+    /// The dispatch's one `now` when the context was sent or called (EXEC-QUEUE-4). `None` for work born where it
+    /// crossed into the kernel: its run reads the clock.
+    now: Option<f64>,
     /// The dispatch's locale when the context was sent or called.
     locale: Option<Arc<String>>,
     /// The operation the work belongs to; a unit a run sends or calls keeps its sender's.
@@ -210,7 +211,7 @@ impl RunContext {
     /// This context stamped with the instant and locale of the dispatch it belongs to.
     #[cfg(test)]
     pub(crate) fn stamped(self, now: f64, locale: Option<String>) -> Self {
-        RunContext { now, locale: locale.map(Arc::new), ..self }
+        RunContext { now: Some(now), locale: locale.map(Arc::new), ..self }
     }
 
     /// The context of work no turn sent, born where it crossed into the kernel (a host thread's tick, a transport's session
@@ -327,7 +328,7 @@ impl RunContext {
 
     /// This context as a postponed delivery's run starts in it: the sender's, at the instant `now` the delivery is released.
     pub(super) fn released_at(&self, now: f64) -> Self {
-        let context = RunContext { now, ..self.apart() };
+        let context = RunContext { now: Some(now), ..self.apart() };
         *context.run_scratch().dispatch_now.write() = None;
         context
     }
@@ -408,7 +409,7 @@ impl RunContext {
         self.posted_to.as_ref()
     }
 
-    pub(crate) fn now(&self) -> f64 {
+    pub(crate) fn now(&self) -> Option<f64> {
         self.now
     }
 
@@ -838,7 +839,7 @@ impl crate::kernel::Turn<'_> {
         let identity = self.starting_identity(asker.as_ref().or(session.as_ref()));
         let scratch = if self.starts_in_its_scratch() { std::sync::OnceLock::from(self.scratch()) } else { std::sync::OnceLock::new() };
         let (now, locale) = self.stamp();
-        let context = RunContext { session, asker, asker_row: self.thread_asker_row(), host: self.host_handle(), identity: Some(identity), seam: self.on_seam(), now, locale: locale.map(Arc::new), op: self.thread_op(), lineage: self.thread_lineage(), self_steps: self.thread_self_steps(), posted_to: self.thread_posted_to(), scratch, ..RunContext::default() };
+        let context = RunContext { session, asker, asker_row: self.thread_asker_row(), host: self.host_handle(), identity: Some(identity), seam: self.on_seam(), now: Some(now), locale: locale.map(Arc::new), op: self.thread_op(), lineage: self.thread_lineage(), self_steps: self.thread_self_steps(), posted_to: self.thread_posted_to(), scratch, ..RunContext::default() };
         self.kernel().fix_starting_view(&context);
         context
     }
@@ -1170,7 +1171,7 @@ mod program_step_tests {
         RunContext::unit(Some(Arc::from("s1")), None, None, false, false).stamped(7.0, Some("ar".to_string())).with_op(Some(OpId::of(9)))
     }
 
-    fn carried(context: &RunContext) -> (f64, Option<&str>, Option<OpId>) {
+    fn carried(context: &RunContext) -> (Option<f64>, Option<&str>, Option<OpId>) {
         (context.now(), context.locale().map(String::as_str), context.op())
     }
 
@@ -1179,7 +1180,7 @@ mod program_step_tests {
         let kernel = kernel();
         let source = Arc::new(sourced());
         let identity = kernel.program_turn().starting_identity(None);
-        let want = (7.0, Some("ar"), Some(OpId::of(9)));
+        let want = (Some(7.0), Some("ar"), Some(OpId::of(9)));
         let built = [
             ("copied", source.copied()),
             ("as_run", source.as_run(false, Arc::clone(&identity))),
@@ -1195,8 +1196,8 @@ mod program_step_tests {
 
     #[test]
     fn control_a_context_nothing_stamped_carries_no_stamp_locale_or_dispatch() {
-        assert_eq!(carried(&RunContext::default()), (0.0, None, None));
-        assert_eq!(carried(&RunContext::at_boundary(None)), (0.0, None, None), "a boundary names its session and nothing else");
+        assert_eq!(carried(&RunContext::default()), (None, None, None));
+        assert_eq!(carried(&RunContext::at_boundary(None)), (None, None, None), "a boundary names its session and nothing else");
     }
 
     // G-CROSS-992: work a host begins for an ask runs in the asking run's locale, which the asker names.
@@ -1215,7 +1216,7 @@ mod program_step_tests {
         *turn.scratch().dispatch_now.write() = Some(5.0);
         let _locale = turn.enter_locale(Some("fr")).expect("a program declaring no locales accepts any");
         let unit = RunContext::unit(None, None, None, false, false);
-        let want = (5.0, Some("fr"), Some(OpId::of(9)));
+        let want = (Some(5.0), Some("fr"), Some(OpId::of(9)));
         let built = [
             ("envelope", turn.envelope()),
             ("envelope_in", turn.envelope_in(Some(Arc::from("s2")))),
@@ -1235,7 +1236,7 @@ mod program_step_tests {
         *turn.scratch().dispatch_now.write() = Some(5.0);
         let unit = RunContext::unit(None, None, None, false, false);
         for (builder, context) in [("envelope", turn.envelope()), ("carrier", turn.carrier(&unit)), ("starting_context", Arc::new(turn.starting_context()))] {
-            assert_eq!((context.op(), context.now()), (None, 5.0), "{builder}");
+            assert_eq!((context.op(), context.now()), (None, Some(5.0)), "{builder}");
         }
     }
 
@@ -1382,7 +1383,7 @@ impl crate::kernel::Turn<'_> {
             identity: self.run_identity(),
             program_step: self.program_step(),
             seam: self.on_seam(),
-            now,
+            now: Some(now),
             locale: locale.map(Arc::new),
             op: self.thread_op(),
             lineage: self.thread_lineage(),

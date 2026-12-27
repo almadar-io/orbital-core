@@ -2268,7 +2268,7 @@ mod tests {
         let mailed = Arc::new(RunContext::unit(Some(Arc::from("tab-b")), Some(Arc::from("ana")), None, false, false).stamped(7.0, Some("ar".to_string())));
         let (requester, _, _) = sink.requester_of("k", &mailed, false);
         assert!(Arc::ptr_eq(&requester.context, &mailed));
-        assert_eq!((requester.session(), requester.asker(), requester.context.locale().cloned(), requester.context.now()), (Some("tab-b"), Some("ana"), Some("ar".to_string()), 7.0));
+        assert_eq!((requester.session(), requester.asker(), requester.context.locale().cloned(), requester.context.now()), (Some("tab-b"), Some("ana"), Some("ar".to_string()), Some(7.0)));
         assert_eq!(requester.client_id.as_deref(), Some("tab"), "who the answer is for is the booking's");
     }
 

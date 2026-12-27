@@ -259,7 +259,7 @@ impl<'k> Turn<'k> {
 
     /// A turn of the same message and answer stepping in `context` when it carries one, else in the program session.
     pub(crate) fn message_context_sibling(&self, context: &Arc<RunContext>) -> Turn<'k> {
-        *context.run_scratch().dispatch_now.write() = Some(context.now);
+        *context.run_scratch().dispatch_now.write() = context.now;
         *context.run_scratch().dispatch_locale.write() = context.locale().cloned();
         self.sibling(Arc::clone(context))
     }
@@ -411,7 +411,7 @@ impl<'k> Turn<'k> {
     /// The context of a unit this turn is about to enter ([`RunContext::unit`]), holding the scratch of the run it steps in.
     pub(crate) fn unit_context(&self, session: Option<Arc<str>>, asker: Option<Arc<str>>, identity: Option<Arc<RunIdentity>>, program_step: bool, seam: bool) -> RunContext {
         let (now, locale) = self.stamp();
-        RunContext { session, asker, identity, program_step, seam, now, locale: locale.map(Arc::new), op: self.thread_op(), self_steps: self.thread_self_steps(), posted_to: self.thread_posted_to(), ..RunContext::with_scratch(self.scratch()) }
+        RunContext { session, asker, identity, program_step, seam, now: Some(now), locale: locale.map(Arc::new), op: self.thread_op(), self_steps: self.thread_self_steps(), posted_to: self.thread_posted_to(), ..RunContext::with_scratch(self.scratch()) }
     }
 
     /// The traits the outside request this work serves addressed.

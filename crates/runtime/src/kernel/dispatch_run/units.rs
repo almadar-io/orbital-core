@@ -172,7 +172,7 @@ impl RuntimeKernel {
     pub(crate) fn run_called_unit(self: &Arc<Self>, message: &crate::kernel::Turn<'_>, turn: &crate::kernel::Turn<'_>, unit: CalledUnit, call: super::owners::OwnerCall, runner: &Arc<dyn super::owners::OwnerRunner>) {
         let CalledUnit { unit, creates, chain_steps, chain_memory, queued, sender_row, context, token } = unit;
         let identity = context.identity().cloned().unwrap_or_else(|| turn.starting_identity(context.asker().or(context.session_held())));
-        let (now, program, seam, host) = (context.now(), context.program_step(), context.seam(), context.host().cloned());
+        let (now, program, seam, host) = (context.now().unwrap_or_else(|| turn.stamp_now()), context.program_step(), context.seam(), context.host().cloned());
         let replied: Arc<orbital_core_base::sync::Mutex<Option<CalledReply>>> = Arc::default();
         let UnitStep { item, row, keyed, queued_row, view, at_cap, delivered, room } = unit;
         // The unit is its caller's work: its run is built inside the caller's operation.
@@ -1423,7 +1423,7 @@ impl crate::kernel::Turn<'_> {
         run.locale = context.locale().cloned();
         self.hop_unit(run, &item);
         SeedRun {
-            now: context.now(),
+            now: context.now().unwrap_or_else(|| self.stamp_now()),
             memory,
             stage: Stage::Released(Cascade { steps, ..Cascade::new(VecDeque::from([item])) }),
             program: context.program_step(),

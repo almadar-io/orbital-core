@@ -2033,7 +2033,7 @@
     }
 
     /// What a context names to the turn that runs it: session, asker, stamp and locale.
-    fn named_by(context: &Envelope) -> (Option<String>, Option<String>, f64, Option<String>) {
+    fn named_by(context: &Envelope) -> (Option<String>, Option<String>, Option<f64>, Option<String>) {
         (context.session().map(str::to_string), context.asker().map(|asker| asker.to_string()), context.now(), context.locale().cloned())
     }
 
@@ -2058,7 +2058,7 @@
         assert!(turn.send_tick_rows("Line", "t", Some(Arc::from("ana")), rows(), false).is_empty());
         assert!(other.send_tick_rows("Line", "t", Some(Arc::from("ana")), rows(), false).is_empty());
         let sent: Vec<_> = queued_contexts(&pool, &ana).iter().map(named_by).collect();
-        assert_eq!(sent, [(Some("ana".to_string()), None, 5.0, Some("ar".to_string())), (Some("ana".to_string()), None, 6.0, Some("en".to_string()))], "each tick carries its own sender's stamp and locale");
+        assert_eq!(sent, [(Some("ana".to_string()), None, Some(5.0), Some("ar".to_string())), (Some("ana".to_string()), None, Some(6.0), Some("en".to_string()))], "each tick carries its own sender's stamp and locale");
         empty_mailbox(&pool, &ana);
     }
 
@@ -2076,7 +2076,7 @@
         assert!(turn.send_tick_rows("Line", "t", None, rows(), false).is_empty());
         assert!(other.send_tick_rows("Line", "t", None, rows(), false).is_empty());
         let sent: Vec<_> = queued_contexts(&pool, &row).iter().map(named_by).collect();
-        assert_eq!(sent, [(None, Some("bo".to_string()), 5.0, None), (None, Some("cy".to_string()), 5.0, None)]);
+        assert_eq!(sent, [(None, Some("bo".to_string()), Some(5.0), None), (None, Some("cy".to_string()), Some(5.0), None)]);
         empty_mailbox(&pool, &row);
     }
 
@@ -2092,7 +2092,7 @@
         assert_eq!(sent.len(), 1);
         let (session, asker, now, locale) = named_by(&sent[0]);
         assert_eq!((session, asker, locale), (None, None, None));
-        assert_eq!(now, 0.0, "a due tick carries no instant: its run reads the clock");
+        assert_eq!(now, None, "a due tick carries no instant: its run reads the clock");
         empty_mailbox(&pool, &ProcessId::Program);
     }
 
@@ -2111,7 +2111,7 @@
             assert_eq!(sent.len(), 1, "{session}");
             let (named, asker, now, locale) = named_by(&sent[0]);
             assert_eq!((named.as_deref(), asker, locale), (Some(session), None, None));
-            assert_eq!(now, 0.0, "{session}: a boundary names no instant");
+            assert_eq!(now, None, "{session}: a boundary names no instant");
         }
         empty_mailbox(&pool, &ana);
         empty_mailbox(&pool, &bo);
@@ -2132,7 +2132,7 @@
             assert_eq!(sent.len(), 1, "{session:?}");
             let (named, asker, now, locale) = named_by(&sent[0]);
             assert_eq!((named.as_deref(), asker, locale), (session, None, None));
-            assert_eq!(now, 0.0, "{session:?}: a boundary names no instant");
+            assert_eq!(now, None, "{session:?}: a boundary names no instant");
         }
         empty_mailbox(&pool, &ana);
         empty_mailbox(&pool, &ProcessId::Program);
@@ -2159,7 +2159,7 @@
         for (context, session) in sent.iter().zip([Some("ana"), None]) {
             let (named, asker, now, locale) = named_by(context);
             assert_eq!((named.as_deref(), asker, locale), (session, None, None));
-            assert_eq!(now, 0.0, "{session:?}: a boundary names no instant");
+            assert_eq!(now, None, "{session:?}: a boundary names no instant");
         }
         empty_mailbox(&pool, &ProcessId::Program);
         empty_mailbox(&pool, &ProcessId::viewer("ana"));
