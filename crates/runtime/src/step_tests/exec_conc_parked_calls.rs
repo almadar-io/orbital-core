@@ -426,7 +426,8 @@ fn a_dispatch_nested_in_place_inside_a_viewers_message_is_refused_and_the_outer_
     let nested = served.nested.lock().unwrap().clone();
     assert_eq!(nested.len(), 1, "{nested:?}");
     assert!(nested[0].is_err(), "the nested look waited out on a scheduler thread: {nested:?}");
-    complete_asks_until(&served, "the refused look's driver settled", || left_over(&served.kernel).is_empty());
+    // Its driver's call may still be mail: nothing is left once no process has any.
+    complete_asks_until(&served, "the refused look's driver settled", || !served.kernel.owner_work_in_flight() && left_over(&served.kernel).is_empty());
     nothing_left(&served.kernel, "the refused nested look");
 }
 

@@ -1920,6 +1920,11 @@ impl EmbeddedServer {
                 return Err(self.refused_in_place(process.zip(request.order), refusal));
             }
         }
+        if let Some(heard) = self.kernel.page_says(&request) {
+            let answer = Core::told(&self.kernel, heard.clone(), heard, caller);
+            let answer = self.settle_after(Ok((answer, Stream::new())));
+            return self.publish(answer);
+        }
         if let (Some(place), Some(client)) = (request.order.clone(), process.as_deref()) {
             let orbital = orbital.to_string();
             return self.start_in_order(&place, client, RuntimeKernel::request_mounts(&request), move |core, message, next, ticket| {
@@ -1997,7 +2002,7 @@ impl EmbeddedServer {
     fn refused_in_place(&self, stated: Option<(String, RequestPlace)>, refusal: ServerRefusal) -> ServerRefusal {
         if let Some((client, place)) = stated {
             let _call = self.kernel.host_drain();
-            self.kernel.refused_at_the_door(&client, &place);
+            self.kernel.answered_at_the_door(&client, &place);
             return self.settle_after(refusal);
         }
         refusal

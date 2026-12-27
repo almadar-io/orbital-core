@@ -706,8 +706,8 @@ impl crate::kernel::Turn<'_> {
                 TickMail::Rows
             };
             // A session's beat whose last one is still queued or parked there is coalesced, for that session alone; a
-            // dropped session is owed no new beat, only what it already holds (EXEC-DIST-9).
-            if mail == TickMail::Beat && (pool.session_tick_open(&session, &key) || self.kernel().session_lives.streams_dropped(&session)) {
+            // session that only waits to end is owed no new beat (EXEC-DIST-9).
+            if mail == TickMail::Beat && (pool.session_tick_open(&session, &key) || self.kernel().session_lives.waits_to_end(&session)) {
                 pool.due_ticks.coalesced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Vec::new();
             }

@@ -84,6 +84,25 @@ fn an_emit_carries_the_id_of_its_contract_only_when_it_declares_one() {
 }
 
 
+/// A host reads its caller's view and the dispatch's stream after every answer: a page's word (EXEC-DIST-9) has its own, never
+/// those of the dispatch before it, which may be another client's.
+#[test]
+fn a_pages_word_is_answered_with_its_callers_view_and_an_empty_stream() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let mut progress: serde_json::Value = from_json_str(&server.start_json("Main", &json!({ "event": "GO", "targetTrait": "Emitter" }).to_string()).unwrap()).unwrap();
+    while progress["status"] == "await" {
+        let replies: Vec<serde_json::Value> = progress["requests"].as_array().unwrap().iter().map(|request| json!({
+            "id": request["id"], "answer": { "kind": "row", "result": { "error": "no row" } }
+        })).collect();
+        progress = from_json_str(&server.resume_json(progress["flight"].as_u64().unwrap(), &serde_json::to_string(&replies).unwrap()).unwrap()).unwrap();
+    }
+    assert_ne!(server.dispatch_stream_json().unwrap(), "[]", "the dispatch before it left a stream");
+    let heard: serde_json::Value = from_json_str(&server.start_client_json("Main", &json!({ "event": "", "clientId": "tab-a", "sight": "hidden" }).to_string()).unwrap()).unwrap();
+    assert_eq!(heard["status"], "done", "{heard}");
+    assert_eq!(heard["response"]["clientView"]["success"], true, "{heard}");
+    assert_eq!(server.dispatch_stream_json().unwrap(), "[]");
+}
+
 #[test]
 fn the_embedded_stream_preserves_effect_order_and_does_not_replay_the_previous_dispatch() {
     let mut program = serde_json::to_value(schema()).unwrap();

@@ -5,6 +5,7 @@ use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::config::KernelConfig;
+use orbital_core_runtime::effects::response::{EventRequest, PageSight};
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
 use orbital_core_runtime::kernel::owners::DueTickSent;
 use orbital_core_runtime::kernel::schedule::{RecordedMessage, Schedule};
@@ -151,6 +152,47 @@ fn a_dropped_session_ends_when_its_parked_beat_ends() {
     assert!(!server.kernel().session_ended("tab-1"), "a session with a parked turn was ended under it");
     answer_all(&server, parked);
     assert!(server.kernel().session_ended("tab-1"));
+}
+
+/// One page with two timers whose work overlaps. The first is parked on its ask when the page says it is hidden and, when
+/// `closed`, its stream closes: whether the second one still steps once the first is answered. The host keeps no page.
+fn a_second_timer_beats(closed: bool) -> bool {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    let mut tick = program["orbitals"][0]["traits"][0]["ticks"][0].clone();
+    tick["effects"] = json!([["emit", "PULSED", {}], ["call-service", "svc", "work", {}]]);
+    let mut late = tick.clone();
+    late["name"] = json!("late");
+    late["interval"] = json!(500);
+    program["orbitals"][0]["traits"][0]["ticks"] = json!([tick, late]);
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
+    let stream = server.open_live_stream("tab-1", None).expect("the client opens its stream");
+    fire(&server);
+    let mut parked: Vec<_> = std::iter::from_fn(|| server.next()).map(|(_, progress)| progress.unwrap()).collect();
+    assert_eq!(parked.len(), 1, "the first timer's beat is parked on its ask");
+    let hidden = EventRequest { client_id: Some("tab-1".to_string()), sight: Some(PageSight::Hidden), ..Default::default() };
+    assert!(matches!(server.start("Source", hidden).unwrap(), ServerProgress::Done(_)));
+    if closed {
+        assert!(server.close_live_stream(stream));
+    }
+    for request in server.drive_due(500).requests.remove("Source").unwrap_or_default() {
+        assert!(matches!(server.start("Source", request).unwrap(), ServerProgress::Done(_)));
+    }
+    let Some(ServerProgress::Await { flight, requests }) = parked.pop() else { panic!("the first beat asks the host") };
+    let replies = requests.into_iter().map(|pending| IoReply { id: pending.id, answer: IoAnswer::Service(Ok(Value::Null)) }).collect();
+    assert!(matches!(server.resume(flight, replies).unwrap(), ServerProgress::Done(_)));
+    std::iter::from_fn(|| server.next()).any(|(_, progress)| matches!(progress, Ok(ServerProgress::Await { .. })))
+}
+
+/// EXEC-DIST-9: a session that only waits to end is owed no new beat, hidden or not, so timers that overlap never keep it.
+#[test]
+fn a_hidden_session_that_waits_to_end_gets_no_new_beat() {
+    assert!(!a_second_timer_beats(true));
+}
+
+#[test]
+fn control_a_hidden_session_with_its_stream_open_still_beats() {
+    assert!(a_second_timer_beats(false));
 }
 
 #[test]

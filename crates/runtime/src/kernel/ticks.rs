@@ -742,6 +742,7 @@ impl crate::kernel::Turn<'_> {
                     seed_row: &seed_row,
                     outcomes: &outcomes,
                     response,
+                    pushed: false,
                 });
                 Ok((dispatch, event, payload))
             })?;

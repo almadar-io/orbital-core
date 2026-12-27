@@ -645,7 +645,7 @@ impl ClientKernel {
         let _ordered = self.begin_order.lock();
         let op = self.embedded.kernel().root_op();
         let began = self.embedded.kernel().hop_clock();
-        let begun = self.begin_untracked(op, trait_name, entity_id, event, payload);
+        let begun = self.begin_untracked(op, trait_name, entity_id, event, payload, false);
         self.door(op, "client", began, begun.is_ok(), begun.is_ok().then_some((trait_name, event)));
         let mut begun = begun?;
         begun.flight = begun.has_legs().then(|| self.open_flight());
@@ -669,19 +669,16 @@ impl ClientKernel {
         entity_id: Option<&str>,
         event: &str,
         payload: Value,
+        pushed: bool,
     ) -> Result<BegunDispatch, BridgeError> {
         let turn = self.embedded.kernel().program_turn();
         let _op = op.map(|op| turn.enter_op(op));
         let orbital = &self.owning_orbital(trait_name)?;
-        let dispatch = turn
-            .dispatch_with_server_leg(
-                orbital,
-                trait_name,
-                entity_id,
-                event,
-                payload,
-                Some(self.embedded.client_id()),
-            )
+        let client = Some(self.embedded.client_id());
+        let dispatch = match pushed {
+            true => turn.dispatch_pushed_with_server_leg(orbital, trait_name, entity_id, event, payload, client),
+            false => turn.dispatch_with_server_leg(orbital, trait_name, entity_id, event, payload, client),
+        }
             .map_err(|e| BridgeError::Server(e.to_string()))?;
         // The cascade inside `dispatch_with_server_leg` already delivered every emit to its
         // listeners; the caller's pending-event queue must not replay them to the emitter.
@@ -759,7 +756,7 @@ impl ClientKernel {
             .iter()
             .map(|seed| {
                 let begun = self
-                    .begin_untracked(op, &seed.r#trait, None, seed.event.as_str(), payload.clone())
+                    .begin_untracked(op, &seed.r#trait, None, seed.event.as_str(), payload.clone(), false)
                     .map_err(|error| MountBeginFailed { seed: Some(seed.clone()), error })?;
                 Ok((seed.clone(), begun))
             })
@@ -805,36 +802,36 @@ impl ClientKernel {
         if !self.online() {
             return Err(BridgeError::InvalidRequest("a live message needs the host it came from".into()));
         }
-        self.own_emit_job(Some(caller), emitted, "live message")
+        self.own_emit_job(Some(caller), emitted, true)
     }
 
     /// An emit raised on this page outside any trait (the web's bus ingress): the trait it names as its source, when
     /// declared here, runs it as its own event first; then every other listener hears it.
     pub(crate) fn page_emit_job(&self, emitted: &orbital_core_base::bus_event::EmittedEvent) -> Result<jobs::Job, BridgeError> {
-        self.own_emit_job(self.origin_caller(emitted).as_deref(), emitted, "emit")
+        self.own_emit_job(self.origin_caller(emitted).as_deref(), emitted, false)
     }
 
-    fn own_emit_job(&self, caller: Option<&str>, emitted: &orbital_core_base::bus_event::EmittedEvent, origin: &str) -> Result<jobs::Job, BridgeError> {
+    fn own_emit_job(&self, caller: Option<&str>, emitted: &orbital_core_base::bus_event::EmittedEvent, pushed: bool) -> Result<jobs::Job, BridgeError> {
         let op = self.embedded.kernel().root_op();
         let began = self.embedded.kernel().hop_clock();
-        let job = self.emit_under(op, caller, emitted, origin);
+        let job = self.emit_under(op, caller, emitted, pushed);
         self.door(op, "client", began, job.is_ok(), job.is_ok().then(|| caller.map(|c| (c, &*emitted.event))).flatten());
         job
     }
 
-    fn emit_under(&self, op: Option<OpId>, caller: Option<&str>, emitted: &orbital_core_base::bus_event::EmittedEvent, origin: &str) -> Result<jobs::Job, BridgeError> {
+    fn emit_under(&self, op: Option<OpId>, caller: Option<&str>, emitted: &orbital_core_base::bus_event::EmittedEvent, pushed: bool) -> Result<jobs::Job, BridgeError> {
         let payload = emitted.payload.clone().unwrap_or(Value::Null);
         let entity_id = payload.get("entityId").and_then(Value::as_str).map(str::to_string);
         let progress = match caller {
             Some(caller) => {
                 let _turn = self.embedded.kernel().program_turn();
                 let _ordered = self.begin_order.lock();
-                Some(self.begin_untracked(op, caller, entity_id.as_deref(), &emitted.event, payload)?)
+                Some(self.begin_untracked(op, caller, entity_id.as_deref(), &emitted.event, payload, pushed)?)
             }
             None => None,
         };
         let slot = self.holding(self.embedded.fold_emit_later(op, emitted.clone(), EmitOrigin::Own));
-        let origin = origin.to_string();
+        let origin = if pushed { "live message" } else { "emit" };
         let job = jobs::Job::folding(slot, move |job, _, applied, _| {
             let mut settled = EventResponse { success: true, ..Default::default() };
             let mut units = Vec::new();
@@ -844,7 +841,7 @@ impl ClientKernel {
             }
             settled.append_fold(applied.response);
             let owed = applied.server_legs.into_iter().map(PlannedLeg::follow_on).collect();
-            units.push(Self::owed_unit(owed, &origin));
+            units.push(Self::owed_unit(owed, origin));
             units.push(jobs::Unit::Rerender);
             job.open(settled, units, Vec::new());
             Ok(())

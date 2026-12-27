@@ -27,6 +27,8 @@ pub(super) enum Purpose {
     /// It only tells the host that earlier requests are not coming. Frames one of them left missing are asked for by the
     /// input whose fold finds the gap.
     Tell,
+    /// It says whether the page is out of sight (EXEC-DIST-9).
+    Sight,
 }
 
 impl Purpose {
@@ -34,7 +36,7 @@ impl Purpose {
     pub(super) fn folds(&self) -> bool {
         match self {
             Purpose::Job { .. } | Purpose::Reseed { .. } => true,
-            Purpose::Release { .. } | Purpose::Tell => false,
+            Purpose::Release { .. } | Purpose::Tell | Purpose::Sight => false,
         }
     }
 }

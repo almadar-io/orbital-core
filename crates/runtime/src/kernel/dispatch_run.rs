@@ -177,6 +177,8 @@ struct SeedRun {
     for_asker: Option<Arc<str>>,
     /// One event's delivery to one trait, open until its step is done.
     span: tracing::Span,
+    /// The `when` of the listen this posted message was heard by has said yes: a step that parks is not judged again.
+    heard: bool,
 }
 
 /// The deliveries program-session steps made for viewers to their per-session traits, one group per viewer in the order

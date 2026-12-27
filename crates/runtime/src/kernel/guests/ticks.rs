@@ -367,7 +367,7 @@ impl crate::kernel::Turn<'_> {
         if session
             .opener_session
             .as_deref()
-            .is_some_and(|opener| self.kernel().session_lives.streams_dropped(opener))
+            .is_some_and(|opener| self.kernel().session_lives.waits_to_end(opener))
         {
             tracing::debug!(target: "almadar:trace:delivery", guest = handle, reason = "opener-streams-dropped", "guest stream closed");
             return Ok(GuestTicks::Closed);

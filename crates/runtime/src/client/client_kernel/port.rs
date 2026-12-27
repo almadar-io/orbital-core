@@ -14,7 +14,7 @@ use crate::client::feed::{self, Seen};
 use crate::client::http::{BridgeError, FeedItem};
 use crate::client::refusal::{answer_of_leg, topology_of_register};
 use crate::effects::frame_delta::FrameIdentity;
-use crate::effects::response::{EventRequest, EventResponse, LegResidence, MountSeed, TransitionRejection};
+use crate::effects::response::{EventRequest, EventResponse, LegResidence, MountSeed, PageSight, TransitionRejection};
 use orbital_core_base::dispatch_mode::DispatchMode;
 use crate::kernel::scheduler::clock::{DeadlineId, Deadlines};
 use crate::kernel::scheduler::pick::RunQueue;
@@ -130,8 +130,12 @@ pub enum ClientIn {
         data: String,
     },
     /// Whether the page is away: its `[visible]` ticks pause (EXEC-TICK-4), and a stream left away past the away delay
-    /// is closed until the page is back.
-    Presence { away: bool },
+    /// is closed until the page is back. `leaving`: the page is going for good, so its host keeps no session for it.
+    Presence {
+        away: bool,
+        #[serde(default)]
+        leaving: bool,
+    },
     /// The page `mountKey` holds `traits`, opened at `route` when it has one: answered with [`ClientOut::Entered`], and the
     /// legs that release the traits that left are posted. Another key is a new mount.
     Enter {
@@ -682,11 +686,16 @@ struct FeedState {
     away: Option<DeadlineId>,
     /// Closed for being away; opened again when the page is back.
     paused: bool,
+    /// What the page is: a host that hears it is hidden keeps the session when the stream closes (EXEC-DIST-9). One that is
+    /// closing stays so, whatever its host still reports of it.
+    sight: PageSight,
+    /// What the host was last told, visible until told: an opened stream says that of itself.
+    told: PageSight,
 }
 
 impl Default for FeedState {
     fn default() -> Self {
-        Self { held: VecDeque::new(), wanted: false, joined: false, stream: Stream::Closed, seen: Seen::default(), reopen: None, refused_delay: FEED_REOPEN_MS, away: None, paused: false }
+        Self { held: VecDeque::new(), wanted: false, joined: false, stream: Stream::Closed, seen: Seen::default(), reopen: None, refused_delay: FEED_REOPEN_MS, away: None, paused: false, sight: PageSight::Visible, told: PageSight::Visible }
     }
 }
 
@@ -1761,10 +1770,13 @@ impl ClientPort {
                 let mut state = self.state.lock();
                 state.feed.stream = Stream::Open;
                 state.feed.refused_delay = FEED_REOPEN_MS;
+                state.feed.told = PageSight::Visible;
                 state.requests.heard();
+                drop(state);
+                self.tell_sight();
             }
             ClientIn::FeedClosed { refused } => self.feed_closed(refused, now_ms),
-            ClientIn::Presence { away } => self.presence(away, now_ms),
+            ClientIn::Presence { away, leaving } => self.presence(away, leaving, now_ms),
             ClientIn::FeedFrame { id, data } => {
                 self.state.lock().requests.heard();
                 self.feed_frame(input, id.as_deref(), &data);
@@ -2023,8 +2035,17 @@ impl ClientPort {
         }
     }
 
-    fn presence(&self, away: bool, now_ms: u64) {
+    fn presence(&self, away: bool, leaving: bool, now_ms: u64) {
         self.kernel.embedded.set_away(away);
+        {
+            let feed = &mut self.state.lock().feed;
+            feed.sight = match (leaving || feed.sight == PageSight::Closing, away) {
+                (true, _) => PageSight::Closing,
+                (false, true) => PageSight::Hidden,
+                (false, false) => PageSight::Visible,
+            };
+        }
+        self.tell_sight();
         let mut state = self.state.lock();
         if away {
             if state.feed.away.is_none() {
@@ -2199,6 +2220,9 @@ impl ClientPort {
                 (Some(error), Purpose::Release { traits }) => {
                     tracing::warn!(target: orbital_core_base::logging::ns::BRIDGE, orbital = %request.orbital, ?traits, %error, "a page's release leg failed");
                 }
+                (Some(error), Purpose::Sight) => {
+                    tracing::warn!(target: orbital_core_base::logging::ns::BRIDGE, orbital = %request.orbital, %error, "the host was not told what the page is");
+                }
                 (Some(error), _) => {
                     tracing::warn!(target: orbital_core_base::logging::ns::BRIDGE, orbital = %request.orbital, %error, "the host was not told of a lost request");
                 }
@@ -2236,7 +2260,7 @@ impl ClientPort {
                 }
             }
             (Err(e), Purpose::Reseed { .. }) => self.revival_failed(to, e),
-            (_, Purpose::Release { .. } | Purpose::Tell) => {}
+            (_, Purpose::Release { .. } | Purpose::Tell | Purpose::Sight) => {}
         }
         if unmounted {
             let refused = self.state.lock().revivals.get_mut(to).as_mut().map(|revival| std::mem::take(&mut revival.refused)).unwrap_or_default();
@@ -2547,12 +2571,15 @@ impl ClientPort {
         if from != LegResidence::Server {
             return;
         }
-        let mut state = self.state.lock();
-        match answer {
-            Ok(_) => state.feed.joined = true,
-            Err(BridgeError::SessionEnded(_)) => state.feed.joined = false,
-            Err(_) => {}
+        {
+            let mut state = self.state.lock();
+            match answer {
+                Ok(_) => state.feed.joined = true,
+                Err(BridgeError::SessionEnded(_)) => state.feed.joined = false,
+                Err(_) => {}
+            }
         }
+        self.tell_sight();
     }
 
     /// Ask for the stream when the page wants one, none is open, opening or waiting to reopen, and no first leg is on its way.
@@ -2582,6 +2609,31 @@ impl ClientPort {
         if let Some((input, _)) = due {
             self.out(ClientOut::failed(input, None, format!("kept store did not answer in {KEPT_WAIT_MS} ms; started with nothing kept from it")));
         }
+    }
+
+    /// Tell the host what the page is when that changed. Told as it happens: a hidden page may be stopped before its stream
+    /// closes. A visible page that closes under an open stream says nothing: its stream closing does.
+    fn tell_sight(&self) {
+        if !self.kernel.online() {
+            return;
+        }
+        let sight = {
+            let feed = &mut self.state.lock().feed;
+            if !feed.joined || feed.told == feed.sight || (feed.stream == Stream::Open && (feed.told, feed.sight) == (PageSight::Visible, PageSight::Closing)) {
+                return;
+            }
+            feed.told = feed.sight;
+            feed.sight
+        };
+        let embedded = &self.kernel.embedded;
+        let Some(orbital) = embedded.kernel().list_orbitals().into_iter().next() else { return };
+        let leg = EventRequest {
+            client_id: Some(embedded.client_id().to_string()),
+            locale: embedded.kernel().viewer_locale(),
+            sight: Some(sight),
+            ..Default::default()
+        };
+        self.send(self.request(orbital.name, Box::new(leg), None, Purpose::Sight));
     }
 
     /// The stream's deadlines that came by `now_ms`: close it for a page away too long, ask for it again after a drop.

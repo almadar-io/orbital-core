@@ -138,6 +138,10 @@ pub(super) fn guest_ask(options: Option<&Value>, viewer: Option<&str>) -> Result
     let Some(Value::Object(options)) = options else {
         return Ok(GuestAsk::Dispatch);
     };
+    // Its opener's session keeps a guest with no host of its own: what a page says of itself runs nothing here.
+    if options.get("sight").is_some_and(|sight| !matches!(sight, Value::Null)) {
+        return Ok(GuestAsk::Dispatch);
+    }
     let flag = |name: &str| flag_option(options.get(name), "program/dispatch", name, failure).map(|flag| flag.unwrap_or(false));
     let (request, end) = (flag("request")?, flag("end")?);
     let route = route_option(options.get("route"), "program/dispatch: a request's")?;

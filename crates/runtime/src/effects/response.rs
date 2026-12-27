@@ -269,6 +269,23 @@ pub struct EventRequest {
     /// The place this request has among those its client kernel made (EXEC-CONC-8); `None`: it runs as it arrives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<RequestPlace>,
+    /// Not a dispatch: what the client's page says of itself (EXEC-DIST-9). Nothing else a request that says it names runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sight: Option<PageSight>,
+}
+
+/// What a page says of itself: while it is hidden, a session whose live streams close is kept for the expiry its host
+/// declares (EXEC-DIST-9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum PageSight {
+    /// Out of sight, and coming back.
+    Hidden,
+    #[default]
+    Visible,
+    /// Going for good.
+    Closing,
 }
 
 /// A request's place in the order its client kernel made its requests.
@@ -303,9 +320,9 @@ fn frames_protocol_1(protocol: &u8) -> bool {
 }
 
 /// The option keys of a `program/dispatch` event request that become request fields as they are named.
-const DISPATCH_REQUEST_KEYS: [&str; 17] = [
+const DISPATCH_REQUEST_KEYS: [&str; 18] = [
     "event", "entityId", "targetTrait", "clientId", "locale", "delivery", "dispatchLog", "mount", "unmount", "route", "crumb", "entityByTrait",
-    "framesSince", "framesProtocol", "tick", "clientRef", "order",
+    "framesSince", "framesProtocol", "tick", "clientRef", "order", "sight",
 ];
 
 /// The option key carrying the traits a delegated leg carries: kept when it is not null, so an empty list stays.
@@ -352,9 +369,9 @@ impl EventRequest {
         if request.contains_key("route") {
             request.entry("mount".to_string()).or_insert_with(|| serde_json::Value::Array(Vec::new()));
         }
-        // A lifecycle request (a mount list, even empty; a route; an unmount; a frames ask) may name no event, as the
+        // A lifecycle request (a mount list, even empty; a route; an unmount; a frames ask; a page's sight) may name no event, as the
         // HTTP routes accept it (EXEC-SEED-7).
-        if ["mount", "route", "unmount", "framesSince"].iter().any(|key| request.contains_key(*key)) {
+        if ["mount", "route", "unmount", "framesSince", "sight"].iter().any(|key| request.contains_key(*key)) {
             request.entry("event".to_string()).or_insert_with(|| serde_json::Value::String(String::new()));
         }
         if option("viewer").is_some_and(|v| !v.is_null()) {

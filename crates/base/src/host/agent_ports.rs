@@ -564,6 +564,7 @@ fn request_option_error(key: &str, value: &Value) -> Option<String> {
         "mount" => list_of_records(value, &["trait", "event"], &[]),
         "delivery" | "dispatchLog" | "viewer" | "entityByTrait" | "order" => matches!(value, Value::Object(_) | Value::Null),
         "framesSince" | "framesProtocol" => value.is_null() || value.as_int().is_some_and(|n| n >= 0),
+        "sight" => value.is_null() || value.as_str().is_some_and(|sight| ["hidden", "visible", "closing"].contains(&sight)),
         "tick" | "crumb" => value.is_null() || value.as_str().is_some(),
         "unmount" => value.is_null() || value.as_list().is_some_and(|items| items.iter().all(|item| item.as_str().is_some())),
         _ => return Some(format!("program/dispatch: unsupported option \"{key}\"")),
@@ -672,8 +673,9 @@ pub fn plan_dispatch(
             request.insert("targetTrait".into(), Value::string(caller_trait.to_string()));
             request.insert("event".into(), Value::String(address.clone()));
             address = format!("{orbital}.{caller_trait}.{address}").into();
-        } else if !(request.contains_key("orbital") && (request.contains_key("event") || request.contains_key("route"))) {
-            // A route alone is a mount of the route's seeds (EXEC-SEED-7), as `EventRequest::from_dispatch` reads it.
+        } else if !(request.contains_key("orbital") && ["event", "route", "sight"].iter().any(|key| request.contains_key(*key))) {
+            // A route alone is a mount of the route's seeds (EXEC-SEED-7), and what a page says of itself is no event
+            // (EXEC-DIST-9), as `EventRequest::from_dispatch` reads them.
             return failed("program/dispatch: an event request names its orbital and event".to_string());
         }
         let text = |key: &str| request.get(key).and_then(Value::as_str).unwrap_or_default();
@@ -1401,6 +1403,7 @@ mod tests {
             (request(serde_json::json!({ "delivery": "x" })), "option \"delivery\" has the wrong shape"),
             (request(serde_json::json!({ "dispatchLog": 1 })), "option \"dispatchLog\" has the wrong shape"),
             (request(serde_json::json!({ "viewer": "u1" })), "option \"viewer\" has the wrong shape"),
+            (request(serde_json::json!({ "sight": "gone" })), "option \"sight\" has the wrong shape"),
             (request(serde_json::json!({ "framesSince": "3" })), "option \"framesSince\" has the wrong shape"),
             (request(serde_json::json!({ "framesSince": -1 })), "option \"framesSince\" has the wrong shape"),
             (request(serde_json::json!({ "entityByTrait": [] })), "option \"entityByTrait\" has the wrong shape"),

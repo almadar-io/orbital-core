@@ -4,7 +4,7 @@
 
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
-use orbital_core_runtime::effects::response::{EventRequest, EventResponse};
+use orbital_core_runtime::effects::response::{EventRequest, EventResponse, PageSight, RequestPlace};
 use orbital_core_runtime::resumable::{IoAnswer, IoReply};
 use orbital_core_base::schema::types::OrbitalSchema;
 use serde_json::json;
@@ -169,6 +169,258 @@ fn edge_a_session_whose_stream_opened_and_dropped_keeps_the_stream_rule_not_the_
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     server.close_session_stream(stream);
     assert!(!server.kernel().frame_sessions().contains(&"tab-a".to_string()), "freed when its stream dropped, an hour early");
+}
+
+/// The page of `client` says what it is.
+fn page_says(server: &EmbeddedServer, client: &str, sight: PageSight) {
+    let said = EventRequest { client_id: Some(client.to_string()), sight: Some(sight), ..Default::default() };
+    assert!(done(server.start("Main", said).unwrap()).success);
+}
+
+/// `request` as the client kernel `by` numbers it.
+fn numbered(request: EventRequest, by: &str, number: u64) -> EventRequest {
+    EventRequest { order: Some(RequestPlace { by: by.to_string(), number, floor: 1 }), ..request }
+}
+
+fn says(client: &str, sight: PageSight) -> EventRequest {
+    EventRequest { client_id: Some(client.to_string()), sight: Some(sight), ..Default::default() }
+}
+
+fn held(server: &EmbeddedServer, client: &str) -> bool {
+    server.kernel().frame_sessions().contains(&client.to_string())
+}
+
+const LONG_EXPIRY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+#[test]
+fn exec_dist_9_a_page_out_of_sight_keeps_its_session_when_its_stream_closes() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    server.kernel().set_unconnected_session_expiry(Some(LONG_EXPIRY));
+    let stream = server.open_session_stream("tab-a");
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    page_says(&server, "tab-a", PageSight::Hidden);
+    server.close_session_stream(stream);
+    assert!(held(&server, "tab-a"), "the page said it is out of sight");
+    let back = server.open_session_stream("tab-a");
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("app"));
+    server.close_session_stream(back);
+    assert!(!held(&server, "tab-a"), "a stream opened since: the next drop with no word is a closed tab");
+}
+
+#[test]
+fn exec_dist_9_a_page_out_of_sight_longer_than_the_expiry_loses_its_session() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
+    let stream = server.open_session_stream("tab-a");
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    past_the_expiry(&server);
+    page_says(&server, "tab-a", PageSight::Hidden);
+    server.close_session_stream(stream);
+    assert!(held(&server, "tab-a"), "its quiet time starts when its stream closes");
+    assert!(server.next_wake_in_ms(0).is_some(), "the clock wakes to end it");
+    past_the_expiry(&server);
+    assert!(!held(&server, "tab-a"));
+}
+
+#[test]
+fn exec_dist_9_a_tab_closed_while_out_of_sight_ends_its_session_at_once() {
+    for closed_first in [false, true] {
+        let server = EmbeddedServer::new(schema()).unwrap();
+        mount_session(&server, "Main", "tab-a");
+        server.kernel().set_unconnected_session_expiry(Some(LONG_EXPIRY));
+        let stream = server.open_session_stream("tab-a");
+        done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+        page_says(&server, "tab-a", PageSight::Hidden);
+        if closed_first {
+            server.close_session_stream(stream);
+            page_says(&server, "tab-a", PageSight::Closing);
+        } else {
+            page_says(&server, "tab-a", PageSight::Closing);
+            server.close_session_stream(stream);
+        }
+        assert!(!held(&server, "tab-a"), "stream closed first: {closed_first}");
+    }
+}
+
+#[test]
+fn edge_a_host_with_no_expiry_keeps_no_page_out_of_sight() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    let stream = server.open_session_stream("tab-a");
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    page_says(&server, "tab-a", PageSight::Hidden);
+    server.close_session_stream(stream);
+    assert!(!held(&server, "tab-a"));
+}
+
+#[test]
+fn exec_dist_9_a_page_reloaded_while_out_of_sight_keeps_its_session_and_is_a_new_page() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    server.kernel().set_unconnected_session_expiry(Some(LONG_EXPIRY));
+    let stream = server.open_session_stream("tab-a");
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    page_says(&server, "tab-a", PageSight::Hidden);
+    server.close_session_stream(stream);
+    // The reload, the old page's last word lost.
+    mount_session(&server, "Main", "tab-a");
+    let next = server.open_session_stream("tab-a");
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("app"));
+    server.close_session_stream(next);
+    assert!(!held(&server, "tab-a"), "the new page never said it is out of sight");
+}
+
+#[test]
+fn exec_dist_9_a_page_closed_out_of_sight_with_its_last_word_lost_ends_after_the_hosts_expiry() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    server.kernel().set_unconnected_session_expiry(Some(std::time::Duration::from_secs(600)));
+    let stream = server.open_session_stream("tab-a");
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    page_says(&server, "tab-a", PageSight::Hidden);
+    server.close_session_stream(stream);
+    assert!(held(&server, "tab-a"));
+    let wake = server.kernel().next_wake_in_ms(server.kernel().monotonic_ms());
+    assert!(matches!(wake, Some(ms) if ms > 590_000 && ms <= 600_000), "the clock wakes ten minutes after the drop: {wake:?}");
+    std::thread::sleep(SHORT_EXPIRY * 2);
+    // The same quiet time read against a shorter expiry, so the test need not wait ten minutes.
+    server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
+    server.tick_pass(1000);
+    assert!(!held(&server, "tab-a"));
+}
+
+#[test]
+fn exec_dist_9_a_page_out_of_sight_keeps_its_session_while_the_server_works_for_it() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
+    let stream = server.open_session_stream("tab-a");
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-a", None)).unwrap() else {
+        panic!("the unkeyed call parks its dispatch");
+    };
+    // The page says so while the server still answers it: the word waits for no turn.
+    page_says(&server, "tab-a", PageSight::Hidden);
+    server.close_session_stream(stream);
+    past_the_expiry(&server);
+    assert!(held(&server, "tab-a"), "work of its own keeps it past the expiry");
+    let replies = requests
+        .into_iter()
+        .map(|p| IoReply { id: p.id, answer: IoAnswer::Service(Ok(orbital_core_base::value::Value::Null)) })
+        .collect();
+    done(server.resume(flight, replies).unwrap());
+    assert!(held(&server, "tab-a"), "its quiet time starts when the work ends");
+    past_the_expiry(&server);
+    assert!(!held(&server, "tab-a"));
+}
+
+/// A hidden page's stream closed; the server has a session of it with one value set.
+fn hidden_page(by: &str) -> EmbeddedServer {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    server.kernel().set_unconnected_session_expiry(Some(LONG_EXPIRY));
+    done(server.start("Main", numbered(mount("tab-a", None), by, 1)).unwrap());
+    let stream = server.open_session_stream("tab-a");
+    done(server.start("Main", numbered(request("SET", "tab-a", Some("app")), by, 2)).unwrap());
+    done(server.start("Main", numbered(says("tab-a", PageSight::Hidden), by, 3)).unwrap());
+    server.close_session_stream(stream);
+    assert!(held(&server, "tab-a"));
+    server
+}
+
+#[test]
+fn exec_dist_9_a_mount_a_hidden_page_makes_itself_keeps_its_word() {
+    let server = hidden_page("page-1");
+    done(server.start("Main", numbered(mount("tab-a", None), "page-1", 4)).unwrap());
+    assert!(held(&server, "tab-a"));
+    done(server.start("Main", numbered(says("tab-a", PageSight::Closing), "page-1", 5)).unwrap());
+    assert!(!held(&server, "tab-a"), "the page that was hidden is closed: nothing is left to wait for");
+}
+
+#[test]
+fn control_a_mount_of_another_page_over_a_hidden_one_waits_for_its_own_stream() {
+    let server = hidden_page("page-1");
+    done(server.start("Main", numbered(mount("tab-a", None), "page-2", 1)).unwrap());
+    done(server.start("Main", numbered(says("tab-a", PageSight::Closing), "page-1", 4)).unwrap());
+    assert!(held(&server, "tab-a"), "the page before it closing does not end the new one's session");
+    let next = server.open_session_stream("tab-a");
+    server.close_session_stream(next);
+    assert!(!held(&server, "tab-a"), "the new page never said it is hidden");
+}
+
+#[test]
+fn exec_dist_9_a_page_back_before_its_stream_opens_again_keeps_its_session() {
+    let server = hidden_page("page-1");
+    done(server.start("Main", numbered(says("tab-a", PageSight::Visible), "page-1", 4)).unwrap());
+    assert!(held(&server, "tab-a"), "it is about to open its stream");
+    let back = server.open_session_stream("tab-a");
+    assert_eq!(name_in(&done(server.start("Main", numbered(request("LOOK", "tab-a", None), "page-1", 5)).unwrap())), json!("app"));
+    server.close_session_stream(back);
+    assert!(!held(&server, "tab-a"));
+}
+
+/// The page hid and came back while its stream stayed open: a tab that dies then is a closed tab.
+#[test]
+fn exec_dist_9_a_page_back_in_sight_with_its_stream_open_is_no_longer_hidden() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    server.kernel().set_unconnected_session_expiry(Some(LONG_EXPIRY));
+    let stream = server.open_session_stream("tab-a");
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    page_says(&server, "tab-a", PageSight::Hidden);
+    page_says(&server, "tab-a", PageSight::Visible);
+    server.close_session_stream(stream);
+    assert!(!held(&server, "tab-a"));
+}
+
+#[test]
+fn edge_a_word_that_arrives_after_a_later_one_says_nothing() {
+    let server = hidden_page("page-1");
+    done(server.start("Main", numbered(says("tab-a", PageSight::Closing), "page-1", 6)).unwrap());
+    assert!(!held(&server, "tab-a"));
+    let server = hidden_page("page-1");
+    let back = server.open_session_stream("tab-a");
+    done(server.start("Main", numbered(says("tab-a", PageSight::Visible), "page-1", 5)).unwrap());
+    done(server.start("Main", numbered(says("tab-a", PageSight::Hidden), "page-1", 4)).unwrap());
+    server.close_session_stream(back);
+    assert!(!held(&server, "tab-a"), "the page came back after it said it hid");
+}
+
+/// A request the closing page gave up before it left it never arrives: the word that follows is not kept waiting for it,
+/// and is itself no gap for the next.
+#[test]
+fn exec_dist_9_a_pages_word_waits_for_no_request_made_before_it() {
+    let server = hidden_page("page-1");
+    done(server.start("Main", numbered(says("tab-a", PageSight::Closing), "page-1", 5)).unwrap());
+    assert!(!held(&server, "tab-a"), "number 4 never came");
+
+    let server = hidden_page("page-1");
+    done(server.start("Main", numbered(says("tab-a", PageSight::Visible), "page-1", 4)).unwrap());
+    assert_eq!(name_in(&done(server.start("Main", numbered(request("LOOK", "tab-a", None), "page-1", 5)).unwrap())), json!("app"));
+}
+
+/// The word of the page before a reload may arrive long after the new page mounted.
+#[test]
+fn edge_a_late_word_of_the_page_before_says_nothing_of_the_new_one() {
+    let server = hidden_page("page-1");
+    done(server.start("Main", numbered(mount("tab-a", None), "page-2", 1)).unwrap());
+    let stream = server.open_session_stream("tab-a");
+    done(server.start("Main", numbered(says("tab-a", PageSight::Hidden), "page-2", 2)).unwrap());
+    done(server.start("Main", numbered(says("tab-a", PageSight::Closing), "page-1", 9)).unwrap());
+    server.close_session_stream(stream);
+    assert!(held(&server, "tab-a"), "the new page is hidden, whatever the old one says");
+    done(server.start("Main", numbered(says("tab-a", PageSight::Closing), "page-2", 3)).unwrap());
+    assert!(!held(&server, "tab-a"), "control: its own word still counts");
+}
+
+#[test]
+fn edge_a_pages_word_sets_up_no_session_and_revives_none() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    server.kernel().set_unconnected_session_expiry(Some(LONG_EXPIRY));
+    page_says(&server, "nobody", PageSight::Hidden);
+    let refused = server.start("Main", request("LOOK", "nobody", None)).expect_err("no mount set it up");
+    assert!(refused.code == "SESSION_ENDED", "{refused}");
 }
 
 #[test]

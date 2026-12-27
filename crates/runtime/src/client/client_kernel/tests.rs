@@ -1,4 +1,5 @@
 use orbital_core_base::json_value::{from_json_str, from_json_value};
+use crate::effects::response::PageSight;
 use super::*;
 use crate::support::client::{Client, Settled};
 use crate::entity_source::EntitySource;
@@ -1772,20 +1773,133 @@ fn a_page_away_past_the_delay_closes_the_stream_and_reopens_it_when_back() {
     let port = registered_port();
     port.post(ClientIn::Views { frames: true, feed: true });
     port.post(ClientIn::FeedOpened);
-    port.post(ClientIn::Presence { away: true });
+    port.post(ClientIn::Presence { away: true, leaving: false });
     port.run(0);
     taken(&port);
-    port.post(ClientIn::Presence { away: false });
-    port.post(ClientIn::Presence { away: true });
+    port.post(ClientIn::Presence { away: false, leaving: false });
+    port.post(ClientIn::Presence { away: true, leaving: false });
     port.run(30_000);
     assert_eq!(next_wake(&taken(&port)), Some(Some(60_000)), "control: coming back restarts the away delay");
     port.run(89_999);
     assert!(!taken(&port).iter().any(|out| matches!(out, ClientOut::CloseFeed)), "edge: one millisecond early");
     port.run(90_000);
     assert!(taken(&port).iter().any(|out| matches!(out, ClientOut::CloseFeed)));
-    port.post(ClientIn::Presence { away: false });
+    port.post(ClientIn::Presence { away: false, leaving: false });
     port.run(95_000);
     assert_eq!(opens(&taken(&port)), vec![None]);
+}
+
+/// What `port` told its host of the page since the last read.
+fn sights(port: &ClientPort) -> Vec<PageSight> {
+    taken(port).into_iter().filter_map(|out| if let ClientOut::Post { leg, .. } = out { leg.sight } else { None }).collect()
+}
+
+fn streaming_port() -> ClientPort {
+    let port = joined_port();
+    port.post(ClientIn::Views { frames: true, feed: true });
+    port.post(ClientIn::FeedOpened);
+    port.run(0);
+    taken(&port);
+    port
+}
+
+/// EXEC-DIST-9: the host hears it as it happens, once, and again only when it changes.
+#[test]
+fn a_page_going_out_of_sight_says_so_at_once_and_says_when_it_is_back() {
+    let port = streaming_port();
+    port.post(ClientIn::Presence { away: true, leaving: false });
+    port.post(ClientIn::Presence { away: true, leaving: false });
+    port.run(10);
+    assert_eq!(sights(&port), vec![PageSight::Hidden]);
+    port.post(ClientIn::Presence { away: false, leaving: false });
+    port.run(20);
+    assert_eq!(sights(&port), vec![PageSight::Visible]);
+}
+
+/// A browser reports a closed page hidden after it reported it leaving.
+#[test]
+fn a_visible_page_that_closes_never_says_it_is_out_of_sight() {
+    let port = streaming_port();
+    port.post(ClientIn::Presence { away: true, leaving: true });
+    port.post(ClientIn::Presence { away: true, leaving: false });
+    port.run(10);
+    assert_eq!(sights(&port), Vec::<PageSight>::new());
+}
+
+#[test]
+fn a_page_closed_long_after_it_went_out_of_sight_says_it_is_gone() {
+    let port = streaming_port();
+    port.post(ClientIn::Presence { away: true, leaving: false });
+    port.run(10);
+    port.run(60_010);
+    taken(&port);
+    port.post(ClientIn::Presence { away: true, leaving: true });
+    port.run(70_000);
+    assert_eq!(sights(&port), vec![PageSight::Closing]);
+}
+
+/// Its host still counts it hidden until the stream it asked for is open: with none open, no drop tells of the close.
+#[test]
+fn a_page_that_came_back_and_closes_before_its_stream_is_open_says_it_is_gone() {
+    let port = streaming_port();
+    port.post(ClientIn::Presence { away: true, leaving: false });
+    port.run(10);
+    port.run(60_010);
+    port.post(ClientIn::Presence { away: false, leaving: false });
+    port.run(60_020);
+    taken(&port);
+    port.post(ClientIn::Presence { away: true, leaving: true });
+    port.run(60_030);
+    assert_eq!(sights(&port), vec![PageSight::Closing]);
+}
+
+#[test]
+fn a_page_closed_while_out_of_sight_takes_its_word_back() {
+    let port = streaming_port();
+    port.post(ClientIn::Presence { away: true, leaving: false });
+    port.run(10);
+    taken(&port);
+    port.post(ClientIn::Presence { away: true, leaving: true });
+    port.run(20);
+    assert_eq!(sights(&port), vec![PageSight::Closing]);
+}
+
+#[test]
+fn a_page_back_after_its_stream_closed_says_so_and_opens_it() {
+    let port = streaming_port();
+    port.post(ClientIn::Presence { away: true, leaving: false });
+    port.run(10);
+    taken(&port);
+    port.run(60_010);
+    assert!(taken(&port).iter().any(|out| matches!(out, ClientOut::CloseFeed)));
+    port.post(ClientIn::Presence { away: false, leaving: false });
+    port.run(70_000);
+    let outs = taken(&port);
+    assert_eq!(opens(&outs), vec![None]);
+    let said: Vec<_> = outs.iter().filter_map(|out| if let ClientOut::Post { leg, .. } = out { leg.sight } else { None }).collect();
+    assert_eq!(said, vec![PageSight::Visible]);
+}
+
+/// A stream that opens takes the word back at the host, so a page still out of sight says it again.
+#[test]
+fn a_stream_opened_again_out_of_sight_is_followed_by_the_word() {
+    let port = streaming_port();
+    port.post(ClientIn::Presence { away: true, leaving: false });
+    port.run(10);
+    taken(&port);
+    port.post(ClientIn::FeedClosed { refused: false });
+    port.run(2_000);
+    port.post(ClientIn::FeedOpened);
+    port.run(2_010);
+    assert_eq!(sights(&port), vec![PageSight::Hidden]);
+}
+
+#[test]
+fn control_a_client_whose_host_has_no_session_yet_says_nothing() {
+    let port = registered_port();
+    port.post(ClientIn::Presence { away: true, leaving: false });
+    port.run(10);
+    assert_eq!(sights(&port), Vec::<PageSight>::new());
 }
 
 /// P-058 W12: the host's background and foreground are inputs, ordered with the rest: a paused clock names no wake for its
@@ -1827,7 +1941,7 @@ fn ticking_port(tick: &str) -> ClientPort {
 #[test]
 fn away_pauses_a_visible_tick() {
     let port = ticking_port(VISIBLE_TICK);
-    port.post(ClientIn::Presence { away: true });
+    port.post(ClientIn::Presence { away: true, leaving: false });
     port.run(10);
     assert_eq!(next_wake(&taken(&port)), Some(Some(60_000)));
     assert_eq!(port.kernel().embedded.next_wake_in_ms(10), None);
@@ -1836,10 +1950,10 @@ fn away_pauses_a_visible_tick() {
 #[test]
 fn back_resumes_it() {
     let port = ticking_port(VISIBLE_TICK);
-    port.post(ClientIn::Presence { away: true });
+    port.post(ClientIn::Presence { away: true, leaving: false });
     port.run(10);
     taken(&port);
-    port.post(ClientIn::Presence { away: false });
+    port.post(ClientIn::Presence { away: false, leaving: false });
     port.run(20);
     assert!(next_wake(&taken(&port)).flatten().is_some_and(|wait| wait <= 1_000));
 }
@@ -1847,7 +1961,7 @@ fn back_resumes_it() {
 #[test]
 fn control_away_leaves_an_untagged_tick_running() {
     let port = ticking_port(QUIET_TICK);
-    port.post(ClientIn::Presence { away: true });
+    port.post(ClientIn::Presence { away: true, leaving: false });
     port.run(10);
     assert_eq!(port.kernel().embedded.next_wake_in_ms(10), Some(990));
 }
@@ -2541,10 +2655,10 @@ fn control_an_interval_tick_waits_for_no_picture() {
 fn control_a_hidden_pages_visible_frame_tick_waits_for_no_picture() {
     let port = drawn_port(&["draw"], true);
     taken(&port);
-    port.post(ClientIn::Presence { away: true });
+    port.post(ClientIn::Presence { away: true, leaving: false });
     port.run(10);
     assert!(!named_wakes(&taken(&port)).last().unwrap().1, "a hidden page asks for no picture");
-    port.post(ClientIn::Presence { away: false });
+    port.post(ClientIn::Presence { away: false, leaving: false });
     port.run(20);
     assert!(named_wakes(&taken(&port)).last().unwrap().1, "back on screen it asks again");
 }
@@ -5431,4 +5545,85 @@ fn dropping_a_port_with_a_parked_fold_frees_its_kernel() {
     release.send(()).unwrap();
     freed.recv_timeout(PARK_LIMIT).expect("the kernel drops its host");
     assert!(kernel.upgrade().is_none());
+}
+
+/// A page whose `Header` runs in the browser and only passes `OPENED` on, no arm of its own, and whose server-run `Panel`
+/// hears it as `SHOW`; `Note`, a browser trait, hears it too.
+fn passing_on_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Header", "linkedEntity": "Item", "dispatch": "client",
+                "emits": [{ "event": "OPENED", "scope": "external", "payloadSchema": [{ "name": "channel", "type": "string" }] }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] }
+            }, {
+                "name": "Panel", "linkedEntity": "Item",
+                "listens": [{ "event": "OPENED", "triggers": "SHOW", "source": { "kind": "trait", "trait": "Header" } }],
+                "stateMachine": {
+                    "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }],
+                    "transitions": [{ "from": "closed", "to": "open", "event": "SHOW", "effects": [["call-service", "svc", "read", {}]] }]
+                }
+            }, {
+                "name": "Note", "linkedEntity": "Item", "dispatch": "client",
+                "listens": [{ "event": "OPENED", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Header" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "told" }], "transitions": [{ "from": "idle", "to": "told", "event": "HEARD" }] }
+            }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Header" }, { "ref": "Panel" }, { "ref": "Note" }] }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// What `press` on that page posts for `Panel`, each as its event and payload, and the state `Note` ends in.
+fn posted_to_the_panel(press: ClientIn) -> (Vec<(String, serde_json::Value)>, String) {
+    posted_in(passing_on_schema(), press)
+}
+
+fn posted_in(program: OrbitalSchema, press: ClientIn) -> (Vec<(String, serde_json::Value)>, String) {
+    let port = ClientPort::new(program, "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    taken(&port);
+    port.post(press);
+    port.run(0);
+    let posted = taken(&port)
+        .into_iter()
+        .filter_map(|out| if let ClientOut::Post { leg, .. } = out { Some(leg) } else { None })
+        .filter(|leg| leg.target_trait.as_deref() == Some("Panel"))
+        .map(|leg| (leg.event.clone(), serde_json::json!({ "channel": serde_json::to_value(&leg.payload).unwrap()["channel"] })))
+        .collect();
+    (posted, port.kernel().snapshot_trait("Note", None).state)
+}
+
+fn opened() -> Value {
+    from_json_value(&serde_json::json!({ "channel": "c1" })).unwrap()
+}
+
+/// EXEC-DIST-8: a press whose trait only passes the event on reaches a listener the server runs, as one a step emitted does.
+#[test]
+fn a_press_its_trait_only_passes_on_reaches_a_server_run_listener() {
+    let press = ClientIn::Dispatch { trait_name: "Header".into(), entity_id: None, event: "OPENED".into(), payload: Some(opened()) };
+    assert_eq!(posted_to_the_panel(press), (vec![("SHOW".to_string(), serde_json::json!({ "channel": "c1" }))], "told".to_string()));
+}
+
+#[test]
+fn an_event_raised_on_the_page_reaches_a_server_run_listener() {
+    let source = BusEventSource { r#trait: Some("Header".into()), ..Default::default() };
+    let press = ClientIn::Emit { event: "OPENED".into(), payload: Some(opened()), source: Some(source) };
+    assert_eq!(posted_to_the_panel(press), (vec![("SHOW".to_string(), serde_json::json!({ "channel": "c1" }))], "told".to_string()));
+}
+
+/// Control: a press whose own arm a guard refuses is no event of its trait: nobody is told.
+#[test]
+fn control_a_press_its_traits_guard_refuses_reaches_no_server_run_listener() {
+    let mut program = serde_json::to_value(passing_on_schema()).unwrap();
+    program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap().push(serde_json::json!({
+        "from": "idle", "to": "idle", "event": "OPENED", "guard": ["=", "@payload.channel", "another"]
+    }));
+    let press = || ClientIn::Dispatch { trait_name: "Header".into(), entity_id: None, event: "OPENED".into(), payload: Some(opened()) };
+    assert_eq!(posted_in(from_json_value(&program).unwrap(), press()).0, []);
+    program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][1]["guard"] = serde_json::json!(["=", "@payload.channel", "c1"]);
+    assert_eq!(posted_in(from_json_value(&program).unwrap(), press()).0.len(), 1, "one its arm takes is handed on once");
 }

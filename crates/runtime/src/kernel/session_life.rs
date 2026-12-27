@@ -6,7 +6,7 @@
 use super::request::{Opened, RequestCaller, RequestDoor, RequestFailure};
 use super::request_order::{NotKept, SessionOrders, Taken};
 use super::*;
-use crate::effects::response::RequestPlace;
+use crate::effects::response::{EventResponse, PageSight, RequestPlace};
 use orbital_core_base::sync::Mutex;
 
 /// Whether a host still has work in flight for a session: a keyed completion or an open stream of its own. An open
@@ -52,6 +52,12 @@ struct Life {
     streams: usize,
     opened: bool,
     dropped: bool,
+    /// Its page said it is out of sight, and no stream opened since: a dropped stream is then not a closed tab.
+    away: bool,
+    /// The client kernel whose page this is: the last numbered mount's. The page before it has no word any more.
+    page: Option<String>,
+    /// The number of the request in which that page last said what it is: a word made before it says nothing.
+    said: Option<u64>,
     active: usize,
     idle_since_ms: i64,
     admitted: bool,
@@ -99,15 +105,63 @@ impl Life {
         }
     }
 
-    /// No stream was opened, and no request runs or is being opened: the declared expiry is counted on it.
-    fn unconnected(&self) -> bool {
-        !self.opened && !self.dropped && self.active == 0 && !self.opening()
+    /// Its streams have all dropped and no page is out of sight that would open one again: the tab is gone.
+    fn gone(&self) -> bool {
+        self.dropped && !self.away
     }
 
-    /// The lifetime is over: no request holds it, and its streams have all dropped or it never opened one and has been
-    /// idle for as long as `bounds` allow.
+    /// No stream is open, none was yet or its page is out of sight, and no request runs or is being opened: the declared
+    /// expiry is counted on it.
+    fn unconnected(&self) -> bool {
+        (if self.dropped { self.away } else { !self.opened }) && self.active == 0 && !self.opening()
+    }
+
+    /// Take the word of its page. One that is back while its streams are down is about to open one: the session waits for it
+    /// as for a hidden one.
+    fn hears(&mut self, sight: PageSight, place: Option<&RequestPlace>) -> bool {
+        if let Some(place) = place {
+            if self.page.as_ref().is_some_and(|page| *page != place.by) || self.said.is_some_and(|number| number >= place.number) {
+                return false;
+            }
+            self.page.get_or_insert_with(|| place.by.clone());
+            self.said = Some(place.number);
+        }
+        let away = match sight {
+            PageSight::Hidden => true,
+            PageSight::Visible => self.away && self.dropped,
+            PageSight::Closing => false,
+        };
+        std::mem::replace(&mut self.away, away) != away
+    }
+
+    /// A mount numbered by `by` arrived: another client kernel than the last one's is a new page.
+    fn mounted_by(&mut self, by: &str) {
+        if self.page.as_deref() != Some(by) {
+            self.page = Some(by.to_string());
+            self.said = None;
+        }
+    }
+
+    /// Whether a mount opens a page of its own over streams that dropped, those of the page before it. A hidden page whose
+    /// stream closed may mount too: it said so, and no other client kernel mounted since.
+    fn is_new_page(&self) -> bool {
+        self.dropped && !(self.away && self.said.is_some())
+    }
+
+    /// Whether nothing but work it owes keeps it: its tab closed, or its stream dropped on a host that keeps no page.
+    fn ends_at_once(&self, bounds: IdleBounds) -> bool {
+        self.gone() || (self.dropped && bounds.unconnected.is_none())
+    }
+
+    /// It was unconnected for as long as `bounds` allow.
+    fn lapsed(&self, bounds: IdleBounds, now: i64) -> bool {
+        self.unconnected() && self.may_idle(bounds).is_some_and(|expiry| now.saturating_sub(self.idle_since_ms) >= expiry)
+    }
+
+    /// The lifetime is over: no request holds it, and its tab is gone or it is unconnected and has been idle for as long
+    /// as `bounds` allow.
     fn over(&self, bounds: IdleBounds, now: i64) -> bool {
-        (self.dropped && self.active == 0 && !self.opening()) || (self.unconnected() && self.may_idle(bounds).is_some_and(|expiry| now.saturating_sub(self.idle_since_ms) >= expiry))
+        (self.ends_at_once(bounds) && self.active == 0 && !self.opening()) || self.lapsed(bounds, now)
     }
 
     /// The numbered requests an end leaves unopened.
@@ -597,9 +651,36 @@ impl SessionLives {
         self.left_waiting.lock().remove(row).is_some()
     }
 
-    /// Whether every live stream `session` opened has dropped: its tab is gone.
-    pub(super) fn streams_dropped(&self, session: &str) -> bool {
-        self.lives.lock().get(session).is_some_and(|life| life.dropped)
+    /// Whether only what `session` already holds still keeps it: its tab is gone, its host keeps no page, or its expiry
+    /// passed. It is owed nothing new.
+    pub(super) fn waits_to_end(&self, session: &str) -> bool {
+        let bounds = self.idle_bounds();
+        let now = orbital_core_base::time_util::now_millis();
+        self.lives.lock().get(session).is_some_and(|life| life.ends_at_once(bounds) || life.lapsed(bounds, now))
+    }
+
+    /// `session`'s page says what it is (EXEC-DIST-9). It sets no session up and revives none.
+    fn page_says(&self, session: &str, sight: PageSight, place: Option<&RequestPlace>) {
+        let bounds = self.idle_bounds();
+        {
+            let mut lives = self.lives.lock();
+            let Some(life) = lives.get_mut(session) else { return };
+            if !life.hears(sight, place) {
+                return;
+            }
+            life.seq += 1;
+            self.mirror_end(session, life, bounds);
+        }
+        self.may_be_quiet(session);
+        self.expiry_moved();
+    }
+
+    /// Whether the last hold on `session`'s work ends it, beside the fact it mirrors and under the same lock: whoever lets
+    /// that hold go reads it.
+    fn mirror_end(&self, session: &str, life: &Life, bounds: IdleBounds) {
+        if let Some(kernel) = self.kernel() {
+            kernel.session_wants_end(session, life.ends_at_once(bounds));
+        }
     }
 
     /// Work `session` was owed ended, or its own process came to rest: a session whose lifetime is over and that is
@@ -809,6 +890,7 @@ impl SessionLives {
     /// ended one, answering the traits whose state it held when it ended. Any other request is `Err` for an ended
     /// session and for one this kernel never set up (G-CROSS-706), and makes nothing for it.
     fn admit(&self, client: &str, mounting: bool) -> Result<std::collections::BTreeSet<String>, SessionEnded> {
+        let bounds = self.idle_bounds();
         let mut lives = self.lives.lock();
         if self.scratch_dropped(client) || (!mounting && self.end_asked(client)) {
             return Err(SessionEnded::ended(client));
@@ -836,20 +918,21 @@ impl SessionLives {
         life.admitted = true;
         life.active += 1;
         life.seq += 1;
-        // The streams that dropped were those of the page before: the page this mount opens has still to open its own.
-        let new_page = mounting && life.dropped;
+        // The streams that dropped were those of the page before: the page this mount opens has still to open its own, and
+        // has not said it is out of sight.
+        let new_page = mounting && life.is_new_page();
         if new_page {
             life.dropped = false;
             life.opened = false;
+            life.away = false;
         }
         // Under the lock its end reads, so an end running beside this request cannot take the mailbox this one begins.
         if set_up {
-            let dropped = life.dropped;
             if let Some(kernel) = self.kernel() {
-                kernel.session_mailbox_begins(client, dropped);
+                kernel.session_mailbox_begins(client, life.ends_at_once(bounds));
             }
-        } else if let Some(kernel) = self.kernel().filter(|_| new_page) {
-            kernel.session_wants_end(client, false);
+        } else if new_page {
+            self.mirror_end(client, life, bounds);
         }
         drop(lives);
         Ok(restored)
@@ -864,19 +947,19 @@ pub struct SessionStream {
 
 impl Drop for SessionStream {
     fn drop(&mut self) {
+        let bounds = self.lives.idle_bounds();
         {
             let mut lives = self.lives.lives.lock();
             if let Some(life) = lives.get_mut(&self.session) {
                 life.streams = life.streams.saturating_sub(1);
                 life.dropped = life.streams == 0;
-                // Beside the fact it mirrors, under the same lock: whoever lets the session's last hold go reads it.
-                if let Some(kernel) = self.lives.kernel() {
-                    kernel.session_wants_end(&self.session, life.dropped);
-                }
+                life.idle_since_ms = orbital_core_base::time_util::now_millis();
+                self.lives.mirror_end(&self.session, life, bounds);
             }
         }
         // Set, then read: a hold let go before the mark did not look.
         self.lives.may_be_quiet(&self.session);
+        self.lives.expiry_moved();
     }
 }
 
@@ -959,6 +1042,7 @@ impl RuntimeKernel {
         life.streams += 1;
         life.opened = true;
         life.dropped = false;
+        life.away = false;
         life.seq += 1;
         // A session's process begins with its life record, whichever door makes it: work owed to it is counted from here.
         if begins {
@@ -969,7 +1053,8 @@ impl RuntimeKernel {
         SessionStream { lives: Arc::clone(&self.session_lives), session: session.to_string() }
     }
 
-    /// How long a session whose live stream never opened may stay quiet before it is freed (EXEC-DIST-9). The host
+    /// How long a session whose live stream never opened, or closed under a page that said it is out of sight, may stay
+    /// quiet before it is freed (EXEC-DIST-9). The host
     /// declares it; `None`, the default, never frees such a session.
     pub fn set_unconnected_session_expiry(&self, expiry: Option<std::time::Duration>) {
         *self.session_lives.unconnected_expiry_ms.write() = expiry.map(|expiry| i64::try_from(expiry.as_millis()).unwrap_or(i64::MAX));
@@ -1054,6 +1139,9 @@ impl RuntimeKernel {
         let arrival = {
             let mut lives = self.session_lives.lives.lock();
             let life = lives.entry(session.to_string()).or_insert_with(|| self.session_lives.unbegun_life());
+            if request.mounts {
+                life.mounted_by(&place.by);
+            }
             life.orders.arrive(&place.by, place.number, place.floor, super::owners::MAILBOX_BOUND, request)
         };
         if let Some((why, request)) = arrival.refused {
@@ -1069,9 +1157,22 @@ impl RuntimeKernel {
         }
     }
 
-    /// A door answers the request numbered `place` with a refusal of its own: the ones its client made after it do not wait
-    /// for it.
-    pub fn refused_at_the_door(self: &Arc<Self>, session: &str, place: &RequestPlace) {
+    /// The answer to a request that only says what its client's page is (EXEC-DIST-9), at every door before anything of it
+    /// runs: it waits for no turn of the session, which may be busy for as long as the page is hidden.
+    pub fn page_says(self: &Arc<Self>, request: &EventRequest) -> Option<EventResponse> {
+        let sight = request.sight?;
+        if let Some(client) = request.client_id.as_deref() {
+            self.bind_session_ends();
+            self.session_lives.page_says(client, sight, request.order.as_ref());
+            if let Some(place) = &request.order {
+                self.answered_at_the_door(client, place);
+            }
+        }
+        Some(EventResponse::success(""))
+    }
+
+    /// A door answers the request numbered `place` itself: the ones its client made after it do not wait for it.
+    pub fn answered_at_the_door(self: &Arc<Self>, session: &str, place: &RequestPlace) {
         if SessionKey::viewer(session).is_err() {
             return;
         }
@@ -1145,6 +1246,9 @@ impl RuntimeKernel {
         door: RequestDoor,
         then: Box<dyn FnOnce(Result<Opened, RequestFailure>) + Send>,
     ) {
+        if let Some(heard) = self.page_says(&request) {
+            return then(Ok(Opened::Answered(Box::new(heard))));
+        }
         let mounting = request.client_id.clone().filter(|_| Self::request_mounts(&request));
         if let (Some(place), Some(client)) = (request.order.clone(), request.client_id.clone()) {
             let numbered = NumberedRequest::new(mounting.is_some(), move |opening| {
