@@ -584,6 +584,7 @@ impl crate::kernel::Turn<'_> {
         self.admit_entry()?;
         require_awaiting_sidecar(&payload)?;
         self.kernel().require_payload(traits.iter().map(|t| (t.as_str(), event_name)), &mut payload)?;
+        self.kernel().require_sent(delivery)?;
         let run = self.run_of_each(traits, entity_id, event_name, payload, delivery, log)?;
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }
@@ -730,6 +731,7 @@ impl crate::kernel::Turn<'_> {
         self.admit_entry()?;
         let hold = self.hold_host_run(trait_name, entity_id)?;
         self.kernel().require_payload([(trait_name, event_name)], &mut payload)?;
+        self.kernel().require_sent(delivery)?;
         // EXEC-DIST-9: every delivery into a program-wide trait steps its one instance; placement grants no authority.
         let delivered_in = self.kernel().program_wide(trait_name);
         let mut run = self.run_of_dispatch(trait_name, entity_id, event_name, payload, delivery, log);
@@ -979,7 +981,7 @@ impl crate::kernel::Turn<'_> {
                             }
                             // The session keeps its turn while it waits (owner 2026-11-30, Q1).
                             let session = if parks {
-                                self.hold_parked_turn(parked.run.context.session(), RuntimeKernel::suspended_instance(&parked.run), Some(call.key()))
+                                self.hold_parked_turn(parked.run.context.session(), RuntimeKernel::suspended_instance(&parked.run), Some(&call))
                             } else {
                                 self.hold_session_turn(parked.run.context.session())
                             };
@@ -994,7 +996,6 @@ impl crate::kernel::Turn<'_> {
                             let _wait = self.kernel().owner_pool().wait_holding(&parked, session.as_ref(), &self.origin());
                             if let Err(error) = self.wait_as_host(&[crate::kernel::owners::ChildWait::Store(call.clone())]) {
                                 call.give_up();
-                                self.end_asking_frame(&parked);
                                 self.observe_dispatch(&parked.run, Some(error.to_string()));
                                 return Err(DispatchError::Kernel(error));
                             }
@@ -1003,7 +1004,6 @@ impl crate::kernel::Turn<'_> {
                             let edge = RuntimeKernel::nested_store_crossing(&parked, call.key());
                             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, edge = %edge, "owner:nested-crossing-refused");
                             call.give_up();
-                            self.end_asking_frame(&parked);
                             self.observe_dispatch(&parked.run, Some(edge.to_string()));
                             return Err(DispatchError::Kernel(KernelError::NestedCrossing(edge)));
                         }
@@ -1055,15 +1055,6 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    /// A dispatch that gives up its wait on a store call never reads the driver's answer: the ask's frame ends here as an
-    /// answered ask's does ([`Self::store_reply`]), what the driver deferred going when that settles (EXEC-STORE-4).
-    fn end_asking_frame(&self, parked: &DispatchContinuation) {
-        let asking = RuntimeKernel::asking_run(parked);
-        for leg in asking.store.as_deref().into_iter().chain(asking.store.iter().flat_map(|leg| leg.round.iter().flatten())) {
-            self.end_store_call(&leg.ask.key);
-        }
-    }
-
     /// Whether a step is a tick no session owns: a program-wide trait's tick, which is the program's.
     pub(in crate::kernel) fn viewerless_tick(tick: bool, session: Option<&std::sync::Arc<str>>) -> bool {
         tick && session.is_none()
@@ -1102,10 +1093,14 @@ impl crate::kernel::Turn<'_> {
         let names_its_listen_row = |row: &str| {
             self.kernel().program_wide(trait_name) && self.listen_row_of_request(trait_name, &event_name, &payload).as_deref() == Some(row)
         };
-        if entity_id.is_none_or(|row| row == crate::process_result::RUNTIME_SINGLETON || names_its_listen_row(row)) && delivery.is_none() {
-            if let Some(item) = self.program_request_delivery(trait_name, &event_name, &payload) {
+        if entity_id.is_none_or(|row| row == crate::process_result::RUNTIME_SINGLETON || (delivery.is_none() && names_its_listen_row(row))) {
+            let items = match delivery {
+                Some(record) => self.posted_keyed_deliveries(trait_name, &event_name, record),
+                None => self.program_request_delivery(trait_name, &event_name, &payload).map(|item| vec![item]),
+            };
+            if let Some(items) = items {
                 let mut run = self.run_of(Vec::new());
-                run.program_deliveries = VecDeque::from([item]);
+                run.program_deliveries = VecDeque::from(items);
                 return run;
             }
         }
@@ -1453,10 +1448,14 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<DispatchRun, KernelError> {
         tracing::debug!(target: "almadar:runtime:request-row", traits = ?traits, event = %event_name, entity_id = ?entity_id, delivered = delivery.is_some(), "request:dispatch-each");
         let unnamed = entity_id.is_none_or(|row| row == crate::process_result::RUNTIME_SINGLETON);
-        if let ([trait_name], true, None) = (traits, unnamed, delivery) {
-            if let Some(item) = self.program_request_delivery(trait_name, event_name, &payload) {
+        if let ([trait_name], true) = (traits, unnamed) {
+            let items = match delivery {
+                Some(record) => self.posted_keyed_deliveries(trait_name, event_name, record),
+                None => self.program_request_delivery(trait_name, event_name, &payload).map(|item| vec![item]),
+            };
+            if let Some(items) = items {
                 let mut run = self.run_of(Vec::new());
-                run.program_deliveries = VecDeque::from([item]);
+                run.program_deliveries = VecDeque::from(items);
                 return Ok(run);
             }
         }

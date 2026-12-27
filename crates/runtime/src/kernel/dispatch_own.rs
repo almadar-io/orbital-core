@@ -82,9 +82,8 @@ fn own_answer(kernel: &Arc<RuntimeKernel>, asker: &Asker, own: OwnDispatch, row:
     turn.seal_pushed(&own.trait_name, &mut pushed, &outcomes, session.as_deref());
     // A program-wide asker steps in the program session; its live items still come from who asked.
     let tab = asker.client().or(asker.session());
-    let mut items = kernel.live_items_stepped_in(&pushed, tab, session.as_deref());
     let ran = HostRan { orbital: None, trait_name: &own.trait_name, event: &own.event, payload: &own.payload, entity_id: Some(row) };
-    items.extend(kernel.host_dispatch_item(&ran, pushed, tab));
+    let items = kernel.live_items_of_completion(&ran, pushed, tab);
     drop(turn);
     let runner = kernel.owner_runner.read().clone();
     if let Some(runner) = runner.and_then(|runner| runner.upgrade()) {
@@ -388,8 +387,10 @@ mod tests {
             go(&served, session);
             let batches = served.live.lock();
             assert_eq!(batches.len(), 1, "one hand-over: {batches:?}");
-            let items: Vec<_> = batches[0].iter().map(|item| (item.event.as_str(), item.origin_client_id.as_deref(), item.target)).collect();
-            assert_eq!(items, [("NOTE_SAVED", session, crate::effects::LiveTarget::Peers)]);
+            for connection in ["s1", "another"] {
+                let heard: Vec<_> = batches[0].iter().filter(|item| item.addressed_to(Some(connection))).map(|item| item.event.as_str()).collect();
+                assert_eq!(heard, ["NOTE_SAVED"], "{connection} hears the saved row once");
+            }
         }
     }
 
@@ -460,8 +461,11 @@ mod tests {
         let scope = served.sink.begin_dispatch_for(Some("tab-1"));
         scope.turn(&served.kernel, Some("s1")).dispatch("Asker", None, "GO", Value::Null).expect("GO dispatches");
         completed(&served, None);
-        let origins: Vec<_> = served.live.lock().iter().flatten().filter(|item| item.event == "NOTE_SAVED").map(|item| item.origin_client_id.clone()).collect();
-        assert_eq!(origins, [Some("tab-1".to_string())]);
+        let items: Vec<_> = served.live.lock().iter().flatten().filter(|item| item.event == "NOTE_SAVED").cloned().collect();
+        assert!(items.iter().all(|item| item.origin_client_id.as_deref() == Some("tab-1")), "{items:?}");
+        for connection in ["tab-1", "another"] {
+            assert_eq!(items.iter().filter(|item| item.addressed_to(Some(connection))).count(), 1, "{connection}: {items:?}");
+        }
     }
 
     #[test]
@@ -739,12 +743,10 @@ mod tests {
     }
 
     #[test]
-    fn a_deliverys_emit_with_no_write_reaches_no_client_that_mounted_no_listen() {
+    fn a_deliverys_emit_with_no_write_reaches_no_client() {
         let served = served_inbound(deliver_who(None), says_who(), true);
         go(&served, None);
         let items: Vec<_> = served.live.lock().iter().flatten().cloned().collect();
-        let handed: Vec<_> = items.iter().map(|item| (item.event.as_str(), item.target)).collect();
-        assert_eq!(handed, [("ANSWERED", crate::effects::LiveTarget::Peers)]);
-        assert!(items.iter().all(|item| served.kernel.live_item_for(item, "tab-1").is_none()));
+        assert!(items.is_empty(), "an outside caller's answer is no connection's: {items:?}");
     }
 }

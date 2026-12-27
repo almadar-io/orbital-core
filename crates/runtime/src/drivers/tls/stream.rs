@@ -821,7 +821,7 @@ pub(crate) mod tests {
     fn step_of(journal: Vec<Exchange>) -> (DriveEnd, crate::resumable::StepEnd) {
         let port = IoPort::new(Arc::new(HostAnswered), None, None);
         let (mut driver, step) = PingPong::start();
-        port.run_step(journal, |stepping| {
+        port.run_step_as(journal, Default::default(), Default::default(), |stepping| {
             drive(stepping, &mut driver, step, DriveContext::default())
         })
     }

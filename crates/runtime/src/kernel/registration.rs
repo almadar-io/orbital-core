@@ -116,7 +116,7 @@ impl RuntimeKernel {
         let schema_name = schema.name.clone();
         self.build_program(|next, loaded| self.register_schema_body(next, schema, file, replace, loaded).map(|()| true))?;
         // A store driver registered again answers none of the calls its earlier definition had open (EXEC-STORE-4).
-        self.store_calls.end_driven_by(&orbitals);
+        self.drivers_registered_again(&orbitals);
         if file.is_empty() {
             self.end_open_calls_re_registered(&schema_name);
         }
@@ -126,7 +126,7 @@ impl RuntimeKernel {
     /// The program `name` was registered again: every call still open, of every kind, ends naming that (owner 2026-12-01).
     fn end_open_calls_re_registered(&self, name: &str) {
         let down = super::call::Down::ReRegistered(format!("the program {name} was registered again before the call was answered"));
-        self.store_calls.end_all();
+        self.end_every_store_call();
         self.end_all_reply_waits(&down);
         self.end_owner_and_viewer_calls(&down);
     }
@@ -249,6 +249,12 @@ impl RuntimeKernel {
             super::lazy::drop_pending_stubs(next, &schema.name);
         }
         refuse_conflicts_with_registered(next, &schema)?;
+        next.registrations += 1;
+        if file.is_empty() {
+            next.program_registered = next.registrations;
+        }
+        let orbital_registered = Arc::make_mut(&mut next.orbital_registered);
+        orbital_registered.extend(schema.orbitals.iter().map(|orbital| (orbital.name.clone(), next.registrations)));
         if let Some(kernel) = &schema.dispatch_kernel {
             next.dispatch_kernel = Some(Arc::new(kernel.clone()));
         }
@@ -397,6 +403,7 @@ impl RuntimeKernel {
                 _ => None,
             })
             .collect();
+        next.read_by_membership = next.entity_policies.values().filter_map(|policies| policies.read.as_ref()).any(|rule| crate::entity_access::names_held(rule.value()));
         next.identity_fields = Arc::new(crate::entity_access::identity_fields_expecting(
             next.entity_definitions.values().map(|def| &**def),
             expected.iter().copied(),
@@ -605,13 +612,12 @@ impl RuntimeKernel {
                 None
             }
         });
-        self.store_calls.declare_max_open(driver, max_open);
+        self.io.set_max_open(driver, max_open);
         self.state_store_capabilities(entity_type, query, write);
     }
 
     fn state_store_capabilities(&self, entity_type: &str, query: Option<QueryCapabilities>, write: Option<WriteCapabilities>) {
         self.io.set_query_capabilities(entity_type, query);
-        self.store_calls.declare_serial(entity_type, write.as_ref().is_some_and(|w| w.serial_writes == Some(true)));
         self.io.set_write_capabilities(entity_type, write);
     }
 
@@ -808,6 +814,7 @@ impl RuntimeKernel {
         child.publish_program(ProgramSnapshot {
             entity_policies: Arc::clone(&parent.entity_policies),
             identity_fields: Arc::clone(&parent.identity_fields),
+            read_by_membership: parent.read_by_membership,
             entity_definitions: Arc::clone(&parent.entity_definitions),
             fold_definitions: Arc::clone(&parent.fold_definitions),
             entity_defaults: Arc::clone(&parent.entity_defaults),

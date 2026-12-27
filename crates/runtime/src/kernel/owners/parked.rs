@@ -21,8 +21,8 @@ pub struct YieldedTurn {
     /// The session's turn its dispatch keeps while it is parked on a store call (P5-4, owner 2026-11-30, Q1): given
     /// back when its rest runs.
     pub(crate) session_turn: Option<SessionCallTurn>,
-    /// Its rest reached a mailbox after its session ended ([`RuntimeKernel::end_abandoned`]): what is left only ends the
-    /// frames of the store calls it had open, once each has its reply, as the dispatch would have.
+    /// Its rest reached a mailbox after its session ended ([`RuntimeKernel::end_abandoned`]): it is
+    /// dropped there; its store calls are their driver's to end.
     pub(crate) abandoned: bool,
     /// Set when the reply its dispatch was parked on landed: the turn is a resume.
     pub(crate) resume: Option<Resume>,
@@ -390,7 +390,7 @@ impl RuntimeKernel {
         self.continue_store_call_turn(message, frame, turn);
     }
 
-    /// The dispatches parked on calls, abandoned ones waiting to end their calls' frames included.
+    /// The dispatches parked on calls, abandoned ones included.
     pub fn parked_call_count(&self) -> usize {
         let mut count = 0;
         self.owners.procs.each(|_, proc| count += proc.parked.len());
@@ -460,7 +460,7 @@ impl crate::kernel::Turn<'_> {
     /// [`Self::hold_parked_owner`] for a turn that parks, and the `instance` its suspended step or called unit stands on
     /// besides (P-058 L2): a call to it waits too, so its replay steps the state it suspended on. `waits_on` is the store
     /// call it parks on.
-    pub(crate) fn hold_parked_turn(&self, session: Option<&str>, instance: Option<(String, String)>, waits_on: Option<&str>) -> Option<SessionCallTurn> {
+    pub(crate) fn hold_parked_turn(&self, session: Option<&str>, instance: Option<(String, String)>, waits_on: Option<&crate::kernel::store_park::StoreCall>) -> Option<SessionCallTurn> {
         let mut held = self.hold_parked_owner(session)?;
         let strict = match (instance, &held.process, waits_on) {
             (Some((trait_name, row)), _, _) => Some((self.kernel().row_owner(&trait_name).to_string(), row)),
@@ -468,7 +468,7 @@ impl crate::kernel::Turn<'_> {
             _ => None,
         };
         if let Some((trait_name, row)) = strict {
-            held.pool.procs.with_or_new(&held.process, |proc| proc.instances.push(HeldInstance { trait_name: trait_name.clone(), row: row.clone(), waits_on: waits_on.map(str::to_string) }));
+            held.pool.procs.with_or_new(&held.process, |proc| proc.instances.push(HeldInstance { trait_name: trait_name.clone(), row: row.clone(), waits_on: waits_on.cloned() }));
             held.instance = Some((trait_name, row));
         }
         Some(held)
@@ -482,27 +482,10 @@ impl crate::kernel::Turn<'_> {
         super::scheduler::turn_parks() && self.own_mailbox().is_some_and(|mailbox| mailbox.to == self.owner_index())
     }
 
-    /// The rest of a dispatch dropped while parked (its session ended): its waiter is answered with the error now, and the
-    /// frame of each store call it had open ends once that call has its reply, as the dispatch would have ended it; a
-    /// call whose driver ran nested in the dispatch ends with it.
+    /// The rest of a dispatch dropped while parked (its session ended): its waiter is answered with the error now. Each
+    /// store call it had open goes on to its own end, which its driver tells the call's frame.
     pub(crate) fn end_abandoned(&self, mut turn: YieldedTurn) {
         drop(turn.held.take());
         drop(turn.session_turn.take());
-        turn.abandoned = true;
-        let mut waiting = None;
-        for (call, in_place) in turn.continuation.open_store_calls() {
-            if in_place && !call.ready() {
-                self.kernel().store_calls.land(call.key(), &crate::resumable::DispatchOutcomes::default());
-            }
-            if call.ready() {
-                self.end_store_call(call.key());
-            } else if waiting.is_none() {
-                waiting = Some(call);
-            }
-        }
-        match waiting {
-            Some(call) => self.kernel().owners.park(self.running_process(), turn, admitted_for(self), &call),
-            None => drop(turn),
-        }
     }
 }

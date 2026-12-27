@@ -130,6 +130,7 @@ impl RuntimeKernel {
                 super::process::ProcessId::Row(..) => "row",
                 super::process::ProcessId::StoreCall(_) if record.frame.open => "frame",
                 super::process::ProcessId::StoreCall(_) => "retiredFrame",
+                super::process::ProcessId::Driver(_) => "store-driver",
             };
             for state in record.states.instances() {
                 let at = held.entry(state.trait_name.clone()).or_default();

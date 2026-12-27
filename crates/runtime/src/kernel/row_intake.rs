@@ -607,6 +607,6 @@ impl crate::kernel::Turn<'_> {
     #[cfg(test)]
     pub(crate) fn step_find(&self, entity_type: &str, id: &str) -> Result<Option<Arc<Value>>, String> {
         use crate::entity_source::EntitySource;
-        self.step_io().run_step(Vec::new(), |io| io.find(entity_type, id)).0
+        self.step_io().run_step_as(Vec::new(), Default::default(), Default::default(), |io| io.find(entity_type, id)).0
     }
 }

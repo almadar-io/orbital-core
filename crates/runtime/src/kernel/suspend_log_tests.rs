@@ -80,7 +80,7 @@ fn delete_of(id: &str) -> Effect {
 fn run_logged(port: &Arc<IoPort>, journal: Vec<Exchange>, effect: &Effect) -> Vec<String> {
     let executor = bound_executor(port);
     let lines = super::set_eval_failure_tests::capture_lines(|| {
-        port.run_step(journal, |io| {
+        port.run_step_as(journal, Default::default(), Default::default(), |io| {
             executor.execute(effect, &stepping(io))
         });
     });
@@ -199,7 +199,7 @@ fn replayed_to_the_end(
     let mut journal: Vec<Exchange> = Vec::new();
     let mut seen = Vec::new();
     for _ in 0..8 {
-        let (result, end) = port.run_step(journal.clone(), |io| {
+        let (result, end) = port.run_step_as(journal.clone(), Default::default(), Default::default(), |io| {
             executor.execute(effect, &stepping(io))
         });
         if end.pending.is_empty() {
@@ -260,7 +260,7 @@ fn replayed_store_to_the_end(
     let mut journal: Vec<Exchange> = Vec::new();
     let mut seen = Vec::new();
     for _ in 0..8 {
-        let (result, end) = port.run_step(journal.clone(), |io| {
+        let (result, end) = port.run_step_as(journal.clone(), Default::default(), Default::default(), |io| {
             executor.execute(effect, &stepping(io))
         });
         let asks: Vec<IoRequest> = end
@@ -338,7 +338,7 @@ fn control_a_batch_op_the_host_really_refuses_is_compensated_and_answers_its_fai
         Exchange::new(IoRequest::CreateRow { entity_type: "Note".into(), data: data.clone(), collection: "Note".into() }, IoAnswer::Row(answer.map(|_| data)))
     };
     let journal = vec![read("a"), create("a", Ok(Value::Null)), read("b"), create("b", Err("disk full".into()))];
-    let (result, _) = port.run_step(journal, |io| {
+    let (result, _) = port.run_step_as(journal, Default::default(), Default::default(), |io| {
         executor.execute(&effect, &stepping(io))
     });
     assert!(result.is_failed(), "{result:?}");

@@ -63,6 +63,8 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) entity_policies: Arc<EntityAccessTable>,
     /// Each entity's one relation field to the `[identity]` entity, which `@held` reads a viewer's memberships through.
     pub(crate) identity_fields: Arc<HashMap<String, String>>,
+    /// Some entity's `@read` names `@held`: judging a row that leaves reads another stored record, so it may wait.
+    pub(crate) read_by_membership: bool,
     /// Inverse of every registered trait's embeds (§158), rebuilt over the whole trait set.
     pub(crate) embed_index: Arc<EmbedIndex>,
     /// Per emitting trait and event, the payload fields its contract declares sealed, with the sealed type's name.
@@ -103,6 +105,12 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) placement: Arc<HashMap<String, String>>,
     /// The last registered program's `dispatchKernel`.
     pub(crate) dispatch_kernel: Option<Arc<orbital_core_base::schema::DispatchKernel>>,
+    /// How many registrations this program has taken.
+    pub(crate) registrations: u64,
+    /// `registrations` when a whole program was last registered: every store call asked before it is ended.
+    pub(crate) program_registered: u64,
+    /// `registrations` when each orbital was last registered: its store driver answers no ask made before it.
+    pub(crate) orbital_registered: Arc<HashMap<String, u64>>,
     /// `server_listens` by event, each row's declared source and orbital, set at publish.
     pub(super) server_listen_index: Arc<super::cascade::ServerListenIndex>,
     /// What these tables derive, shared with every fork of the program.
@@ -116,6 +124,10 @@ pub(crate) struct ProgramSnapshot {
 impl ProgramSnapshot {
     pub(crate) fn is_superseded(&self) -> bool {
         self.superseded.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn driver_registration(&self, driver: &str) -> super::store_park::Registration {
+        super::store_park::Registration { program: self.program_registered, driver: self.orbital_registered.get(driver).copied().unwrap_or(0) }
     }
 }
 
@@ -248,6 +260,7 @@ impl ProgramSnapshot {
             entity_defaults: Arc::clone(&self.entity_defaults),
             entity_policies: Arc::clone(&self.entity_policies),
             identity_fields: Arc::clone(&self.identity_fields),
+            read_by_membership: self.read_by_membership,
             embed_index: Arc::clone(&self.embed_index),
             sealed_emit_fields: Arc::clone(&self.sealed_emit_fields),
             row_emit_sites: Arc::clone(&self.row_emit_sites),
@@ -267,6 +280,9 @@ impl ProgramSnapshot {
             capture_children: Arc::clone(&self.capture_children),
             placement: Arc::clone(&self.placement),
             dispatch_kernel: self.dispatch_kernel.clone(),
+            registrations: self.registrations,
+            program_registered: self.program_registered,
+            orbital_registered: Arc::clone(&self.orbital_registered),
             server_listen_index: Arc::clone(&self.server_listen_index),
             facts,
             route_pages: Default::default(),
@@ -518,8 +534,11 @@ mod next_copy_tests {
         let held = ProgramSnapshot {
             kernel_grants: true,
             keeps_roster: true,
+            read_by_membership: true,
             nav_pages: NavPages(Value::array(vec![Value::Null])),
             dispatch_kernel: Some(Arc::new(Default::default())),
+            registrations: 2,
+            program_registered: 1,
             ..ProgramSnapshot::default()
         };
         let ProgramSnapshot {
@@ -544,6 +563,7 @@ mod next_copy_tests {
             entity_defaults,
             entity_policies,
             identity_fields,
+            read_by_membership,
             embed_index,
             sealed_emit_fields,
             row_emit_sites,
@@ -563,6 +583,9 @@ mod next_copy_tests {
             capture_children,
             placement,
             dispatch_kernel,
+            registrations,
+            program_registered,
+            orbital_registered,
             server_listen_index,
             // Derived facts: a draft starts with none.
             facts: _,
@@ -592,6 +615,7 @@ mod next_copy_tests {
         assert!(Arc::ptr_eq(&entity_defaults, &held.entity_defaults));
         assert!(Arc::ptr_eq(&entity_policies, &held.entity_policies));
         assert!(Arc::ptr_eq(&identity_fields, &held.identity_fields));
+        assert_eq!(read_by_membership, held.read_by_membership);
         assert!(Arc::ptr_eq(&embed_index, &held.embed_index));
         assert!(Arc::ptr_eq(&sealed_emit_fields, &held.sealed_emit_fields));
         assert!(Arc::ptr_eq(&row_emit_sites, &held.row_emit_sites));
@@ -604,6 +628,8 @@ mod next_copy_tests {
         assert!(Arc::ptr_eq(&os_grants, &held.os_grants));
         assert_eq!(kernel_grants, held.kernel_grants);
         assert_eq!(keeps_roster, held.keeps_roster);
+        assert_eq!((registrations, program_registered), (held.registrations, held.program_registered));
+        assert!(Arc::ptr_eq(&orbital_registered, &held.orbital_registered));
         assert!(Arc::ptr_eq(&locales, &held.locales));
         assert!(Arc::ptr_eq(&catalogs, &held.catalogs));
         assert!(Arc::ptr_eq(&theme_presets, &held.theme_presets));

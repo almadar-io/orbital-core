@@ -118,7 +118,7 @@ impl OwnerPool {
     /// dispatch with a refused call, a sent delivery or tick counted (`sendsRefused`, its sender hears it from
     /// [`Self::mail`]'s answer), and any message of a store call, or a completion, fails its ask's call as a pass that
     /// failed does. `SessionEnded`: the session it steps ended before it began; the rest of a dispatch that was parked is
-    /// abandoned (it only ends the frames of its open store calls), and every other kind is dropped, its waiter answered
+    /// abandoned, and every other kind is dropped, its waiter answered
     /// `Down::Ended` by what it carries.
     pub(super) fn end_unrun(&self, kernel: Option<&RuntimeKernel>, id: &ProcessId, message: OwnerMessage, why: Unrun) {
         match why {
@@ -131,7 +131,8 @@ impl OwnerPool {
         };
         self.unrun_hop(id, &message, reason);
         match (why, id, message) {
-            (Unrun::Refused, _, OwnerMessage::Pass(pass)) => self.refuse_call_of(pass.call.key(), refused_text()),
+            (Unrun::Refused, _, OwnerMessage::Pass(pass)) => self.refuse_pass(&pass, refused_text()),
+            (Unrun::Refused, _, OwnerMessage::Driver(mail)) => mail.refuse(refused_text()),
             (Unrun::Refused, _, OwnerMessage::Call(_, call)) => call.end(super::call::Down::Refused(refused_text())),
             (Unrun::Refused, _, OwnerMessage::Dispatch(message)) => message.reply.send(Err(crate::resumable::DispatchError::Down(super::call::Down::Refused(refused_text())))),
             (Unrun::Refused, _, OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. }) => {
@@ -499,11 +500,11 @@ impl OwnerPool {
             _ => MessageKind::Other,
         };
         let pass_call = match &next {
-            OwnerMessage::Pass(pass) => Some(pass.call.clone()),
+            OwnerMessage::Pass(pass) => Some(pass.call().clone()),
             _ => None,
         };
         let frame = next.runs_frame();
-        let dispatches = !matches!(next, OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. });
+        let dispatches = !matches!(next, OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. } | OwnerMessage::Driver(_) | OwnerMessage::CallEnded);
         let began = (frame && matches!(next, OwnerMessage::Pass(_) | OwnerMessage::Continue(..))).then(super::scheduler::clock_ns);
         let turn_began = super::scheduler::clock_ns();
         let mailbox = self.tagged_mailbox_turn(to, kind, id.clone(), &next);
@@ -548,8 +549,8 @@ impl OwnerPool {
                 kernel.dispatch_crashed(cause, message_turn.take_crash());
             }
             // A pass that panicked inside its runner's turn was already failed when the turn's hold dropped.
-            if let Some(call) = pass_call.filter(|call| !call.ready()) {
-                kernel.program_turn().fail_driver_pass(&call, super::call::Down::Crashed(format!("store driver pass for ask {} panicked: {cause}", call.key())));
+            if let Some(call) = pass_call {
+                kernel.fail_store_call(call.key(), super::call::Down::Crashed(format!("store driver pass for ask {} panicked: {cause}", call.key())));
             }
             let sent_again = due.as_ref().filter(|firing| !firing.part).map(|firing| Restarted::Tick(firing.tick.0.clone(), firing.tick.1.clone()));
             if let Some(what) = sent_again.filter(|what| self.due_ticks.crashed(what)) {
@@ -721,6 +722,18 @@ impl OwnerPool {
                 in_turn.message_context_sibling(&pass.context).run_driver_pass(in_turn, *pass, runner);
                 return;
             }
+            OwnerMessage::Driver(mail) => {
+                if let Some(mailbox) = in_turn.mailbox() {
+                    kernel.owner_pool().run_driver_mail(kernel, &mailbox.process, mail);
+                }
+                return;
+            }
+            OwnerMessage::CallEnded => {
+                if let Some(ProcessId::StoreCall(key)) = in_turn.mailbox().map(|mailbox| &mailbox.process) {
+                    in_turn.program_sibling().exit_store_call(key);
+                }
+                return;
+            }
             OwnerMessage::HostRun { work, context, kind, .. } => {
                 pool.run_host_work(in_turn, &context, kind, work);
                 return;
@@ -787,6 +800,7 @@ impl OwnerPool {
             };
             let _detached = (!frame && !matches!(next, OwnerMessage::Completion(_))).then(|| entered.enter_detached());
             let mut chain = None;
+            let mut sender = None;
             let mut fired = None;
             let started = match next {
                 OwnerMessage::Continue(mut turn, _) => {
@@ -819,6 +833,7 @@ impl OwnerPool {
                 OwnerMessage::Deliver(mut sent) => {
                     let first = (sent.trait_name().to_string(), sent.row().to_string(), sent.event().to_string());
                     chain = sent.ticket.take();
+                    sender = sent.context.step_viewer().cloned();
                     (first, entered.start_crossing(*sent))
                 }
                 OwnerMessage::Tick { trait_name, tick, rows, mail, context, .. } => {
@@ -828,7 +843,7 @@ impl OwnerPool {
                     let started = entered.start_tick_rows(&trait_name, &tick, &rows);
                     (first, started)
                 }
-                OwnerMessage::Dispatch(_) | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::HostRun { .. } | OwnerMessage::Answer { .. } | OwnerMessage::Drop { .. } => return,
+                OwnerMessage::Dispatch(_) | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::Driver(_) | OwnerMessage::CallEnded | OwnerMessage::HostRun { .. } | OwnerMessage::Answer { .. } | OwnerMessage::Drop { .. } => return,
                 OwnerMessage::EndSession { session, ended, if_quiet, context } => {
                     if if_quiet {
                         kernel.session_checks_quiet(&session);
@@ -839,7 +854,7 @@ impl OwnerPool {
                 }
             };
             match started {
-                ((trait_name, row, event), Ok(progress)) => kernel.drive_owned(in_turn, runner, (&trait_name, &row, &event), progress, chain, fired),
+                ((trait_name, row, event), Ok(progress)) => kernel.drive_owned(in_turn, runner, (&trait_name, &row, &event), progress, chain, sender, fired),
                 ((trait_name, _, event), Err(error)) => tracing::error!(trait_name, event, error = %error, "an owner could not start a message it was sent"),
             }
         }

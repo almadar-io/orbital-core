@@ -1060,7 +1060,9 @@ impl DispatchScope {
                 self.opened.lock().insert(key.clone(), (kernel.clock_now(), false));
             }
             if let (Some(frame), false, false, Some(kernel)) = (&frame, stream, rebooked, self.kernel.upgrade()) {
-                kernel.store_calls.book(frame, key);
+                if let Some(call) = kernel.owner_pool().frame_call(frame) {
+                    call.book(key);
+                }
             }
         }
         answered
@@ -1761,7 +1763,7 @@ impl KernelCompletionSink {
         let Some(kernel) = self.kernel.upgrade() else { return };
         kernel.keyed_parks.completion_dropped();
         if let Some(frame) = booked.and_then(|(requester, _, _)| requester.store_call.clone()) {
-            kernel.store_calls.fail_call(&frame, &down);
+            kernel.fail_store_call(&frame, down);
         }
     }
 
@@ -1845,14 +1847,14 @@ impl KernelCompletionSink {
             if booked { requesters.remove(key).and_then(|(requester, _, _)| requester.store_call.clone()) } else { None }
         };
         if let Some(frame) = frame {
-            drop(kernel.store_calls.booked(&frame, key));
+            drop(kernel.owner_pool().frame_call(&frame).map(|call| call.booked(key)));
         }
     }
 
     fn ended_now(&self, message: &crate::kernel::Turn<'_>, site: &CallSite, key: &str) {
         let Some(kernel) = self.owner_turn() else { return };
         let requester = self.requesters.lock().remove(key).map(|(requester, _, _)| requester).unwrap_or_default();
-        let _work = requester.store_call.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
+        let _work = requester.store_call.as_ref().and_then(|frame| kernel.owner_pool().frame_call(frame)).map(|call| call.booked(key));
         let requester = program_wide_requester(&kernel, site, requester);
         if requester.session().is_some_and(|session| kernel.session_ended(session)) {
             return;
@@ -1920,7 +1922,7 @@ impl KernelCompletionSink {
         let Some(kernel) = self.owner_turn() else { return };
         let (requester, ticket, _running) = self.requester_of(key, context, failed);
         // Answered once this completion has run, whatever it did: the last of a parked call's work ends the call.
-        let _work = requester.store_call.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
+        let _work = requester.store_call.as_ref().and_then(|frame| kernel.owner_pool().frame_call(frame)).map(|call| call.booked(key));
         let requester = program_wide_requester(&kernel, site, requester);
         // A session that ended owns nothing to step: its completion is dropped, as a message to an ended owner is.
         if requester.session().is_some_and(|session| kernel.session_ended(session)) {

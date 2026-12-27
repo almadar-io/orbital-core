@@ -311,6 +311,20 @@ impl RunContext {
         self.scratch = std::sync::OnceLock::from(Arc::new(own));
     }
 
+    /// Whether work in this context steps as `running` does: in the same session, for the same asker, and with the same
+    /// person signed in there, as each run fixed it when it started. Work of the program itself is the program's; a host's
+    /// viewer is bound where the program would be.
+    pub(super) fn steps_as(&self, running: &RunContext) -> bool {
+        self.session == running.session
+            && self.asker == running.asker
+            && self.asker_row == running.asker_row
+            && {
+                let of_a_person = |context: &RunContext| context.step_viewer().is_some() || context.identity.as_ref().is_some_and(|run| run.for_host_viewer());
+                let both = self.identity.as_ref().zip(running.identity.as_ref()).zip(super::dispatch_scope::table_key(self.step_viewer().map(|viewer| &**viewer)));
+                !(of_a_person(self) || of_a_person(running)) || both.is_some_and(|((own, other), viewer)| own.binds_as(other, &viewer))
+            }
+    }
+
     /// This context as a postponed delivery's run starts in it: the sender's, at the instant `now` the delivery is released.
     pub(super) fn released_at(&self, now: f64) -> Self {
         let context = RunContext { now, ..self.apart() };
@@ -1381,6 +1395,15 @@ impl crate::kernel::Turn<'_> {
     /// The context a message this turn sends is born with: what this turn steps in now. The receiver's turn starts from it.
     pub(in crate::kernel) fn envelope(&self) -> Arc<RunContext> {
         Arc::new(self.birth_context())
+    }
+
+    /// [`Self::envelope`] for work this turn waits on, whose cost is measured while this turn's is (EXEC-COST-1).
+    pub(in crate::kernel) fn measured_envelope(&self) -> Arc<RunContext> {
+        let context = self.birth_context();
+        if self.scratch().cost.is_open() {
+            context.run_scratch().cost.open();
+        }
+        Arc::new(context)
     }
 
     /// [`Self::envelope`] for a message whose work steps in `session` (`None` the program session), not in this turn's.

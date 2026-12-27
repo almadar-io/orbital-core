@@ -836,12 +836,20 @@ impl SessionLives {
         life.admitted = true;
         life.active += 1;
         life.seq += 1;
+        // The streams that dropped were those of the page before: the page this mount opens has still to open its own.
+        let new_page = mounting && life.dropped;
+        if new_page {
+            life.dropped = false;
+            life.opened = false;
+        }
         // Under the lock its end reads, so an end running beside this request cannot take the mailbox this one begins.
         if set_up {
             let dropped = life.dropped;
             if let Some(kernel) = self.kernel() {
                 kernel.session_mailbox_begins(client, dropped);
             }
+        } else if let Some(kernel) = self.kernel().filter(|_| new_page) {
+            kernel.session_wants_end(client, false);
         }
         drop(lives);
         Ok(restored)
@@ -1927,6 +1935,31 @@ mod tests {
         kernel.settle_host_work();
         assert!(tombstone(&kernel, "ana").is_some(), "the host's drain ran the end");
         assert!(!kernel.session_lives.end_asked("ana"));
+    }
+
+    /// A page whose stream dropped, its session's end still to be looked at, then a request with `mounting`: whether the
+    /// session is over once that request is answered.
+    fn over_after_a_request_of_a_dropped_page(mounting: bool) -> bool {
+        let kernel = program();
+        drop(kernel.program_turn().admit_request(Some("ana"), true, false).expect("the page before opens"));
+        let stream = kernel.open_session_stream("ana");
+        ask_in(&kernel, "ana");
+        std::thread::spawn(move || drop(stream)).join().expect("the drop returns");
+        assert!(!kernel.session_ended("ana"), "control: the session has still to look for itself");
+        drop(kernel.program_turn().admit_request(Some("ana"), mounting, false).expect("the request is admitted"));
+        kernel.settle_host_work();
+        kernel.session_ended("ana")
+    }
+
+    // EXEC-DIST-9: a reloaded page opens in the session of the page before it, whose stream has just dropped.
+    #[test]
+    fn a_page_opened_before_the_page_befores_end_was_looked_at_keeps_the_session() {
+        assert!(!over_after_a_request_of_a_dropped_page(true), "the page before's dropped stream ended the session of the new page");
+    }
+
+    #[test]
+    fn control_a_click_of_a_page_whose_streams_dropped_does_not_keep_its_session() {
+        assert!(over_after_a_request_of_a_dropped_page(false));
     }
 
     #[test]

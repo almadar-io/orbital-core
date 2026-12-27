@@ -790,3 +790,387 @@ fn a_mount_posts_an_ask_heard_by_a_server_trait_of_an_orbital_carried_as_a_shell
 fn control_an_ask_no_trait_of_the_carried_shell_hears_posts_nothing() {
     assert!(mounted_board_legs("Elsewhere").is_empty());
 }
+
+/// A `[client]` front whose ask only a keyed server trait hears: of a kept orbital, or of one left out.
+fn keyed_schema(kept: bool, key: Option<&str>) -> OrbitalSchema {
+    let mut listen = json!({ "event": "ASK_TOUCH", "triggers": "TOUCH", "source": { "kind": "any" } });
+    if let Some(key) = key {
+        listen["key"] = json!(key);
+    }
+    let mut orbitals = vec![json!({
+        "name": "Dash",
+        "entity": { "name": "Board", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [{
+            "name": "Grid", "linkedEntity": "Board", "dispatch": "client",
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "LOAD", "effects": [["emit", "ASK_TOUCH", { "key": "k1" }]] }]
+            },
+            "emits": [{ "event": "ASK_TOUCH", "scope": "external" }]
+        }],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Grid" }] }]
+    })];
+    let mut schema = json!({ "name": "App", "typeContractVersion": 1 });
+    if kept {
+        orbitals.push(json!({
+            "name": "Social",
+            "entity": { "name": "SocialRun", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Facade", "linkedEntity": "SocialRun",
+                "listens": [listen],
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "touched" }],
+                    "transitions": [{ "from": "idle", "to": "touched", "event": "TOUCH" }]
+                }
+            }]
+        }));
+        orbitals[1]["pages"] = json!([{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Facade" }] }]);
+    } else {
+        schema["_metadata"] = json!({ "serverListens": [{ "orbital": "Social", "listen": listen }] });
+    }
+    schema["orbitals"] = json!(orbitals);
+    from_json_value(&schema).unwrap()
+}
+
+fn keyed_kernel_of(kernel: crate::support::TestKernel) -> std::sync::Arc<RuntimeKernel> {
+    kernel.register(keyed_schema(true, Some("@payload.key")))
+}
+
+fn keyed_legs(kept: bool, key: Option<&str>) -> Vec<(String, Option<String>)> {
+    legs_of_load(&crate::support::TestKernel::client().register(keyed_schema(kept, key)))
+}
+
+fn legs_of_load(kernel: &std::sync::Arc<RuntimeKernel>) -> Vec<(String, Option<String>)> {
+    kernel
+        .program_turn()
+        .dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1"))
+        .unwrap()
+        .server_legs
+        .iter()
+        .map(|leg| (leg.event.clone(), leg.target_trait.clone()))
+        .collect()
+}
+
+#[test]
+fn a_client_emit_only_a_keyed_server_listener_of_a_kept_orbital_hears_is_posted_once() {
+    assert_eq!(keyed_legs(true, Some("@payload.key")), vec![("TOUCH".to_string(), Some("Facade".to_string()))]);
+}
+
+#[test]
+fn an_emit_a_keyed_and_an_unkeyed_server_listener_hear_is_posted_to_each_once() {
+    let mut schema = serde_json::to_value(keyed_schema(true, Some("@payload.key"))).unwrap();
+    let mut second = schema["orbitals"][1]["traits"][0].clone();
+    second["name"] = json!("Plain");
+    second["listens"][0].as_object_mut().unwrap().remove("key");
+    schema["orbitals"][1]["traits"].as_array_mut().unwrap().push(second);
+    let kernel = crate::support::TestKernel::client().register(from_json_value(&schema).unwrap());
+    assert_eq!(legs_of_load(&kernel), ["Facade", "Plain"].map(|name| ("TOUCH".to_string(), Some(name.to_string()))));
+}
+
+#[test]
+fn two_messages_to_one_keyed_server_listener_are_two_legs() {
+    let mut schema = serde_json::to_value(keyed_schema(true, Some("@payload.key"))).unwrap();
+    schema["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"] = json!([["emit", "ASK_TOUCH", { "key": "k1" }], ["emit", "ASK_TOUCH", { "key": "k2" }]]);
+    let kernel = crate::support::TestKernel::client().register(from_json_value(&schema).unwrap());
+    assert_eq!(legs_of_load(&kernel).len(), 2);
+}
+
+/// `keyed_schema` whose `Grid` runs `effects` on LOAD and whose `Facade` hears by `listens`.
+fn keyed_program(effects: serde_json::Value, listens: serde_json::Value) -> OrbitalSchema {
+    let mut schema = serde_json::to_value(keyed_schema(true, Some("@payload.key"))).unwrap();
+    schema["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"] = effects;
+    schema["orbitals"][1]["traits"][0]["listens"] = listens;
+    schema["orbitals"][1]["traits"][0]["stateMachine"]["transitions"] = json!([
+        { "from": "idle", "to": "touched", "event": "TOUCH" }, { "from": "touched", "to": "touched", "event": "TOUCH" }
+    ]);
+    from_json_value(&schema).unwrap()
+}
+
+/// The legs a LOAD leaves, and how often each row of `Facade` steps when a host running `served` is handed them.
+fn rows_stepped(browser: OrbitalSchema, served: OrbitalSchema) -> (usize, Vec<Option<String>>) {
+    let kernel = crate::support::TestKernel::client().register(browser);
+    let legs = kernel.program_turn().dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1")).unwrap().server_legs;
+    let host = crate::embed::EmbeddedServer::new(served).unwrap();
+    host.start("Dash", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
+    let mut stepped = Vec::new();
+    for leg in &legs {
+        let orbital = if leg.target_trait.as_deref() == Some("Grid") { "Dash" } else { "Social" };
+        let crate::embed::ServerProgress::Done(answer) = host.start(orbital, leg.clone()).unwrap() else { panic!("no host ask") };
+        assert!(answer.success, "{answer:?}");
+        let count = answer.transitions.iter().flatten().filter(|hop| hop.trait_name == "Facade").count();
+        let row = leg.delivery.as_ref().map(|sent| sent.clone().resolved(leg.payload.as_ref())).and_then(|sent| sent.payload).and_then(|sent| sent.get("key").and_then(Value::as_str).map(str::to_string));
+        stepped.extend(std::iter::repeat_n(row, count));
+    }
+    (legs.len(), stepped)
+}
+
+fn touched(host: &OrbitalSchema, keys: &[&str]) -> (usize, Vec<Option<String>>) {
+    let (legs, rows) = rows_stepped(host.clone(), host.clone());
+    assert_eq!(rows, keys.iter().map(|key| Some(key.to_string())).collect::<Vec<_>>());
+    (legs, rows)
+}
+
+/// The host names the row from what was sent, so a mapping that leaves the key out does not make two messages one.
+#[test]
+fn two_messages_whose_mapping_drops_the_key_step_two_rows() {
+    let program = keyed_program(
+        json!([["emit", "ASK_TOUCH", { "key": "k1", "text": "x" }], ["emit", "ASK_TOUCH", { "key": "k2", "text": "x" }]]),
+        json!([{ "event": "ASK_TOUCH", "triggers": "TOUCH", "source": { "kind": "any" }, "key": "@payload.key", "payloadMapping": { "text": "@payload.text" } }]),
+    );
+    assert_eq!(touched(&program, &["k1", "k2"]).0, 2);
+}
+
+/// Every delivery runs, an exact repeat included (EXEC-QUEUE-4).
+#[test]
+fn the_same_message_sent_twice_is_delivered_twice() {
+    let listen = |key: Option<&str>| {
+        let mut listen = json!({ "event": "ASK_TOUCH", "triggers": "TOUCH", "source": { "kind": "any" } });
+        if let Some(key) = key {
+            listen["key"] = json!(key);
+        }
+        json!([listen])
+    };
+    let twice = json!([["emit", "ASK_TOUCH", { "key": "k1" }], ["emit", "ASK_TOUCH", { "key": "k1" }]]);
+    assert_eq!(touched(&keyed_program(twice.clone(), listen(Some("@payload.key"))), &["k1", "k1"]).0, 2);
+    assert_eq!(touched(&keyed_program(twice, listen(None)), &["k1", "k1"]).0, 2);
+}
+
+/// Two listens of one input are the host's to apply: one message, a delivery by each.
+#[test]
+fn one_message_two_listens_of_one_input_hear_is_one_leg_and_two_deliveries() {
+    let program = keyed_program(
+        json!([["emit", "ASK_TOUCH", { "key": "k1", "other": "k2" }]]),
+        json!([
+            { "event": "ASK_TOUCH", "triggers": "TOUCH", "source": { "kind": "any" }, "key": "@payload.key" },
+            { "event": "ASK_TOUCH", "triggers": "TOUCH", "source": { "kind": "any" }, "key": "@payload.other" }
+        ]),
+    );
+    let (legs, stepped) = rows_stepped(program.clone(), program);
+    assert_eq!((legs, stepped.len()), (1, 2));
+}
+
+/// A step the server replays delivers what it emitted there: a listener the browser keeps gets no second leg.
+#[test]
+fn a_step_the_server_replays_hands_its_emit_to_a_kept_listener_once() {
+    for key in [Some("@payload.key"), None] {
+        let served = keyed_schema(true, key);
+        let mut browser = serde_json::to_value(&served).unwrap();
+        browser["_metadata"] = json!({ "serverListens": [{ "orbital": "Other", "listen": { "event": "ASK_TOUCH", "triggers": "HEARD", "source": { "kind": "any" } } }] });
+        let (legs, stepped) = rows_stepped(from_json_value(&browser).unwrap(), served);
+        assert_eq!((legs, stepped.len()), (1, 1), "per {key:?}");
+    }
+}
+
+/// Only an emitter a browser runs can have its message posted: a record that names a server trait steps no keyed row.
+#[test]
+fn a_posted_message_that_names_a_server_trait_as_its_sender_steps_no_row_of_a_listen() {
+    let browser = keyed_kernel_of(crate::support::TestKernel::client());
+    let mut leg = browser.program_turn().dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1")).unwrap().server_legs.remove(0);
+    let source = &mut leg.delivery.as_mut().unwrap().source;
+    (source.r#trait, source.orbital) = (Some("Facade".to_string()), Some("Social".to_string()));
+    let host = crate::embed::EmbeddedServer::new(keyed_schema(true, Some("@payload.key"))).unwrap();
+    host.start("Social", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
+    let _ = host.start("Social", leg);
+    assert_ne!(host.kernel().program_turn().get_state("Facade", Some("k1")).map(|held| held.current_state.to_string()).as_deref(), Some("touched"));
+}
+
+/// A fold's own steps post by the same rule as a dispatch's.
+#[test]
+fn two_messages_a_folded_step_sends_to_one_server_listener_are_two_legs() {
+    for key in [Some("@payload.key"), None] {
+        let mut schema = serde_json::to_value(keyed_schema(true, key)).unwrap();
+        let grid = &mut schema["orbitals"][0]["traits"][0];
+        grid["listens"] = json!([{ "event": "MAP_RESULT", "triggers": "LOAD", "source": { "kind": "any" } }]);
+        grid["stateMachine"]["transitions"][0]["effects"] = json!([["emit", "ASK_TOUCH", { "key": "k1" }], ["emit", "ASK_TOUCH", { "key": "k2" }]]);
+        let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(from_json_value(&schema).unwrap(), "c1").unwrap();
+        kernel.mount(vec!["Grid".to_string()]).unwrap();
+        let answer = orbital_core_runtime::effects::response::EventResponse {
+            success: true,
+            transitioned: true,
+            emitted_events: vec![orbital_core_base::bus_event::EmittedEvent {
+                external: None,
+                event: "MAP_RESULT".to_string(),
+                payload: None,
+                source: Some(orbital_core_base::bus_event::BusEventSource { r#trait: Some("Lister".to_string()), orbital: Some("Paths".to_string()), ..Default::default() }),
+            }],
+            ..Default::default()
+        };
+        let legs = kernel.apply_server_response(&answer, &std::collections::HashSet::new()).unwrap().server_legs;
+        assert_eq!(legs.iter().filter(|r| r.leg.target_trait.as_deref() == Some("Facade")).count(), 2, "per {key:?}");
+    }
+}
+
+/// The leg names no row; the host steps the one the listen's `per` names, not the trait's plain instance.
+#[test]
+fn a_posted_message_steps_the_row_the_hosts_listen_names() {
+    let browser = keyed_kernel_of(crate::support::TestKernel::client());
+    let legs = browser.program_turn().dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1")).unwrap().server_legs;
+    assert_eq!(legs.len(), 1);
+    assert!(legs[0].entity_id.is_none() && legs[0].traits.is_none() && legs[0].entity_by_trait.is_none(), "{:?}", legs[0]);
+    let host = crate::embed::EmbeddedServer::new(keyed_schema(true, Some("@payload.key"))).unwrap();
+    host.start("Social", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
+    let crate::embed::ServerProgress::Done(answer) = host.start("Social", legs[0].clone()).unwrap() else { panic!("no host ask") };
+    let stepped: Vec<_> = answer.transitions.iter().flatten().filter(|hop| hop.trait_name == "Facade").collect();
+    assert_eq!(stepped.len(), 1, "{answer:?}");
+    assert_eq!(host.kernel().program_turn().get_state("Facade", Some("k1")).map(|held| held.current_state.to_string()).as_deref(), Some("touched"));
+    assert_ne!(host.kernel().program_turn().get_state("Facade", None).map(|held| held.current_state.to_string()).as_deref(), Some("touched"));
+}
+
+#[test]
+fn control_an_unkeyed_server_listener_of_a_kept_orbital_is_posted_once() {
+    assert_eq!(keyed_legs(true, None), vec![("TOUCH".to_string(), Some("Facade".to_string()))]);
+}
+
+#[test]
+fn control_a_keyed_listener_of_a_left_out_orbital_is_posted_once_as_the_emitting_step() {
+    assert_eq!(keyed_legs(false, Some("@payload.key")), vec![("LOAD".to_string(), Some("Grid".to_string()))]);
+}
+
+/// `Grid` also writes a browser-stored row: that work is posted to the browser's own store, which delivers no message.
+fn storing_schema() -> OrbitalSchema {
+    let mut schema = serde_json::to_value(keyed_schema(true, Some("@payload.key"))).unwrap();
+    schema["orbitals"][0]["entity"] = json!({ "name": "Board", "persistence": "persistent", "collection": "boards", "browser": true, "fields": [{ "name": "id", "type": "string" }] });
+    let grid = &mut schema["orbitals"][0]["traits"][0];
+    grid["listens"] = json!([{ "event": "MAP_RESULT", "triggers": "LOAD", "source": { "kind": "any" } }]);
+    grid["stateMachine"]["transitions"][0] = json!({ "from": "idle", "to": "idle", "event": "LOAD", "effects": [["fetch", "Board", {}], ["emit", "ASK_TOUCH", { "key": "k1" }]] });
+    from_json_value(&schema).unwrap()
+}
+
+fn sent_to_facade<'l>(legs: impl Iterator<Item = &'l crate::effects::response::EventRequest>) -> usize {
+    legs.filter(|leg| leg.target_trait.as_deref() == Some("Facade")).count()
+}
+
+#[test]
+fn a_step_posted_only_for_browser_rows_still_sends_its_message_to_the_server() {
+    let kernel = crate::support::TestKernel::client().register(storing_schema());
+    let legs = kernel.program_turn().dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1")).unwrap().server_legs;
+    assert_eq!((legs.len(), sent_to_facade(legs.iter())), (2, 1), "{legs:?}");
+
+    let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(storing_schema(), "c1").unwrap();
+    kernel.mount(vec!["Grid".to_string()]).unwrap();
+    let answer = orbital_core_runtime::effects::response::EventResponse {
+        success: true,
+        transitioned: true,
+        emitted_events: vec![orbital_core_base::bus_event::EmittedEvent {
+            external: None,
+            event: "MAP_RESULT".to_string(),
+            payload: None,
+            source: Some(orbital_core_base::bus_event::BusEventSource { r#trait: Some("Lister".to_string()), orbital: Some("Paths".to_string()), ..Default::default() }),
+        }],
+        ..Default::default()
+    };
+    let legs = kernel.apply_server_response(&answer, &std::collections::HashSet::new()).unwrap().server_legs;
+    assert_eq!((legs.len(), sent_to_facade(legs.iter().map(|r| &r.leg))), (2, 1));
+}
+
+/// What a posted message says was sent is checked against its sender's own declaration, before a listen reads it.
+#[test]
+fn a_posted_message_whose_sent_payload_breaks_its_senders_declaration_is_refused() {
+    let mut schema = serde_json::to_value(keyed_schema(true, Some("@payload.key"))).unwrap();
+    schema["orbitals"][0]["traits"][0]["emits"][0]["payloadSchema"] = json!([{ "name": "key", "type": "string", "required": true }, { "name": "text", "type": "string" }]);
+    let schema: OrbitalSchema = from_json_value(&schema).unwrap();
+    let browser = crate::support::TestKernel::client().register(schema.clone());
+    let leg = browser.program_turn().dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1")).unwrap().server_legs.remove(0);
+    let sent = |text: serde_json::Value| {
+        let host = crate::embed::EmbeddedServer::new(schema.clone()).unwrap();
+        host.start("Social", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
+        let mut leg = leg.clone();
+        let record = leg.delivery.as_mut().unwrap();
+        (record.payload, record.payload_from_request) = (Some(from_json_value(&json!({ "key": "k1", "text": text })).unwrap()), false);
+        let answered = host.start("Social", leg);
+        let held = host.kernel().program_turn().get_state("Facade", Some("k1")).map(|held| held.current_state.to_string());
+        (matches!(answered, Ok(crate::embed::ServerProgress::Done(answer)) if answer.success), held.as_deref() == Some("touched"))
+    };
+    assert_eq!(sent(json!(7)), (false, false));
+    assert_eq!(sent(json!("x")), (true, true), "control: a payload the sender may send is delivered");
+}
+
+/// `Pane` moved by a step the server was never told of, then sends from a step the server replays: from where it stood.
+#[test]
+fn a_listeners_step_the_server_replays_starts_from_the_state_the_browser_left() {
+    let mut schema = serde_json::to_value(keyed_schema(true, Some("@payload.key"))).unwrap();
+    schema["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"] = json!([["emit", "GO", {}]]);
+    schema["orbitals"][0]["traits"][0]["emits"] = json!([{ "event": "GO", "scope": "external" }]);
+    schema["orbitals"][0]["traits"].as_array_mut().unwrap().push(json!({
+        "name": "Pane", "linkedEntity": "Board", "dispatch": "client",
+        "listens": [{ "event": "GO", "triggers": "SEND", "source": { "kind": "any" } }],
+        "stateMachine": {
+            "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }],
+            "transitions": [
+                { "from": "closed", "to": "open", "event": "OPEN" },
+                { "from": "open", "to": "open", "event": "SEND", "effects": [["emit", "ASK_TOUCH", { "key": "k1" }]] }
+            ]
+        },
+        "emits": [{ "event": "ASK_TOUCH", "scope": "external" }]
+    }));
+    schema["orbitals"][0]["pages"][0]["traits"] = json!([{ "ref": "Grid" }, { "ref": "Pane" }]);
+    let served: OrbitalSchema = from_json_value(&schema).unwrap();
+    schema["_metadata"] = json!({ "serverListens": [{ "orbital": "Other", "listen": { "event": "ASK_TOUCH", "triggers": "HEARD", "source": { "kind": "any" } } }] });
+    let browser = crate::support::TestKernel::client().register(from_json_value(&schema).unwrap());
+    let turn = browser.program_turn();
+    assert!(turn.dispatch_with_server_leg("Dash", "Pane", None, "OPEN", Value::Null, Some("c1")).unwrap().server_legs.is_empty());
+    let legs = turn.dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1")).unwrap().server_legs;
+    let host = crate::embed::EmbeddedServer::new(served).unwrap();
+    host.start("Dash", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
+    let mut stepped = 0;
+    for leg in &legs {
+        let crate::embed::ServerProgress::Done(answer) = host.start(if leg.target_trait.as_deref() == Some("Facade") { "Social" } else { "Dash" }, leg.clone()).unwrap() else { panic!("no host ask") };
+        stepped += answer.transitions.iter().flatten().filter(|hop| hop.trait_name == "Facade").count();
+    }
+    assert_eq!(stepped, 1, "{legs:?}");
+}
+
+/// `Grid`'s posted step goes on into its own next one, whose message a kept listener hears: once, whoever runs that step.
+fn continuing_schema(off_client: bool) -> (OrbitalSchema, OrbitalSchema) {
+    let mut schema = serde_json::to_value(keyed_schema(true, Some("@payload.key"))).unwrap();
+    let grid = &mut schema["orbitals"][0]["traits"][0];
+    grid["listens"] = json!([{ "event": "MAP_RESULT", "triggers": "LOAD", "source": { "kind": "any" } }]);
+    grid["emits"] = json!([{ "event": "ASK_TOUCH", "scope": "external" }, { "event": "LEAVE", "scope": "external" }, { "event": "NEXT" }]);
+    grid["stateMachine"]["transitions"] = json!([
+        { "from": "idle", "to": "idle", "event": "LOAD", "effects": [["emit", "LEAVE", {}], ["emit", "NEXT", {}]] },
+        { "from": "idle", "to": "idle", "event": "NEXT", "effects": [["emit", "ASK_TOUCH", { "key": "k1" }]] }
+    ]);
+    let served = from_json_value(&schema).unwrap();
+    if off_client {
+        schema["_metadata"] = json!({ "serverListens": [{ "orbital": "Other", "listen": { "event": "LEAVE", "triggers": "HEARD", "source": { "kind": "any" } } }] });
+    }
+    (from_json_value(&schema).unwrap(), served)
+}
+
+#[test]
+fn a_message_of_the_next_step_of_a_posted_step_is_delivered_once() {
+    for off_client in [true, false] {
+        let (browser, served) = continuing_schema(off_client);
+        let (legs, stepped) = rows_stepped(browser, served);
+        assert_eq!(stepped.len(), 1, "posted {off_client}: {legs} legs");
+    }
+}
+
+#[test]
+fn a_message_of_the_next_step_of_a_folded_posted_step_is_delivered_once() {
+    for off_client in [true, false] {
+        let (browser, served) = continuing_schema(off_client);
+        let kernel = orbital_core_runtime::embed::EmbeddedKernel::new(browser, "c1").unwrap();
+        kernel.mount(vec!["Grid".to_string()]).unwrap();
+        let answer = orbital_core_runtime::effects::response::EventResponse {
+            success: true,
+            transitioned: true,
+            emitted_events: vec![orbital_core_base::bus_event::EmittedEvent {
+                external: None,
+                event: "MAP_RESULT".to_string(),
+                payload: None,
+                source: Some(orbital_core_base::bus_event::BusEventSource { r#trait: Some("Lister".to_string()), orbital: Some("Paths".to_string()), ..Default::default() }),
+            }],
+            ..Default::default()
+        };
+        let legs = kernel.apply_server_response(&answer, &std::collections::HashSet::new()).unwrap().server_legs;
+        let host = crate::embed::EmbeddedServer::new(served).unwrap();
+        host.start("Dash", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
+        let mut stepped = 0;
+        for leg in legs.iter().map(|r| &r.leg) {
+            let crate::embed::ServerProgress::Done(answer) = host.start(if leg.target_trait.as_deref() == Some("Facade") { "Social" } else { "Dash" }, leg.clone()).unwrap() else { panic!("no host ask") };
+            stepped += answer.transitions.iter().flatten().filter(|hop| hop.trait_name == "Facade").count();
+        }
+        assert_eq!(stepped, 1, "posted {off_client}: {} legs", legs.len());
+    }
+}

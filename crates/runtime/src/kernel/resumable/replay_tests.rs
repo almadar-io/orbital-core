@@ -140,7 +140,7 @@ fn a_blocking_random_answer_is_fresh_csprng_output_of_the_asked_length() {
 fn a_pinned_dispatch_clock_answers_the_clock_ask_without_asking_the_host() {
     let pinned: crate::config::DispatchClock = Arc::new(|| 1_700_000_000_123.0);
     let port = port().with_clock(Some(pinned));
-    let (out, end) = port.run_step(Vec::new(), |port| port.clock());
+    let (out, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| port.clock());
     assert_eq!(out, Ok(1_700_000_000_123));
     assert!(end.pending.is_empty() && end.diverged.is_none(), "{:?}", end.pending);
 }
@@ -148,7 +148,7 @@ fn a_pinned_dispatch_clock_answers_the_clock_ask_without_asking_the_host() {
 #[test]
 fn control_with_no_pinned_clock_the_clock_ask_goes_to_the_host() {
     let port = port();
-    let (_, end) = port.run_step(Vec::new(), |port| port.clock());
+    let (_, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| port.clock());
     assert!(matches!(end.pending.as_slice(), [IoRequest::Clock]));
 }
 
@@ -157,10 +157,10 @@ fn a_random_ask_is_journaled_and_replayed_without_asking_again() {
     let port = port();
     let ask = IoRequest::Random { bytes: 4 };
     let recorded = vec![Exchange::new(ask, IoAnswer::Random(Ok((vec![1, 2, 3, 4]).into())))];
-    let (bytes, end) = port.run_step(recorded.clone(), |port| port.random(4));
+    let (bytes, end) = port.run_step_as(recorded.clone(), Default::default(), Default::default(), |port| port.random(4));
     assert_eq!(bytes, Ok(vec![1, 2, 3, 4]));
     assert!(end.pending.is_empty() && end.diverged.is_none());
-    let (_, end) = port.run_step(recorded, |port| port.random(5));
+    let (_, end) = port.run_step_as(recorded, Default::default(), Default::default(), |port| port.random(5));
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
 }
 
@@ -180,7 +180,7 @@ fn an_os_ask_is_journaled_and_replayed_without_asking_again() {
     let port = port();
     let args = [Value::string("/a")];
     let recorded = vec![Exchange::new(os_ask(OsOp::ReadFile, "/a"), os_ok())];
-    let (out, end) = port.run_step(recorded.clone(), |port| port.os(OsOp::ReadFile, &args, None, None, None));
+    let (out, end) = port.run_step_as(recorded.clone(), Default::default(), Default::default(), |port| port.os(OsOp::ReadFile, &args, None, None, None));
     assert_eq!(out.map(|v| v.get_path("data").map(std::borrow::Cow::into_owned)), Ok(Some(Value::bytes(b"hi".to_vec()))));
     assert!(end.pending.is_empty() && end.diverged.is_none());
 }
@@ -190,12 +190,12 @@ fn a_changed_os_ask_is_diverged() {
     let port = port();
     let recorded = vec![Exchange::new(os_ask(OsOp::ReadFile, "/a"), os_ok())];
     let other_path = [Value::string("/b")];
-    let (_, end) = port.run_step(recorded.clone(), |port| port.os(OsOp::ReadFile, &other_path, None, None, None));
+    let (_, end) = port.run_step_as(recorded.clone(), Default::default(), Default::default(), |port| port.os(OsOp::ReadFile, &other_path, None, None, None));
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
     let same_path = [Value::string("/a")];
-    let (_, end) = port.run_step(recorded.clone(), |port| port.os(OsOp::WriteFile, &same_path, None, None, None));
+    let (_, end) = port.run_step_as(recorded.clone(), Default::default(), Default::default(), |port| port.os(OsOp::WriteFile, &same_path, None, None, None));
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
-    let (_, end) = port.run_step(recorded, |port| port.os(OsOp::ReadFile, &same_path, Some("k"), None, None));
+    let (_, end) = port.run_step_as(recorded, Default::default(), Default::default(), |port| port.os(OsOp::ReadFile, &same_path, Some("k"), None, None));
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
 }
 
@@ -204,7 +204,7 @@ fn an_os_failure_answer_replays_as_the_same_failure() {
     let port = port();
     let failure = OsError::new(OsErrorKind::NotFound, "no such file");
     let recorded = vec![Exchange::new(os_ask(OsOp::Stat, "/gone"), IoAnswer::Os(Err(failure.clone())))];
-    let (out, end) = port.run_step(recorded, |port| port.os(OsOp::Stat, &[Value::string("/gone")], None, None, None));
+    let (out, end) = port.run_step_as(recorded, Default::default(), Default::default(), |port| port.os(OsOp::Stat, &[Value::string("/gone")], None, None, None));
     assert_eq!(out, Err(failure));
     assert!(end.diverged.is_none());
 }
@@ -230,13 +230,13 @@ fn only_a_streaming_os_ask_carries_the_call_site() {
         entity_id: "singleton".to_string(),
         emit: CallRoutes::default(),
     };
-    let (_, end) = port.run_step(Vec::new(), |port| {
+    let (_, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
         port.set_call_site(Some(site.clone()));
         port.os(OsOp::ReadFile, &[Value::Null], None, None, None)
     });
     let [IoRequest::Os { site: asked, .. }] = end.pending.as_slice() else { panic!("expected a pending os ask") };
     assert!(asked.is_none());
-    let (_, end) = port.run_step(Vec::new(), |port| {
+    let (_, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
         port.set_call_site(Some(site.clone()));
         port.os(OsOp::StdinRead, &[], Some("k"), None, None)
     });
@@ -262,25 +262,25 @@ fn wait_ask(key: Option<&str>, site: Option<CallSite>) -> IoRequest {
 #[test]
 fn a_keyed_wait_under_a_completion_route_carries_the_call_site_and_the_controls_do_not() {
     let port = port();
-    let (_, end) = port.run_step(Vec::new(), |port| {
+    let (_, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
         port.set_call_site(Some(routed_site()));
         port.os(OsOp::Wait, &[Value::Number(7.0)], Some("k"), None, None)
     });
     let [IoRequest::Os { site, .. }] = end.pending.as_slice() else { panic!("expected a pending os ask") };
     assert_eq!(site.as_ref().map(|s| s.emit.success.clone()), Some(Some("DONE".to_string())));
-    let (_, end) = port.run_step(Vec::new(), |port| {
+    let (_, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
         port.set_call_site(Some(routed_site()));
         port.os(OsOp::Wait, &[Value::Number(7.0)], None, None, None)
     });
     let [IoRequest::Os { site, .. }] = end.pending.as_slice() else { panic!("expected a pending os ask") };
     assert!(site.is_none());
-    let (_, end) = port.run_step(Vec::new(), |port| {
+    let (_, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
         port.set_call_site(Some(routed_site()));
         port.os(OsOp::Stat, &[Value::Null], Some("k"), None, None)
     });
     let [IoRequest::Os { site, .. }] = end.pending.as_slice() else { panic!("expected a pending os ask") };
     assert_eq!(site.as_ref().map(|s| s.emit.success.clone()), Some(Some("DONE".to_string())));
-    let (_, end) = port.run_step(Vec::new(), |port| {
+    let (_, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
         port.set_call_site(Some(CallSite { emit: CallRoutes::default(), ..routed_site() }));
         port.os(OsOp::Wait, &[Value::Number(7.0)], Some("k"), None, None)
     });
@@ -308,7 +308,7 @@ fn a_deferred_wait_returns_null_with_the_deferred_verdict_and_a_plain_answer_lea
     let port = port();
     let ask = wait_ask(Some("k"), Some(routed_site()));
     let args = [Value::Number(7.0)];
-    let ((out, verdict), end) = port.run_step(vec![Exchange::new(ask.clone(), IoAnswer::ServiceDeferred)], |port| {
+    let ((out, verdict), end) = port.run_step_as(vec![Exchange::new(ask.clone(), IoAnswer::ServiceDeferred)], Default::default(), Default::default(), |port| {
         port.set_call_site(Some(routed_site()));
         let out = port.os(OsOp::Wait, &args, Some("k"), None, None);
         (out, port.take_call_verdict())
@@ -316,7 +316,7 @@ fn a_deferred_wait_returns_null_with_the_deferred_verdict_and_a_plain_answer_lea
     assert_eq!(out, Ok(Value::Null));
     assert_eq!(verdict, Some(CallVerdict::Deferred));
     assert!(end.pending.is_empty() && end.diverged.is_none());
-    let ((out, verdict), _) = port.run_step(vec![Exchange::new(ask, os_ok())], |port| {
+    let ((out, verdict), _) = port.run_step_as(vec![Exchange::new(ask, os_ok())], Default::default(), Default::default(), |port| {
         port.set_call_site(Some(routed_site()));
         let out = port.os(OsOp::Wait, &args, Some("k"), None, None);
         (out, port.take_call_verdict())
@@ -339,12 +339,12 @@ fn a_secret_ask_for_another_principal_diverges_from_the_recorded_one() {
         IoRequest::Secret { name: "t".into(), principal: Some("u1".into()) },
         IoAnswer::Secret(Ok(Some("v".into()))),
     )];
-    let (value, end) = port.run_step(recorded.clone(), |port| port.secret("t", Some("u1")));
+    let (value, end) = port.run_step_as(recorded.clone(), Default::default(), Default::default(), |port| port.secret("t", Some("u1")));
     assert_eq!(value, Ok(Some(Secret::new("v".to_string()))));
     assert!(end.diverged.is_none());
-    let (_, end) = port.run_step(recorded.clone(), |port| port.secret("t", Some("u2")));
+    let (_, end) = port.run_step_as(recorded.clone(), Default::default(), Default::default(), |port| port.secret("t", Some("u2")));
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
-    let (_, end) = port.run_step(recorded, |port| port.secret("t", None));
+    let (_, end) = port.run_step_as(recorded, Default::default(), Default::default(), |port| port.secret("t", None));
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
 }
 
@@ -425,7 +425,7 @@ fn call_unkeyed(port: &IoPort) -> Result<Value, String> {
 #[test]
 fn keyed_calls_are_all_pending_in_issue_order_and_each_returns_the_deferred_value() {
     let port = port();
-    let ((out, verdict), end) = port.run_step(Vec::new(), |port| {
+    let ((out, verdict), end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
         (
             (call_keyed(&port, "a"), call_keyed(&port, "b"), call_keyed(&port, "c")),
             port.take_call_verdict(),
@@ -440,7 +440,7 @@ fn keyed_calls_are_all_pending_in_issue_order_and_each_returns_the_deferred_valu
 #[test]
 fn control_an_unkeyed_ask_is_the_one_pending_request_and_withholds_every_later_ask() {
     let port = port();
-    let (out, end) = port.run_step(Vec::new(), |port| {
+    let (out, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
         (
             call_unkeyed(&port),
             call_keyed(&port, "a"),
@@ -460,7 +460,7 @@ fn control_an_unkeyed_ask_is_the_one_pending_request_and_withholds_every_later_a
 #[test]
 fn control_an_unkeyed_ask_after_keyed_ones_is_withheld_and_not_recorded() {
     let port = port();
-    let (out, end) = port.run_step(Vec::new(), |port| {
+    let (out, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
         (
             call_keyed(&port, "a"),
             call_unkeyed(&port),
@@ -482,7 +482,7 @@ fn a_keyed_call_is_served_its_answer_by_key_whatever_order_the_journal_holds() {
         vec![answered("b", "B"), answered("a", "A")],
     ] {
         let (out, end) =
-            port.run_step(journal, |port| (call_keyed(&port, "a"), call_keyed(&port, "b")));
+            port.run_step_as(journal, Default::default(), Default::default(), |port| (call_keyed(&port, "a"), call_keyed(&port, "b")));
         assert_eq!(out, expected);
         assert!(end.pending.is_empty() && end.diverged.is_none());
     }
@@ -491,11 +491,11 @@ fn a_keyed_call_is_served_its_answer_by_key_whatever_order_the_journal_holds() {
 #[test]
 fn control_a_keyed_call_whose_request_changed_since_it_was_recorded_diverges() {
     let port = port();
-    let (_, end) = port.run_step(vec![answered("a", "A")], |port| {
+    let (_, end) = port.run_step_as(vec![answered("a", "A")], Default::default(), Default::default(), |port| {
         port.call("svc", "go", &Value::Bool(true), Some("a"), None)
     });
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
-    let (_, end) = port.run_step(vec![answered("a", "A")], |port| call_keyed(&port, "b"));
+    let (_, end) = port.run_step_as(vec![answered("a", "A")], Default::default(), Default::default(), |port| call_keyed(&port, "b"));
     assert!(end.diverged.is_none());
     assert_eq!(end.pending.as_slice(), vec![keyed("b")].as_slice());
 }
@@ -503,7 +503,7 @@ fn control_a_keyed_call_whose_request_changed_since_it_was_recorded_diverges() {
 #[test]
 fn a_key_used_twice_in_one_step_is_a_visible_error_and_the_first_call_stands() {
     let port = port();
-    let (out, end) = port.run_step(Vec::new(), |port| {
+    let (out, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
         (call_keyed(&port, "a"), call_keyed(&port, "a"))
     });
     assert_eq!(out.0, Ok(Value::Null));
@@ -515,7 +515,7 @@ fn a_key_used_twice_in_one_step_is_a_visible_error_and_the_first_call_stands() {
         out.1
     );
     assert_eq!(end.pending.as_slice(), vec![keyed("a")].as_slice());
-    let (out, end) = port.run_step(vec![answered("a", "A")], |port| {
+    let (out, end) = port.run_step_as(vec![answered("a", "A")], Default::default(), Default::default(), |port| {
         (call_keyed(&port, "a"), call_keyed(&port, "a"))
     });
     assert_eq!(out.0, Ok(Value::string("A")));
@@ -532,7 +532,7 @@ fn a_key_used_twice_in_one_step_is_a_visible_error_and_the_first_call_stands() {
 #[test]
 fn cancelling_a_pending_keyed_call_removes_only_that_request_and_the_cancel_asks_nothing() {
     let port = port();
-    let (out, end) = port.run_step(Vec::new(), |port| {
+    let (out, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
         let _ = call_keyed(&port, "a");
         let _ = call_keyed(&port, "b");
         let _ = call_keyed(&port, "c");
@@ -545,13 +545,13 @@ fn cancelling_a_pending_keyed_call_removes_only_that_request_and_the_cancel_asks
 #[test]
 fn control_cancelling_a_key_that_is_not_pending_in_the_step_is_an_ask_of_its_own() {
     let port = port();
-    let (out, end) = port.run_step(Vec::new(), |port| {
+    let (out, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
         let _ = call_keyed(&port, "a");
         port.cancel("zzz")
     });
     assert_eq!(out, Err(AWAITING_HOST.to_string()));
     assert_eq!(end.pending.as_slice(), vec![keyed("a")].as_slice());
-    let (out, end) = port.run_step(Vec::new(), |port| port.cancel("zzz"));
+    let (out, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| port.cancel("zzz"));
     assert_eq!(out, Err(AWAITING_HOST.to_string()));
     assert_eq!(
         end.pending.as_slice(),
@@ -562,7 +562,7 @@ fn control_cancelling_a_key_that_is_not_pending_in_the_step_is_an_ask_of_its_own
 #[test]
 fn a_cancelled_call_replays_without_diverging_from_the_answers_of_the_others() {
     let port = port();
-    let (out, end) = port.run_step(vec![answered("b", "B")], |port| {
+    let (out, end) = port.run_step_as(vec![answered("b", "B")], Default::default(), Default::default(), |port| {
         let _ = call_keyed(&port, "a");
         let kept = call_keyed(&port, "b");
         (kept, port.cancel("a"))
@@ -701,7 +701,7 @@ fn a_sealed_operator_journals_its_output_only_and_a_replay_answers_without_runni
     let seed = seed_of(0x40);
     let runs = Arc::new(AtomicUsize::new(0));
     let port = port().with_entropy(move || Ok(seed));
-    let (first, end) = port.run_step(Vec::new(), |port| {
+    let (first, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
         port.sealed("ecdh/p256-ephemeral", &sealed_args(&peer), &mut ecdh_compute(&peer, Arc::clone(&runs)))
     });
     let first = first.expect("an exchange");
@@ -718,7 +718,7 @@ fn a_sealed_operator_journals_its_output_only_and_a_replay_answers_without_runni
     assert!(text.contains("ecdh/p256-ephemeral") && text.contains(&peer), "control: the operator and its operands are recorded");
 
     let replay_port = port_with_entropy_failing();
-    let (again, end) = replay_port.run_step(end.journal, |port| {
+    let (again, end) = replay_port.run_step_as(end.journal, Default::default(), Default::default(), |port| {
         port.sealed("ecdh/p256-ephemeral", &sealed_args(&peer), &mut ecdh_compute(&peer, Arc::clone(&runs)))
     });
     assert_eq!(again.expect("replayed"), first, "a replay returns the recorded output");
@@ -736,7 +736,7 @@ fn two_sealed_runs_outside_a_replay_draw_different_entropy() {
     let runs = Arc::new(AtomicUsize::new(0));
     let port = port();
     let run = || {
-        port.run_step(Vec::new(), |port| {
+        port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
             port.sealed("ecdh/p256-ephemeral", &sealed_args(&peer), &mut ecdh_compute(&peer, Arc::clone(&runs)))
         })
         .0
@@ -755,16 +755,16 @@ fn a_sealed_replay_whose_operands_changed_diverges_and_a_drawing_failure_is_an_e
     let runs = Arc::new(AtomicUsize::new(0));
     let recorded = {
         let port = port();
-        port.run_step(Vec::new(), |port| {
+        port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
             port.sealed("ecdh/p256-ephemeral", &sealed_args(&peer), &mut ecdh_compute(&peer, Arc::clone(&runs)))
         })
         .1
         .journal
     };
     let port = port_with_entropy_failing();
-    let (out, end) = port.run_step(recorded, |port| port.sealed("ecdh/p256-ephemeral", &sealed_args("AAAA"), &mut ecdh_compute(&peer, Arc::clone(&runs))));
+    let (out, end) = port.run_step_as(recorded, Default::default(), Default::default(), |port| port.sealed("ecdh/p256-ephemeral", &sealed_args("AAAA"), &mut ecdh_compute(&peer, Arc::clone(&runs))));
     assert!(out.is_err() && matches!(end.diverged, Some(ResumeError::Diverged { .. })));
-    let (out, end) = port.run_step(Vec::new(), |port| {
+    let (out, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
         port.sealed("ecdh/p256-ephemeral", &sealed_args(&peer), &mut ecdh_compute(&peer, Arc::clone(&runs)))
     });
     assert_eq!(out, Err("a replay never draws entropy".to_string()));
@@ -774,7 +774,7 @@ fn a_sealed_replay_whose_operands_changed_diverges_and_a_drawing_failure_is_an_e
 
 fn recorded_service_call() -> Vec<Exchange> {
     let port = port();
-    let (_, end) = port.run_step(Vec::new(), |port| call_unkeyed(&port));
+    let (_, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| call_unkeyed(&port));
     let request = end.pending[0].clone();
     vec![Exchange::new(request, IoAnswer::Service(Ok(Value::Null)))]
 }
@@ -782,7 +782,7 @@ fn recorded_service_call() -> Vec<Exchange> {
 #[test]
 fn g_orb_565_a_service_ask_that_diverges_names_the_divergence() {
     let port = port();
-    let (out, end) = port.run_step(recorded_service_call(), |port| port.call("other", "go", &Value::Null, None, None));
+    let (out, end) = port.run_step_as(recorded_service_call(), Default::default(), Default::default(), |port| port.call("other", "go", &Value::Null, None, None));
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
     let message = out.unwrap_err();
     assert!(message.contains("the replayed step asked for"), "{message}");
@@ -791,7 +791,7 @@ fn g_orb_565_a_service_ask_that_diverges_names_the_divergence() {
 #[test]
 fn g_orb_565_a_secret_ask_that_diverges_names_the_divergence_and_a_later_ask_repeats_it() {
     let port = port();
-    let (out, end) = port.run_step(recorded_service_call(), |port| (port.secret("k", None), port.clock()));
+    let (out, end) = port.run_step_as(recorded_service_call(), Default::default(), Default::default(), |port| (port.secret("k", None), port.clock()));
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
     assert!(out.0.unwrap_err().contains("the replayed step asked for"));
     assert!(out.1.unwrap_err().contains("the replayed step asked for"));
@@ -800,7 +800,7 @@ fn g_orb_565_a_secret_ask_that_diverges_names_the_divergence_and_a_later_ask_rep
 #[test]
 fn control_g_orb_565_a_withheld_ask_without_divergence_keeps_the_suspend_string() {
     let port = port();
-    let (out, end) = port.run_step(Vec::new(), |port| (call_unkeyed(&port), port.clock()));
+    let (out, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| (call_unkeyed(&port), port.clock()));
     assert!(end.diverged.is_none());
     assert_eq!(out.0, Err(AWAITING_HOST.to_string()));
     assert_eq!(out.1, Err(AWAITING_HOST.to_string()));
@@ -812,10 +812,10 @@ fn g_orb_565_a_sealed_replay_that_diverges_names_the_divergence() {
     let runs = Arc::new(AtomicUsize::new(0));
     let recorded = {
         let port = port();
-        port.run_step(Vec::new(), |port| port.sealed("ecdh/p256-ephemeral", &sealed_args(&peer), &mut ecdh_compute(&peer, Arc::clone(&runs)))).1.journal
+        port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| port.sealed("ecdh/p256-ephemeral", &sealed_args(&peer), &mut ecdh_compute(&peer, Arc::clone(&runs)))).1.journal
     };
     let port = port();
-    let (out, _) = port.run_step(recorded, |port| port.sealed("ecdh/p256-ephemeral", &sealed_args("AAAA"), &mut ecdh_compute(&peer, Arc::clone(&runs))));
+    let (out, _) = port.run_step_as(recorded, Default::default(), Default::default(), |port| port.sealed("ecdh/p256-ephemeral", &sealed_args("AAAA"), &mut ecdh_compute(&peer, Arc::clone(&runs))));
     assert!(out.unwrap_err().contains("the replayed step asked for"));
 }
 
@@ -931,14 +931,14 @@ fn ask_delete(port: &IoPort) -> (bool, bool) {
 #[test]
 fn an_answer_an_earlier_run_of_the_step_claimed_is_answered_again() {
     let journal = vec![Exchange::new(delete_row(), IoAnswer::Deleted(Ok(())))];
-    let (first, end) = port().run_step(journal, ask_delete);
+    let (first, end) = port().run_step_as(journal, Default::default(), Default::default(), ask_delete);
     assert_eq!(first, (false, false), "control: the first claim is new");
-    let (second, _) = port().run_step(end.journal, ask_delete);
+    let (second, _) = port().run_step_as(end.journal, Default::default(), Default::default(), ask_delete);
     assert_eq!(second, (true, false));
 }
 
 #[test]
 fn control_an_ask_with_no_answer_is_withheld_and_not_answered_again() {
-    let (asked, _) = port().run_step(Vec::new(), ask_delete);
+    let (asked, _) = port().run_step_as(Vec::new(), Default::default(), Default::default(), ask_delete);
     assert_eq!(asked, (false, true));
 }

@@ -210,6 +210,8 @@ struct Served {
     answer: Arc<dyn CompletionAnswerer>,
     asked: Arc<Mutex<Vec<(String, CallSite)>>>,
     ran: Arc<Mutex<Vec<(String, Vec<String>)>>>,
+    /// Every live item the host publishes of a step it did not wait for: its event, whom it goes to, and that tab.
+    published: Arc<Mutex<Vec<(String, crate::effects::LiveTarget, Option<String>)>>>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
 }
 
@@ -244,9 +246,14 @@ fn served_deferring_with(schema: OrbitalSchema, config: KernelConfig, also: impl
         })
     };
     let ran: Arc<Mutex<Vec<(String, Vec<String>)>>> = Arc::default();
+    let published: Arc<Mutex<Vec<(String, crate::effects::LiveTarget, Option<String>)>>> = Arc::default();
     let done: Arc<CompletionDone> = {
-        let ran = Arc::clone(&ran);
-        Arc::new(move |_: &CallSite, event: &str, _: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
+        let (ran, published, publishing) = (Arc::clone(&ran), Arc::clone(&published), Arc::downgrade(&kernel));
+        Arc::new(move |site: &CallSite, event: &str, payload: &Value, client: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
+            if let (Some(kernel), Ok(outcomes)) = (publishing.upgrade(), &result) {
+                let stepped = crate::kernel::HostRan { orbital: None, trait_name: &site.trait_name, event, payload, entity_id: None };
+                published.lock().unwrap().extend(kernel.completion_publish(&stepped, outcomes, client).into_iter().map(|item| (item.event.clone(), item.target, item.origin_client_id.clone())));
+            }
             let stepped = result
                 .map(|outcomes| outcomes.iter().filter(|(_, step)| step.executed).map(|(name, _)| name.clone()).collect::<Vec<String>>())
                 .unwrap_or_default();
@@ -255,7 +262,7 @@ fn served_deferring_with(schema: OrbitalSchema, config: KernelConfig, also: impl
     };
     let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done));
     handles.completions.set_sink(sink.clone());
-    Served { kernel, sink, answer, asked, ran, _handles: handles }
+    Served { kernel, sink, answer, asked, ran, published, _handles: handles }
 }
 
 fn complete_on_a_thread(served: &Served, (key, site): (String, CallSite)) -> std::thread::JoinHandle<()> {
@@ -937,4 +944,164 @@ fn a_program_wide_run_continued_for_a_viewer_keeps_its_asker_on_the_second_hop()
 #[test]
 fn control_the_first_hop_of_a_program_wide_run_reads_its_asker() {
     assert_eq!(asked_row(true), "alice");
+}
+
+// EXEC-QUEUE-14: a held message replays as its own run, under the requester that sent it, whoever's step released it.
+
+/// `Line` (boot page) goes `idle` -ASK-> `asked` (a deferred ask) -DONE-> `ready` -PING-> `one`, where it writes who it
+/// works for. `PING` is the server trait `Desk`'s.
+fn releasing_program() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "waiting", "typeContractVersion": 1, "orbitals": [{
+        "name": "Work",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "who", "type": "string" }] },
+        "traits": [
+            { "name": "Desk", "linkedEntity": "Job",
+              "emits": [{ "event": "ASK", "scope": "external" }, { "event": "PING", "scope": "external" }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "SEND_ASK", "effects": [["emit", "ASK", {}]] },
+                  { "from": "idle", "to": "idle", "event": "SEND_PING", "effects": [["emit", "PING", {}]] }] } },
+            { "name": "Page", "linkedEntity": "Job", "dispatch": "client",
+              "listens": [{ "event": "TOLD", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Line" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "HEARD" }] } },
+            { "name": "Line", "linkedEntity": "Job",
+              "emits": [{ "event": "TOLD", "scope": "external", "payloadSchema": [{ "name": "who", "type": "string" }] }],
+              "listens": [
+                  { "event": "ASK", "triggers": "ASK", "source": { "kind": "trait", "trait": "Desk" } },
+                  { "event": "PING", "triggers": "PING", "source": { "kind": "trait", "trait": "Desk" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asked" }, { "name": "ready" }, { "name": "one" }], "transitions": [
+                  { "from": "idle", "to": "asked", "event": "ASK", "effects": [["os/wait", 7, { "key": "w", "emit": { "success": "DONE" } }]] },
+                  { "from": "asked", "to": "ready", "event": "DONE" },
+                  { "from": "ready", "to": "one", "event": "PING", "effects": [["set", "@entity.who", "@user.id"], ["emit", "TOLD", { "who": "@user.id" }]] }] } }],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Page" }] }, { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
+    .unwrap()
+}
+
+/// Who `Line` works for in the message `sender` sent while it waited for the answer to the ask alice caused.
+fn held_message_of(sender: &str) -> String {
+    held_message_after(sender, |_| ())
+}
+
+/// [`held_message_of`], with `between` run after the ask and before the message.
+fn held_message_after(sender: &str, between: impl FnOnce(&RuntimeKernel)) -> String {
+    held_message_told(sender, between).0
+}
+
+/// Who the held message ran as, and the tab each `TOLD` it answered with went to.
+fn held_message_told(sender: &str, between: impl FnOnce(&RuntimeKernel)) -> (String, Vec<(crate::effects::LiveTarget, Option<String>)>) {
+    held_message_among(sender, between, |kernel| {
+        identity::sign_in_as(kernel, "s1", "alice", json!({}));
+        identity::sign_in_as(kernel, "s2", "bob", json!({}));
+    })
+}
+
+/// [`held_message_told`] with whoever `visitors` signs in.
+fn held_message_among(sender: &str, between: impl FnOnce(&RuntimeKernel), visitors: impl FnOnce(&RuntimeKernel)) -> (String, Vec<(crate::effects::LiveTarget, Option<String>)>) {
+    let served = served_deferring_with(releasing_program(), KernelConfig::default(), |kernel| {
+        identity::enable(kernel, &[]);
+        visitors(kernel);
+    });
+    let send = |session: &str, event: &str| {
+        crate::support::door::run_as(&served.kernel.host_turn(Some(session)), Some(session), "Desk", None, event, Value::Null).unwrap();
+    };
+    let line = || served.kernel.program_turn().snapshot_trait("Line", None);
+    send("s1", "SEND_ASK");
+    until("the line waits for its answer", || !served.kernel.owner_work_in_flight() && line().state == "asked" && !served.asked.lock().unwrap().is_empty());
+    between(&served.kernel);
+    send(sender, "SEND_PING");
+    settled(&served.kernel);
+    assert_eq!((line().state.as_str(), table(&served.kernel, "messagesPostponed")), ("asked", 1));
+    let (key, site) = served.asked.lock().unwrap()[0].clone();
+    served.sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))));
+    until("the held message stepped", || !served.kernel.owner_work_in_flight() && line().state == "one");
+    settled(&served.kernel);
+    let told = served.published.lock().unwrap().iter().filter(|(event, ..)| event == "TOLD").map(|(_, target, tab)| (*target, tab.clone())).collect();
+    (serde_json::to_value(&line().entity).unwrap()["who"].as_str().unwrap_or("nobody").to_string(), told)
+}
+
+#[test]
+fn a_held_message_runs_as_the_person_who_sent_it_not_the_one_whose_answer_released_it() {
+    assert_eq!(held_message_of("s2"), "bob");
+}
+
+#[test]
+fn control_a_held_message_of_the_person_whose_answer_released_it_runs_as_them() {
+    assert_eq!(held_message_of("s1"), "alice");
+}
+
+/// The tab that asked is another person's by the time it sends the message that waits.
+#[test]
+fn a_held_message_of_a_tab_another_person_signed_in_on_runs_as_the_new_person() {
+    let ran_as = held_message_after("s1", |kernel| identity::sign_in_as(kernel, "s1", "bob", json!({})));
+    assert_eq!(ran_as, "bob");
+}
+
+/// What the held message answers goes to the tab that sent it, never to the one whose answer released it.
+#[test]
+fn a_held_messages_answer_reaches_the_tab_that_sent_it_alone() {
+    let (_, told) = held_message_told("s2", |_| ());
+    assert_eq!(told, [(crate::effects::LiveTarget::Origin, Some("s2".to_string()))]);
+}
+
+#[test]
+fn control_a_held_messages_answer_to_the_releasing_tab_reaches_that_tab() {
+    let (_, told) = held_message_told("s1", |_| ());
+    assert_eq!(told, [(crate::effects::LiveTarget::Origin, Some("s1".to_string()))]);
+}
+
+/// `Line` takes `PING` once ready, then `LATE` before `NEXT`; its state says in which order the two stepped it.
+fn ordering_program() -> OrbitalSchema {
+    let from_desk = |event: &str| json!({ "event": event, "triggers": event, "source": { "kind": "trait", "trait": "Desk" } });
+    let send = |event: &str| json!({ "from": "idle", "to": "idle", "event": format!("SEND_{event}"), "effects": [["emit", event, {}]] });
+    let events = ["ASK", "LATE", "PING", "NEXT"];
+    let (emits, sends, listens) = (events.map(|event| json!({ "event": event, "scope": "external" })), events.map(send), events.map(from_desk));
+    from_json_value(&json!({ "name": "ordering", "typeContractVersion": 1, "orbitals": [{
+        "name": "Work",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [
+            { "name": "Desk", "linkedEntity": "Job",
+              "emits": emits,
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": sends } },
+            { "name": "Line", "linkedEntity": "Job",
+              "listens": listens,
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asked" }, { "name": "ready" }, { "name": "one" }, { "name": "late" }, { "name": "in_order" }, { "name": "overtaken" }], "transitions": [
+                  { "from": "idle", "to": "asked", "event": "ASK", "effects": [["os/wait", 7, { "key": "w", "emit": { "success": "DONE" } }]] },
+                  { "from": "asked", "to": "ready", "event": "DONE" },
+                  { "from": "ready", "to": "one", "event": "PING" },
+                  { "from": "one", "to": "late", "event": "LATE" },
+                  { "from": "one", "to": "overtaken", "event": "NEXT" },
+                  { "from": "late", "to": "in_order", "event": "NEXT" }] } }],
+        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
+    .unwrap()
+}
+
+/// A message held a second time keeps its place before the ones that arrived after it (EXEC-QUEUE-14).
+#[test]
+fn a_message_held_twice_steps_before_the_ones_that_came_after_it() {
+    let served = served_deferring_with(ordering_program(), KernelConfig::default(), |kernel| {
+        identity::enable(kernel, &[]);
+        identity::sign_in_as(kernel, "s1", "alice", json!({}));
+        identity::sign_in_as(kernel, "s2", "bob", json!({}));
+    });
+    let send = |session: &str, event: &str| {
+        crate::support::door::run_as(&served.kernel.host_turn(Some(session)), Some(session), "Desk", None, event, Value::Null).unwrap();
+        settled(&served.kernel);
+    };
+    let state = || served.kernel.program_turn().snapshot_trait("Line", None).state;
+    send("s1", "SEND_ASK");
+    until("the line waits for its answer", || state() == "asked" && !served.asked.lock().unwrap().is_empty());
+    for event in ["SEND_LATE", "SEND_PING", "SEND_NEXT"] {
+        send("s2", event);
+    }
+    assert_eq!(table(&served.kernel, "messagesPostponed"), 3);
+    let (key, site) = served.asked.lock().unwrap()[0].clone();
+    served.sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))));
+    until("every held message stepped", || !served.kernel.owner_work_in_flight() && ["in_order", "overtaken"].contains(&state().as_str()));
+    assert_eq!(state(), "in_order");
+}
+
+/// Two signed-out visitors, each in a session of their own: the answer to the held message is its sender's alone.
+#[test]
+fn a_held_message_of_one_signed_out_visitor_answers_that_visitor_alone() {
+    let (_, told) = held_message_among("s2", |_| (), |_| ());
+    assert_eq!(told, [(crate::effects::LiveTarget::Origin, Some("s2".to_string()))]);
 }

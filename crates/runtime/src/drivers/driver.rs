@@ -457,7 +457,7 @@ mod tests {
     fn run(journal: Vec<Exchange>) -> (DriveEnd, Vec<IoRequest>) {
         let port = IoPort::new(Arc::new(HostAnswered), None, None);
         let (mut driver, step) = Toy::start();
-        let (end, step_end) = port.run_step(journal, |stepping| {
+        let (end, step_end) = port.run_step_as(journal, Default::default(), Default::default(), |stepping| {
             drive(stepping, &mut driver, step, DriveContext::default())
         });
         assert!(step_end.diverged.is_none());

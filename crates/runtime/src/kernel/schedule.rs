@@ -415,7 +415,6 @@ impl RuntimeKernel {
         }
         *self.schedule.write() = Some((schedule, label.to_string()));
         self.owners.note_followed();
-        self.store_calls.follow(self.schedule_tap_at(None));
     }
 
     /// The schedule this kernel follows and the label it goes by in it: the one lookup of it. A kernel that follows none

@@ -1,6 +1,7 @@
 //! EXEC-CONC-14: a message that is part of the work its receiver waits on is refused, at every hop.
 
 use super::*;
+use super::store_call_tests::settled;
 use crate::kernel::process::Sender;
 use crate::entity_source::{EntitySource, InMemoryEntityCache};
 use crate::kernel::viewer_dispatch::{DispatchName, DispatchStart, PostTo, ViewerDispatch, ViewerReply};
@@ -61,6 +62,8 @@ fn reading_program() -> serde_json::Value {
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "READ",
                     "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
+                  { "from": "idle", "to": "idle", "event": "READ_OTHER",
+                    "effects": [["fetch", "Ticket", { "id": "t2", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
                   { "from": "idle", "to": "idle", "event": "SEEN" },
                   { "from": "idle", "to": "idle", "event": "UNSEEN" }] } }],
           "pages": [] },
@@ -327,7 +330,10 @@ fn read_from(kernel: &RuntimeKernel, firing: Option<(String, String)>) -> Dispat
     let turn = kernel.mailbox_turn(mailbox(kernel.owner_pool(), ProcessId::Program, None, firing));
     let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
     match turn.start_dispatch("Beat", None, "READ", Value::Null, None, None) {
-        Ok(Progress::Await { continuation, .. }) => continuation,
+        Ok(Progress::Await { continuation, .. }) => {
+            settled(kernel);
+            continuation
+        }
         other => panic!("the read did not park on its store call: {other:?}"),
     }
 }
@@ -370,9 +376,103 @@ fn frame_process_after_rest_and_after_landing() -> (bool, bool) {
         pool.procs.with(&frame(&key), |proc| proc.queued = false);
         pool.rest(&frame(&key));
         let open = pool.procs.has(&frame(&key));
-        kernel.store_calls.land(&key, &Default::default());
+        kernel.fail_store_call(&key, crate::kernel::call::Down::NoReply);
+        settled(&kernel);
+        pool.drain_turn(&frame(&key), 8);
         (open, pool.procs.placed(&frame(&key)))
     })
+}
+
+// EXEC-STORE-4: the driver an entity's `store` names is one process, there while it keeps a call.
+#[test]
+fn a_store_driver_is_a_process_while_it_keeps_a_call() {
+    bounded(|| {
+        let kernel = reading();
+        let pool = Arc::clone(kernel.owner_pool());
+        assert!(pool.driver_processes().is_empty(), "control: no driver was asked yet");
+        let opened = read_from(&kernel, None);
+        assert_eq!(pool.driver_processes(), [ProcessId::driver("Rows")]);
+        kernel.fail_store_call(opened.parked_on_call().expect("parked on the store call").key(), crate::kernel::call::Down::NoReply);
+        settled(&kernel);
+        assert!(pool.driver_processes().is_empty(), "the driver's process outlived what it kept");
+    });
+}
+
+/// Row `k1` waits on call C, whose work reads a ticket `other` is or is not being read already, and holds in its mailbox
+/// host work of the open read's own. Whether that work is refused once the driver has judged the read.
+fn work_of_the_leader_at_a_caller_of_the_follower(same_read: bool, blocked: bool) -> bool {
+    bounded(move || {
+        let kernel = reading();
+        let pool = Arc::clone(kernel.owner_pool());
+        let lead = read_from(&kernel, None);
+        let lead = lead.parked_on_call().expect("parked on the store call").key().to_string();
+        let frame_call = pool.frame_call(&lead).expect("the open read's frame");
+        frame_call.book("work");
+        frame_call.park();
+        settled(&kernel);
+        let driver = ProcessId::driver("Rows");
+        hold_mailbox(&pool, &driver);
+        let call = Arc::new(crate::kernel::process::CallChain::of(u64::MAX, line("k1")));
+        let mut asking = mailbox(&pool, viewer(), None, None);
+        let tags = Arc::get_mut(&mut asking).expect("unshared");
+        tags.origin = tags.origin.also(Work::Call(Arc::clone(&call)));
+        let follower = {
+            let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
+            match kernel.mailbox_turn(asking).start_dispatch("Beat", None, if same_read { "READ" } else { "READ_OTHER" }, Value::Null, None, None) {
+                Ok(Progress::Await { continuation, .. }) => continuation,
+                other => panic!("the read did not park on its store call: {other:?}"),
+            }
+        };
+        call.publish(1, OwnerPool::waited(&follower).into());
+        // Blocked in its turn on its host's answer: the mailbox stays taken and no turn of the row's comes to judge it.
+        if blocked {
+            hold_mailbox(&pool, &line("k1"));
+        }
+        pool.procs.with_or_new(&line("k1"), |proc| {
+            if blocked {
+                proc.asking = 1;
+                proc.answering.push(super::super::process_drive::AskId::of_parked(line("k1")));
+            } else {
+                proc.held = 1;
+            }
+            proc.waits.push((2, vec![Work::Call(call)]));
+        });
+        let _ = pool.mail(line("k1"), OwnerMessage::HostRun { work: Box::new(|_| {}), context: Arc::default(), kind: MessageKind::HostRun, origin: Origin::root().also(frame_work(&lead)) });
+        if !blocked {
+            pool.drain_turn(&line("k1"), 8);
+        }
+        assert_eq!(queue_len(&pool, &line("k1")), 1, "control: nothing rests on the open read before the driver judges the second one");
+        pool.procs.with(&driver, |proc| proc.queued = false);
+        pool.wake_process(&driver);
+        settled(&kernel);
+        if !blocked && pool.procs.with(&line("k1"), |proc| proc.queued).unwrap_or(false) {
+            pool.drain_turn(&line("k1"), 8);
+        }
+        queue_len(&pool, &line("k1")) == 0
+    })
+}
+
+// EXEC-CONC-14: a read that follows another waits on it from the driver's turn on, after its asker parked: whoever waits
+// on that asker judges its mailbox again.
+#[test]
+fn a_caller_judges_its_mailbox_again_once_the_read_it_waits_behind_follows_another() {
+    assert!(work_of_the_leader_at_a_caller_of_the_follower(true, false), "the leader's work stays queued at a process that waits on it: a cycle nobody ends");
+}
+
+#[test]
+fn control_a_read_of_another_row_leaves_the_callers_mailbox_as_it_was() {
+    assert!(!work_of_the_leader_at_a_caller_of_the_follower(false, false));
+}
+
+// EXEC-CONC-14: a process blocked on its host's answer is judged when what it waits on moves, since it takes no message.
+#[test]
+fn a_caller_blocked_on_its_hosts_answer_is_judged_once_its_read_follows_another() {
+    assert!(work_of_the_leader_at_a_caller_of_the_follower(true, true), "the leader's work stays queued at a blocked process that waits on it");
+}
+
+#[test]
+fn control_a_read_of_another_row_leaves_a_blocked_callers_mailbox_as_it_was() {
+    assert!(!work_of_the_leader_at_a_caller_of_the_follower(false, true));
 }
 
 // The frame's own process holds its call's chain, works and askers, so it lives as long as the call.
@@ -400,8 +500,9 @@ fn shared_pass_carries_the_followers(firing: Option<(String, String)>) -> bool {
         let leader = read_from(&kernel, None);
         let call = leader.parked_on_call().expect("parked on the store call");
         // The driver's run has parked on its own work: an identical read may now follow it.
-        kernel.store_calls.book(call.key(), "work");
-        kernel.store_calls.park(call);
+        let asked = pool.frame_call(call.key()).expect("the frame holds its call");
+        asked.book("work");
+        asked.park();
         let follower = read_from(&kernel, firing);
         let followed = follower.parked_on_call().expect("parked on the store call");
         assert!(followed.follows() && followed.key() == call.key(), "the second read did not follow the first");
@@ -683,7 +784,7 @@ fn call_to_a_held_instance(serves: Option<&'static str>) -> Reached {
         hold_mailbox(&pool, &line("k1"));
         pool.procs.with(&line("k1"), |proc| {
             proc.held = 1;
-            proc.instances.push(HeldInstance { trait_name, row: "k1".to_string(), waits_on: Some("f".to_string()) });
+            proc.instances.push(HeldInstance { trait_name, row: "k1".to_string(), waits_on: Some(crate::kernel::store_park::StoreCall::new("f", None)) });
         });
         let turn = kernel.mailbox_turn(mailbox(&pool, viewer(), serves, None));
         let sent = call_row(&turn, "k1");
@@ -982,4 +1083,307 @@ fn every_message_kind_has_one_origin() {
         let (_tagged, pass) = pass_of(kernel.owner_pool(), &key);
         assert_origin(&pass.message, &[Work::Program, tick_work()]);
     });
+}
+
+/// Whether the frame holds a record after its queued driver pass is taken, the call having ended first or not.
+fn record_after_the_queued_pass(ended: bool) -> bool {
+    bounded(move || {
+        let kernel = reading();
+        let pool = Arc::clone(kernel.owner_pool());
+        let opened = read_from(&kernel, None);
+        let key = opened.parked_on_call().expect("parked on the store call").key().to_string();
+        if ended {
+            kernel.fail_store_call(&key, crate::kernel::call::Down::NoReply);
+            settled(&kernel);
+        }
+        let queued = queue_len(&pool, &frame(&key));
+        assert_eq!(queued, if ended { 2 } else { 1 }, "control: the pass is queued, ahead of the ended call's notice");
+        pool.drain_turn(&frame(&key), 1);
+        assert_eq!(queue_len(&pool, &frame(&key)), queued - 1, "control: the pass was taken");
+        kernel.records.holds(crate::kernel::process::ProcessRef::StoreCall(&key))
+    })
+}
+
+// EXEC-STORE-4: a pass still queued when its call has ended does not run.
+#[test]
+fn a_driver_pass_queued_behind_its_calls_end_does_not_run() {
+    assert!(!record_after_the_queued_pass(true), "the ended call's pass opened its frame's record");
+}
+
+#[test]
+fn control_a_driver_pass_of_an_open_call_opens_its_frames_record() {
+    assert!(record_after_the_queued_pass(false));
+}
+
+/// Whether the frame holds a record after its queued driver pass is taken, the program registered again first or not,
+/// the driver not yet told.
+fn record_after_a_registration(registered: bool) -> bool {
+    bounded(move || {
+        let kernel = reading();
+        let pool = Arc::clone(kernel.owner_pool());
+        let opened = read_from(&kernel, None);
+        let key = opened.parked_on_call().expect("parked on the store call").key().to_string();
+        hold_mailbox(&pool, &ProcessId::driver("Rows"));
+        if registered {
+            kernel.reregister_schema(orbital_core_base::json_value::from_json_value(&reading_program()).unwrap()).unwrap();
+        }
+        pool.drain_turn(&frame(&key), 1);
+        kernel.records.holds(crate::kernel::process::ProcessRef::StoreCall(&key))
+    })
+}
+
+// EXEC-STORE-4: a pass released under an older registration does not run, though its driver has not heard yet.
+#[test]
+fn a_driver_pass_taken_after_its_program_was_registered_again_does_not_run() {
+    assert!(!record_after_a_registration(true), "a pass of the old registration ran under the new program");
+}
+
+#[test]
+fn control_a_driver_pass_of_the_registered_program_runs() {
+    assert!(record_after_a_registration(false));
+}
+
+/// What the asker of a read hears once its driver's turn on the read's end has run, that turn panicking or not.
+fn heard_after_the_drivers_turn(panics: bool) -> Option<crate::kernel::call::Down> {
+    bounded(move || {
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let trips = Arc::clone(&armed);
+        let config = crate::config::KernelConfig {
+            clock: Some(Arc::new(move || {
+                assert!(!trips.swap(false, std::sync::atomic::Ordering::SeqCst), "an injected driver turn panic");
+                orbital_core_base::time_util::now_millis_f64()
+            })),
+            ..Default::default()
+        };
+        let kernel = super::store_call_tests::served_configured(true, reading_program(), config);
+        let pool = Arc::clone(kernel.owner_pool());
+        let opened = read_from(&kernel, None);
+        let call = opened.parked_on_call().expect("parked on the store call");
+        let driver = ProcessId::driver("Rows");
+        hold_mailbox(&pool, &driver);
+        kernel.fail_store_call(call.key(), crate::kernel::call::Down::NoReply);
+        armed.store(panics, std::sync::atomic::Ordering::SeqCst);
+        pool.drain_turn(&driver, 1);
+        assert!(!armed.load(std::sync::atomic::Ordering::SeqCst), "control: the driver's turn read the clock");
+        call.reply().and_then(Result::err)
+    })
+}
+
+#[test]
+fn a_driver_turn_that_panics_answers_the_asks_it_held() {
+    assert!(matches!(heard_after_the_drivers_turn(true), Some(crate::kernel::call::Down::Ended(_))), "the ask waits for ever");
+}
+
+#[test]
+fn control_a_driver_turn_that_runs_ends_the_ask_as_its_mail_says() {
+    assert!(matches!(heard_after_the_drivers_turn(false), Some(crate::kernel::call::Down::NoReply)));
+}
+
+// The call's booked work is the driver's own state: a booking made off its turn reaches it as mail.
+#[test]
+fn a_booking_reaches_its_driver_as_mail() {
+    bounded(|| {
+        let kernel = reading();
+        let pool = Arc::clone(kernel.owner_pool());
+        let opened = read_from(&kernel, None);
+        let key = opened.parked_on_call().expect("parked on the store call").key().to_string();
+        let driver = ProcessId::driver("Rows");
+        hold_mailbox(&pool, &driver);
+        pool.frame_call(&key).expect("the frame holds its call").book("work");
+        assert_eq!((queue_len(&pool, &driver), kernel.store_call_counts().1), (1, 0), "the booking was written past the driver");
+        pool.procs.with(&driver, |proc| proc.queued = false);
+        settled(&kernel);
+        assert_eq!(kernel.store_call_counts().1, 1);
+    });
+}
+
+/// Whether the driver pass of a read asked by a turn, measured or not, is measured.
+fn pass_is_measured(measured: bool) -> bool {
+    bounded(move || {
+        let kernel = reading();
+        let pool = Arc::clone(kernel.owner_pool());
+        let turn = kernel.mailbox_turn(mailbox(&pool, ProcessId::Program, None, None));
+        // A message's turn steps in the context it entered; the run it starts takes that one's meter.
+        let _entered = turn.enter_program_step(true);
+        if measured {
+            turn.measure();
+        }
+        let opened = {
+            let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
+            match turn.start_dispatch("Beat", None, "READ", Value::Null, None, None) {
+                Ok(Progress::Await { continuation, .. }) => continuation,
+                other => panic!("the read did not park on its store call: {other:?}"),
+            }
+        };
+        settled(&kernel);
+        let key = opened.parked_on_call().expect("parked on the store call").key().to_string();
+        match pass_of(&pool, &key).1.message {
+            OwnerMessage::Pass(pass) => pass.context.run_scratch().cost.is_open(),
+            _ => unreachable!("pass_of answers a driver pass"),
+        }
+    })
+}
+
+// EXEC-COST-1: a store ask's driver pass is measured when its asker is.
+#[test]
+fn a_measured_askers_driver_pass_is_measured() {
+    assert!(pass_is_measured(true), "the asker's cost scope was lost on the way to the driver");
+}
+
+#[test]
+fn control_an_unmeasured_askers_driver_pass_is_not_measured() {
+    assert!(!pass_is_measured(false));
+}
+
+/// What work serving `serves` (the leader's read, when `true`) meets at row `k1`, whose turn is parked holding its instance
+/// on a read that came to follow the leader's only after the hold was taken: the refusal, empty when it is called.
+fn reach_of_a_row_held_on_a_following_read(serves_leader: bool) -> String {
+    bounded(move || {
+        let mut program = reading_program();
+        let rows = rows_program()["orbitals"][0].clone();
+        program["orbitals"].as_array_mut().expect("orbitals").push(rows);
+        let kernel = super::store_call_tests::served_on(true, program);
+        let pool = Arc::clone(kernel.owner_pool());
+        let lead = read_from(&kernel, None);
+        let lead = lead.parked_on_call().expect("parked on the store call").key().to_string();
+        let frame_call = pool.frame_call(&lead).expect("the open read's frame");
+        frame_call.book("work");
+        frame_call.park();
+        settled(&kernel);
+        let driver = ProcessId::driver("Rows");
+        hold_mailbox(&pool, &driver);
+        let follower = {
+            let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
+            match kernel.mailbox_turn(mailbox(&pool, viewer(), None, None)).start_dispatch("Beat", None, "READ", Value::Null, None, None) {
+                Ok(Progress::Await { continuation, .. }) => continuation,
+                other => panic!("the read did not park on its store call: {other:?}"),
+            }
+        };
+        let call = follower.parked_on_call().expect("parked on the store call");
+        assert!(!call.follows(), "control: the hold is taken before the driver judged the read");
+        let row = kernel.message_turn(line("k1"));
+        let _held = row.hold_parked_turn(None, Some(("Line".to_string(), "k1".to_string())), Some(call));
+        pool.procs.with(&driver, |proc| proc.queued = false);
+        pool.wake_process(&driver);
+        settled(&kernel);
+        assert!(call.follows() && call.key() == lead, "control: the second read follows the first");
+        let other = "another-read".to_string();
+        let serves = if serves_leader { &lead } else { &other };
+        let turn = kernel.mailbox_turn(mailbox(&pool, viewer(), Some(serves), None));
+        match turn.unit_owner("Line", Some("k1")) {
+            Ok(UnitOwner::Call(..)) => String::new(),
+            Ok(_) => panic!("the row is another process: it is called"),
+            Err(error) => error.to_string(),
+        }
+    })
+}
+
+// P-058 L2: a row held on a read that follows another waits on the leader's call, whenever the follow happened.
+#[test]
+fn work_of_the_leaders_read_is_refused_at_a_row_held_on_its_follower() {
+    let told = reach_of_a_row_held_on_a_following_read(true);
+    assert!(told.contains("a unit parked on store ask"), "not refused: {told:?}");
+}
+
+#[test]
+fn control_work_of_another_read_calls_a_row_held_on_a_follower() {
+    assert_eq!(reach_of_a_row_held_on_a_following_read(false), "");
+}
+
+/// Whether a read follows the open read of the same row, whose call waits on the asker's own work (`own`) or on other work.
+fn follows_a_read_that_waits(own: bool) -> bool {
+    bounded(move || {
+        let kernel = reading();
+        let pool = Arc::clone(kernel.owner_pool());
+        let lead = read_from(&kernel, None);
+        let lead = lead.parked_on_call().expect("parked on the store call").key().to_string();
+        let frame_call = pool.frame_call(&lead).expect("the open read's frame");
+        frame_call.book("work");
+        frame_call.park();
+        settled(&kernel);
+        let waited = if own { "outer" } else { "another" };
+        frame_call.chain().expect("the read is open").publish(u64::MAX, vec![frame_work(waited)].into());
+        let second = {
+            let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
+            match kernel.mailbox_turn(mailbox(&pool, viewer(), Some("outer"), None)).start_dispatch("Beat", None, "READ", Value::Null, None, None) {
+                Ok(Progress::Await { continuation, .. }) => continuation,
+                other => panic!("the read did not park on its store call: {other:?}"),
+            }
+        };
+        settled(&kernel);
+        second.parked_on_call().expect("parked on the store call").follows()
+    })
+}
+
+// EXEC-CONC-14: the driver declines a join that would close a wait cycle, judged by the pool.
+#[test]
+fn a_read_does_not_follow_a_call_that_waits_on_its_own_work() {
+    assert!(!follows_a_read_that_waits(true), "the asker waits on a call that waits on it");
+}
+
+#[test]
+fn control_a_read_follows_a_call_that_waits_on_other_work() {
+    assert!(follows_a_read_that_waits(false));
+}
+
+// EXEC-STORE-4: a registration stamps the orbital a store driver is declared in.
+#[test]
+fn a_registration_stamps_its_store_driver() {
+    bounded(|| {
+        let kernel = reading();
+        assert!(kernel.program().driver_registration("Rows").driver > 0);
+    });
+}
+
+#[test]
+fn control_a_name_no_registration_declares_has_no_stamp() {
+    bounded(|| {
+        let kernel = reading();
+        assert_eq!(kernel.program().driver_registration("Other").driver, 0);
+    });
+}
+
+/// Whether a process held on a read that follows another refuses work of `brought`, when the leader's frame waits on
+/// `upstream`: a wait the follower reaches only through the leader's chain.
+fn work_upstream_of_the_leader_is_refused_at_a_holder_of_its_follower(brought: &'static str) -> bool {
+    bounded(move || {
+        let kernel = reading();
+        let pool = Arc::clone(kernel.owner_pool());
+        let lead = read_from(&kernel, None);
+        let lead = lead.parked_on_call().expect("parked on the store call").key().to_string();
+        let frame_call = pool.frame_call(&lead).expect("the open read's frame");
+        frame_call.book("work");
+        frame_call.park();
+        settled(&kernel);
+        frame_call.chain().expect("the read is open").publish(u64::MAX, vec![frame_work("upstream")].into());
+        let follower = {
+            let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
+            match kernel.mailbox_turn(mailbox(&pool, viewer(), None, None)).start_dispatch("Beat", None, "READ", Value::Null, None, None) {
+                Ok(Progress::Await { continuation, .. }) => continuation,
+                other => panic!("the read did not park on its store call: {other:?}"),
+            }
+        };
+        settled(&kernel);
+        assert!(follower.parked_on_call().expect("parked on the store call").follows(), "control: the second read follows the first");
+        let on = OwnerPool::waited(&follower);
+        hold_mailbox(&pool, &line("k1"));
+        pool.procs.with_or_new(&line("k1"), |proc| {
+            proc.held = 1;
+            proc.waits.push((2, on));
+        });
+        let _ = pool.mail(line("k1"), OwnerMessage::HostRun { work: Box::new(|_| {}), context: Arc::default(), kind: MessageKind::HostRun, origin: Origin::root().also(frame_work(brought)) });
+        judged(&pool, &line("k1"));
+        queue_len(&pool, &line("k1")) == 0
+    })
+}
+
+// EXEC-CONC-14: a follower waits on what its leader waits on, read off the chains alone.
+#[test]
+fn what_the_leaders_read_waits_on_is_refused_at_a_holder_of_its_follower() {
+    assert!(work_upstream_of_the_leader_is_refused_at_a_holder_of_its_follower("upstream"), "a cycle through the leader's wait stays queued: nobody ends it");
+}
+
+#[test]
+fn control_work_the_leaders_read_does_not_wait_on_stays_queued_at_a_holder_of_its_follower() {
+    assert!(!work_upstream_of_the_leader_is_refused_at_a_holder_of_its_follower("unrelated"));
 }

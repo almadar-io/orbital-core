@@ -62,7 +62,8 @@ pub(crate) enum ProcCommand {
 }
 
 pub(super) fn process(spelled: &str) -> Result<ProcessId, String> {
-    ProcessId::parse(spelled).ok_or_else(|| format!("`{spelled}` names no process; write program, session:<viewer>, <trait>#<row> or store-call:<key>"))
+    // A store driver's process answers row asks alone: no program names it.
+    ProcessId::parse(spelled).filter(|id| !matches!(id, ProcessId::Driver(_))).ok_or_else(|| format!("`{spelled}` names no process; write program, session:<viewer>, <trait>#<row> or store-call:<key>"))
 }
 
 impl ProcCommand {
@@ -337,7 +338,7 @@ impl RuntimeKernel {
                         let context = crate::kernel::viewer_dispatch::RunContext::detached().resumed_as(Some(Arc::clone(session)), None, false, false, true).with_op(op);
                         SentUnit::posted_to(name, None, event, payload.clone(), delivery, Arc::new(context))
                     }
-                    ProcessId::StoreCall(_) => {
+                    ProcessId::StoreCall(_) | ProcessId::Driver(_) => {
                         return Err(ProcFailure::new("invalid", format!("post: {} is not a trait's process; only a row, the program or a session takes an event", id.spelled())));
                     }
                 };
@@ -670,5 +671,24 @@ mod tests {
     #[test]
     fn a_drop_that_gives_back_its_submit_holds_wakes_the_mailbox_that_read_them() {
         assert_eq!(wakes_moved_by_giving_back_a_hold(true, drop_and_settle).0, 1);
+    }
+
+    /// Whether a `post` and a `drop` naming `id` are each read.
+    fn commands_naming(id: &str) -> (bool, bool) {
+        let value = |json: serde_json::Value| orbital_core_base::json_value::from_json_value::<Value>(&json).expect("a value");
+        let post = value(serde_json::json!({ "post": { "id": id, "message": { "event": "PING" } } }));
+        let drop = value(serde_json::json!({ "drop": { "id": id } }));
+        (ProcCommand::read(&post).is_ok(), ProcCommand::read_drop(&drop).expect("a drop entry").is_ok())
+    }
+
+    // EXEC-STORE-4: a store driver's process answers row asks alone, so no proc command names it.
+    #[test]
+    fn a_proc_command_naming_a_store_driver_is_refused() {
+        assert_eq!(commands_naming("store-driver:Rows"), (false, false));
+    }
+
+    #[test]
+    fn control_a_proc_command_naming_a_row_is_read() {
+        assert_eq!(commands_naming("Line#r9"), (true, true));
     }
 }

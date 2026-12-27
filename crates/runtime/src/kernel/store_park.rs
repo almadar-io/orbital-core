@@ -1,17 +1,17 @@
-//! EXEC-STORE-4, EXEC-STORE-7: a store ask is a call by reference. The asker parks on its call's reply slot; the
-//! dispatch of the driver's work that replies fills it, or, once the asker has parked, the last of the work booked for
-//! the call settling with no reply does. An identical read may follow a call whose driver has parked on its work.
+//! EXEC-STORE-4, EXEC-STORE-7: a store ask is a message to its driver's process, which alone keeps the calls that driver
+//! answers. The asker parks on its call's reply slot. In its own turn the driver answers the ask from a kept read, lets it
+//! follow an identical open one, sends it to a frame of its own, or keeps it until its turn comes; the dispatch of the
+//! driver's work that replies ends the call, or, once the driver's run has parked, the last of the work booked for it does.
 
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::call::{CallSlot, Down, Landing, Tap};
+use super::call::{CallSlot, Down};
 use super::owners::OwnerPool;
-use super::process::{CallChain, Origin, ProcessId};
+use super::process::{CallChain, Origin, ProcessId, Work};
 use super::resumable::DispatchOutcomes;
 use super::RuntimeKernel;
-use crate::resumable::{DispatchContinuation, DispatchError, IoRequest, StoreAsk};
-use crate::config::DispatchClock;
+use crate::resumable::{DispatchError, IoRequest, StoreAsk};
 use crate::store_driver::{reply_key, REPLY_EVENTS, ROWS_IDS, ROWS_LISTED, ROWS_PAGE, ROW_FOUND};
 use orbital_core_base::effect_types::Effect;
 use orbital_core_base::sync::{Mutex, OnceLock};
@@ -26,17 +26,15 @@ const SHARES: bool = cfg!(all(feature = "std", not(target_arch = "wasm32")));
 /// network asks give up within 30 s, so a minute open is an answer that is most likely lost.
 pub(crate) const OPEN_CALL_REPORT_MS: f64 = 60_000.0;
 
-/// EXEC-STORE-8: the most landed reads the store seam keeps; a new one past it drops the oldest.
+/// EXEC-STORE-8: the most landed reads a store driver keeps; a new one past it drops the oldest.
 pub(crate) const READ_CACHE_ENTRIES: usize = 1024;
 
 /// Whether `outcomes` carry the driver's reply to the ask `key`.
 pub(crate) fn carries_reply(key: &str, outcomes: &DispatchOutcomes) -> bool {
-    outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).any(|er| {
-        matches!(&er.effect, Effect::Emit { event, payload } if REPLY_EVENTS.contains(&event.as_str()) && reply_key(payload) == Some(key))
-    })
+    reply_keys(outcomes).contains(&key)
 }
 
-fn reply_keys(outcomes: &DispatchOutcomes) -> Vec<&str> {
+pub(crate) fn reply_keys(outcomes: &DispatchOutcomes) -> Vec<&str> {
     outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -62,223 +60,399 @@ pub(crate) fn driver_failure(reply: &CallReply) -> Option<DispatchError> {
     }
 }
 
-type StoreSlot = CallSlot<Arc<DispatchOutcomes>>;
-
-/// One asker's call: the key the driver's reply carries (for a follower, the read it shares) and its reply slot.
+/// One asker's call, held by the asker and by the driver that answers it.
 #[derive(Clone)]
-pub(crate) struct StoreCall {
+pub(crate) struct StoreCall(Arc<Asking>);
+
+struct Asking {
     key: String,
-    slot: Arc<StoreSlot>,
-    /// The leader's slot: its chain is the open call's, shared by every asker of it.
-    frame: Arc<StoreSlot>,
-    follows: bool,
-    /// The open call's [`FrameCall`], carried by the leader to its frame's process with the driver pass.
-    cell: Option<Arc<FrameCall>>,
+    slot: CallSlot<Arc<DispatchOutcomes>>,
+    /// The key the driver's reply carries when it is another ask's: the read this one shares, or a kept one.
+    answered_as: OnceLock<String>,
 }
 
-/// What the process of an open call's frame holds of the call (EXEC-CONC-14): the chain its waits are published on, the
-/// works of every asker and the processes that asked. The process lives until the call ends.
+impl std::fmt::Debug for StoreCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreCall").field("key", &self.0.key).field("answered_as", &self.0.answered_as.get()).field("replied", &self.ready()).finish()
+    }
+}
+
+impl StoreCall {
+    pub(crate) fn new(key: &str, landing: Option<super::call::Landing>) -> Self {
+        StoreCall(Arc::new(Asking { key: key.to_string(), slot: CallSlot::new(String::new(), landing), answered_as: OnceLock::new() }))
+    }
+
+    /// The key of the ask whose frame answers this call: its own, or that of the read it shares.
+    pub(crate) fn key(&self) -> &str {
+        self.0.answered_as.get().unwrap_or(&self.0.key)
+    }
+
+    /// What a wait on this call rests on: the waits the frame answering it publishes, or, for a call that shares a read,
+    /// that read's.
+    pub(crate) fn frame_work(&self) -> Work {
+        Work::Call(self.chain())
+    }
+
+    fn chain(&self) -> Arc<CallChain> {
+        self.0.slot.chain_of(|| ProcessId::store_call(&self.0.key))
+    }
+
+    /// Whether another ask's reply answers this call.
+    #[cfg(test)]
+    pub(crate) fn follows(&self) -> bool {
+        self.0.answered_as.get().is_some()
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.0.slot.ready()
+    }
+
+    pub(crate) fn reply(&self) -> Option<CallReply> {
+        self.0.slot.reply()
+    }
+
+    /// Run `wake` once the reply has landed, at once when it already has; every wake registered runs.
+    pub(crate) fn when_ready(&self, wake: Wake) {
+        self.0.slot.when_ready(wake);
+    }
+
+    /// A caller that cannot wait in place ends its own call with no reply; a reply that came first stands.
+    pub(crate) fn give_up(&self) {
+        self.0.slot.fill(Ok(Arc::default()));
+    }
+
+    /// End this asker's call, and no other, for `down`; a reply that came first stands.
+    pub(crate) fn end(&self, down: Down) {
+        self.0.slot.fill(Err(down));
+    }
+}
+
+/// The askers one ask to a driver answers. Dropped unanswered (the driver's process or its mail went with the kernel), it
+/// ends them: an ask never waits forever.
+struct Callers {
+    driver: String,
+    calls: Vec<StoreCall>,
+}
+
+impl Callers {
+    fn answer(&mut self, reply: &CallReply) {
+        for call in std::mem::take(&mut self.calls) {
+            call.0.slot.fill(reply.clone());
+        }
+    }
+}
+
+impl Drop for Callers {
+    fn drop(&mut self) {
+        let Some(first) = self.calls.first() else { return };
+        let down = Down::Ended(format!("store driver {} ended before it replied to ask {}", self.driver, first.0.key));
+        for call in std::mem::take(&mut self.calls) {
+            call.end(down.clone());
+        }
+    }
+}
+
+/// What the process of an open call's frame holds of the call (EXEC-CONC-14): the chain its waits are published on and
+/// the works and processes of every asker, written by the driver alone. The process lives until the call ends.
 pub(crate) struct FrameCall {
-    /// The leader's reply slot, whose chain is the call's.
-    slot: Arc<StoreSlot>,
+    /// The call of the ask the frame answers, whose chain is the frame's.
+    call: StoreCall,
+    /// The process that keeps the call.
+    driver: ProcessId,
     /// `None` once the call has ended. No other lock is taken while it is held.
-    heard: Mutex<Option<(Origin, Vec<ProcessId>)>>,
+    heard: Mutex<Option<Heard>>,
     /// The frame's process, told when the call ends.
     home: OnceLock<(Weak<OwnerPool>, ProcessId)>,
 }
 
+struct Heard {
+    origin: Origin,
+    askers: Vec<ProcessId>,
+}
+
 impl FrameCall {
+    fn new(call: StoreCall, driver: ProcessId, origin: Origin, asker: ProcessId) -> Arc<Self> {
+        Arc::new(FrameCall { call, driver, heard: Mutex::new(Some(Heard { origin, askers: vec![asker] })), home: OnceLock::new() })
+    }
+
     pub(crate) fn open(&self) -> bool {
         self.heard.lock().is_some()
     }
 
-    pub(crate) fn chain(&self, key: &str) -> Option<Arc<CallChain>> {
-        self.open().then(|| self.slot.chain_of(|| ProcessId::store_call(key)))
+    pub(crate) fn chain(&self) -> Option<Arc<CallChain>> {
+        self.open().then(|| self.call.chain())
     }
 
     pub(crate) fn origin(&self) -> Origin {
-        self.heard.lock().as_ref().map_or_else(Origin::root, |(origin, _)| origin.clone())
+        self.heard.lock().as_ref().map_or_else(Origin::root, |heard| heard.origin.clone())
     }
 
     pub(crate) fn askers(&self) -> Vec<ProcessId> {
-        self.heard.lock().as_ref().map_or_else(Vec::new, |(_, askers)| askers.clone())
+        self.heard.lock().as_ref().map_or_else(Vec::new, |heard| heard.askers.clone())
     }
 
-    fn join(&self, more: &Origin) {
-        if let Some((origin, _)) = self.heard.lock().as_mut() {
-            origin.join(more);
+    pub(crate) fn driver(&self) -> &ProcessId {
+        &self.driver
+    }
+
+    /// `asker`, of `origin`'s works, waits for this call's reply too.
+    fn joined_by(&self, asker: ProcessId, origin: &Origin) {
+        if let Some(heard) = self.heard.lock().as_mut() {
+            heard.askers.push(asker);
+            heard.origin.join(origin);
         }
     }
 
-    fn asked_by(&self, asker: ProcessId) {
-        if let Some((_, askers)) = self.heard.lock().as_mut() {
-            askers.push(asker);
+    /// This is `frame`, a process of `pool`, from here on.
+    pub(crate) fn hosted(self: &Arc<Self>, pool: &Arc<OwnerPool>, frame: &ProcessId) -> Arc<Self> {
+        let _ = self.home.set((Arc::downgrade(pool), frame.clone()));
+        Arc::clone(self)
+    }
+
+    /// The driver's work for this call deferred the host ask `work`: the call waits for it too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn book(&self, work: &str) {
+        self.tell(|key| DriverMail::Booked { key, work: work.to_string() });
+    }
+
+    /// The booking of `work`, answered when the guard drops (its completion has run, whatever it did).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn booked(self: Arc<Self>, work: &str) -> BookedWork {
+        BookedWork { frame: self, work: work.to_string() }
+    }
+
+    /// The driver's own run ended without a reply: the call waits for the work booked for it, and ends with no reply at
+    /// once when none is open.
+    pub(crate) fn park(&self) {
+        self.tell(|key| DriverMail::Parked { key });
+    }
+
+    /// Mail the driver a fact of this call while it is open.
+    fn tell(&self, mail: impl FnOnce(String) -> DriverMail) {
+        if let Some(pool) = self.open().then(|| self.home.get()).flatten().and_then(|(pool, _)| pool.upgrade()) {
+            pool.tell_driver(self.driver.clone(), mail(self.call.0.key.clone()));
         }
     }
 
     fn end(&self) {
-        let ended = self.heard.lock().take();
-        if ended.is_none() {
+        if self.heard.lock().take().is_none() {
             return;
         }
         if let Some((pool, frame)) = self.home.get() {
             if let Some(pool) = pool.upgrade() {
-                pool.rest(frame);
+                pool.frame_call_ended(frame);
             }
         }
+    }
+}
+
+/// One booked ask of a store call's work: dropped once its completion has run (or the host ended it), it tells the
+/// driver the ask is answered; the last one of a parked call ends that call with no reply.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct BookedWork {
+    frame: Arc<FrameCall>,
+    work: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for BookedWork {
+    fn drop(&mut self) {
+        let work = std::mem::take(&mut self.work);
+        self.frame.tell(|key| DriverMail::Answered { key, work });
+    }
+}
+
+/// The registrations a store driver answers to (EXEC-STORE-4): when the whole program, and when the driver's orbital,
+/// was last registered. An ask made before either is answered by neither definition.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Registration {
+    pub(crate) program: u64,
+    pub(crate) driver: u64,
+}
+
+impl Registration {
+    pub(crate) fn since(self) -> u64 {
+        self.program.max(self.driver)
+    }
+
+    /// Whether what was made under `under` registrations predates one of these.
+    pub(crate) fn outdates(self, under: u64) -> bool {
+        under < self.since()
     }
 }
 
 /// The first pass of a store ask's driver, run as the first message of the ask's frame mailbox (EXEC-STORE-4): every
 /// completion of the frame's asks queues behind it.
 pub(crate) struct DriverPass {
-    pub(crate) driver: DispatchContinuation,
-    pub(crate) call: StoreCall,
-    /// What the asking step stepped in when it sent the pass; the frame's turn starts from it.
+    pub(crate) ask: Arc<StoreAsk>,
+    pub(crate) frame: Arc<FrameCall>,
+    /// What the asking step stepped in when it asked; the frame's turn starts from it.
     pub(crate) context: Arc<super::viewer_scope::RunContext>,
-    /// The works of the turn that sent the pass.
+    /// The works of the turn that asked.
     pub(crate) origin: Origin,
+    /// The registrations counted when the ask was made.
+    pub(crate) under: u64,
 }
 
-impl std::fmt::Debug for StoreCall {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StoreCall")
-            .field("key", &self.key)
-            .field("follows", &self.follows)
-            .field("replied", &self.ready())
-            .finish()
-    }
-}
-
-impl StoreCall {
+impl DriverPass {
     pub(crate) fn key(&self) -> &str {
-        &self.key
+        &self.ask.key
     }
 
-    /// What a wait on this call rests on: the waits the frame answering it publishes.
-    pub(crate) fn frame_work(&self) -> super::process::Work {
-        super::process::Work::Call(self.frame.chain_of(|| ProcessId::store_call(&self.key)))
+    pub(crate) fn call(&self) -> &StoreCall {
+        &self.frame.call
+    }
+}
+
+/// A message to a store driver's process.
+pub(crate) enum DriverMail {
+    Ask(Box<Asked>),
+    /// A finished dispatch of the driver's work replied to the ask `key`.
+    Replied { key: String, outcomes: Arc<DispatchOutcomes> },
+    /// The driver's work for `key` deferred the host ask `work`: the call waits for it too.
+    #[cfg(not(target_arch = "wasm32"))]
+    Booked { key: String, work: String },
+    /// The completion of that ask has run, or the host ended it.
+    #[cfg(not(target_arch = "wasm32"))]
+    Answered { key: String, work: String },
+    /// The driver's run for `key` ended with no reply.
+    Parked { key: String },
+    /// The driver's pass for `key` failed, crashed or was refused.
+    Failed { key: String, down: Down },
+    /// The driver, or its whole program, was registered again: the turn reads the registrations and ends what predates them.
+    Registered,
+    /// A reader of the kernel's counts found a call open past [`OPEN_CALL_REPORT_MS`] that is not logged yet.
+    Overdue,
+}
+
+/// One ask as its driver's process hears it.
+pub(crate) struct Asked {
+    ask: Arc<StoreAsk>,
+    callers: Callers,
+    asker: ProcessId,
+    /// A step's own ask: it may share a read with another, and its write is one the shared reads look out for. A seed, an
+    /// index ensure and a resolve's read are not (EXEC-STORE-6, EXEC-STORE-7).
+    shared: bool,
+    /// The stores the ask writes that its driver declares it writes one at a time (`serialWrites`).
+    serial: Vec<Box<str>>,
+    context: Arc<super::viewer_scope::RunContext>,
+    origin: Origin,
+    /// The registrations counted when the ask was made.
+    under: u64,
+}
+
+impl Asked {
+    pub(crate) fn new(ask: &StoreAsk, call: StoreCall, asker: ProcessId, shared: bool, serial: Vec<Box<str>>, context: Arc<super::viewer_scope::RunContext>, origin: Origin) -> Self {
+        Asked { callers: Callers { driver: ask.driver.clone(), calls: vec![call] }, ask: Arc::new(ask.clone()), asker, shared, serial, context, origin, under: 0 }
     }
 
-    /// A follower runs no driver: its reply is the one the read it shares lands.
-    pub(crate) fn follows(&self) -> bool {
-        self.follows
+    pub(crate) fn under(mut self, registrations: u64) -> Self {
+        self.under = registrations;
+        self
+    }
+}
+
+impl DriverMail {
+    pub(crate) fn op(&self) -> Option<super::viewer_scope::OpId> {
+        match self {
+            DriverMail::Ask(asked) => asked.context.op(),
+            _ => None,
+        }
     }
 
-    /// What `frame`, the process of this call's frame in `pool`, holds of the call as the driver pass reaches it.
-    pub(crate) fn hosted(&self, pool: &Arc<OwnerPool>, frame: &ProcessId) -> Option<Arc<FrameCall>> {
-        let cell = Arc::clone(self.cell.as_ref()?);
-        let _ = cell.home.set((Arc::downgrade(pool), frame.clone()));
-        Some(cell)
-    }
-
-    pub(crate) fn ready(&self) -> bool {
-        self.slot.ready()
-    }
-
-    pub(crate) fn reply(&self) -> Option<CallReply> {
-        self.slot.reply()
-    }
-
-    /// Run `wake` once the reply has landed, at once when it already has; every wake registered runs.
-    pub(crate) fn when_ready(&self, wake: Wake) {
-        self.slot.when_ready(wake);
-    }
-
-    /// A caller that cannot wait in place ends its own call with no reply; a reply that came first stands.
-    pub(crate) fn give_up(&self) {
-        self.slot.fill(Ok(Arc::default()));
-    }
-
-    /// End this asker's call, and no other, for `down`; a reply that came first stands.
-    pub(crate) fn end(&self, down: Down) {
-        self.slot.fill(Err(down));
+    /// The driver's full mailbox refused this message: an ask's asker hears it.
+    pub(crate) fn refuse(self, why: String) {
+        if let DriverMail::Ask(mut asked) = self {
+            asked.callers.answer(&Err(Down::Refused(why)));
+        }
     }
 }
 
 struct OpenCall {
-    cell: Arc<FrameCall>,
-    key: String,
-    driver: String,
-    request: IoRequest,
+    ask: Arc<StoreAsk>,
+    frame: Arc<FrameCall>,
+    callers: Callers,
     shares: bool,
     /// A read that may be kept once it lands (EXEC-STORE-8): no write to its entity started while it was in flight.
     keeps: bool,
-    /// The asker's driver run has ended: from now on the call ends with no reply once its booked work has settled.
-    parked: bool,
-    /// Each caller's reply.
-    callers: Vec<Arc<StoreSlot>>,
-    /// The host keys of the driver's deferred asks booked for this call and not yet answered, once per booking.
-    work: Vec<String>,
     /// When the call opened, by the kernel's dispatch clock.
     opened_ms: f64,
     /// Logged once as open past [`OPEN_CALL_REPORT_MS`].
     reported: bool,
     /// The stores this call writes that its driver writes one at a time (`serialWrites`); empty for any other call.
     serial: Vec<Box<str>>,
-    /// The sending of the call's driver pass, kept while another write [`blocks`] it.
-    held: Option<Held>,
-    /// The stores of `serial` a kept pass takes its turn on: all but those an open write that caused this one holds.
+    /// The call's driver pass, kept while another write [`blocks`] it or no place is free.
+    held: Option<Box<DriverPass>>,
+    /// The stores of `serial` the pass takes its turn on: all but those an open write that caused this one holds.
     waits_on: Vec<Box<str>>,
-    /// The call's driver pass was sent.
-    sent: bool,
-    /// The call takes a place of its driver's `maxOpen`: all but an ask an open call of the same driver made.
+    /// The call takes a place of its driver's `maxOpen`: all but an ask an open call of the driver made.
     counted: bool,
-    /// The table ensure this call asks its driver, which every run that asks it meanwhile shares.
-    ensure: Option<crate::resumable::EnsureIndexes>,
+    /// The registrations counted when the ask was made.
+    under: u64,
+    /// The driver's run has ended: from now on the call ends with no reply once its booked work is answered.
+    parked: bool,
+    /// The host keys of the driver's deferred asks booked for this call and not yet answered, once per booking.
+    work: Vec<String>,
 }
 
-/// The sending of a driver pass that waits its turn.
-type Held = Box<dyn FnOnce() + Send>;
-
-/// `other` holds up a write of `driver` to `stores` (EXEC-STORE-4): it writes one of them through the same driver and
-/// either opened first or is already at its driver. A write the driver's own open call made (`counted` is false) waits
-/// only for one at the driver: an unsent one may itself wait for the place that open call holds. The one rule both the
-/// sending and the releasing read.
-fn blocks(other: &OpenCall, opened_first: bool, driver: &str, stores: &[Box<str>], counted: bool) -> bool {
-    other.driver == driver && (opened_first && counted || other.sent) && other.serial.iter().any(|store| stores.contains(store))
-}
-
-/// `origin`'s work is part of a call `driver` is answering: what it asks takes no place and waits for none.
-fn made_by_its_driver(open: &[OpenCall], driver: &str, origin: &Origin) -> bool {
-    open.iter().any(|other| other.sent && other.driver == driver && origin.part_of(&super::process::Work::Frame(Arc::from(other.key.as_str()))))
-}
-
-/// A call dropped with callers still waiting (its table went with the kernel) ends them: an ask never waits forever.
 impl Drop for OpenCall {
     fn drop(&mut self) {
-        self.cell.end();
-        if self.callers.is_empty() {
-            return;
-        }
-        let message = format!("store driver {} ended before it replied to ask {}", self.driver, self.key);
-        for slot in std::mem::take(&mut self.callers) {
-            slot.fill(Err(Down::Ended(message.clone())));
-        }
+        self.frame.end();
     }
 }
 
-/// The store calls in flight, by the key of the ask whose driver answers them; shared by every kernel of a program.
-/// Their ages read the kernel's dispatch clock (`None`: the wall clock).
-#[derive(Clone, Default)]
-pub(crate) struct StoreCalls {
-    open: Arc<Mutex<Vec<OpenCall>>>,
-    clock: Option<DispatchClock>,
-    tap: Arc<Mutex<Option<Tap>>>,
-    /// The landed reads kept for the `maxAgeMs` their reply carries (EXEC-STORE-8).
-    kept: Arc<Mutex<KeptReads>>,
-    /// How many open calls hold their driver pass: written under `open`'s lock, read off it where a call leaves, so
-    /// a program with no serial driver takes no lock there.
-    held: Arc<core::sync::atomic::AtomicUsize>,
-    /// The entity types whose driver declared `serialWrites`, set at registration.
-    serial_entities: Arc<Mutex<Vec<Box<str>>>>,
-    declares_serial: Arc<core::sync::atomic::AtomicBool>,
-    /// How many asks each driver that states `maxOpen` answers at the same time, set at registration.
-    max_open: Arc<Mutex<Vec<(Box<str>, usize)>>>,
-    bounds_a_driver: Arc<core::sync::atomic::AtomicBool>,
+impl OpenCall {
+    fn sent(&self) -> bool {
+        self.held.is_none()
+    }
+
+    fn age_ms(&self, now: f64) -> f64 {
+        (now - self.opened_ms).max(0.0)
+    }
+
+    /// Open past [`OPEN_CALL_REPORT_MS`] and not logged yet.
+    fn overdue(&self, now: f64) -> bool {
+        !self.reported && self.age_ms(now) >= OPEN_CALL_REPORT_MS
+    }
+
+    /// The driver's own run ended and work it booked has not: a reply can still come, and no step of this call runs that
+    /// could ask what a follower asks.
+    fn awaits_work(&self) -> bool {
+        self.parked && !self.work.is_empty()
+    }
+
+    /// `origin`'s work is part of this call's.
+    fn caused(&self, origin: &Origin) -> bool {
+        origin.part_of(&Work::Frame(Arc::from(self.ask.key.as_str())))
+    }
 }
 
-/// The kept reads, indexed by [`KeptReads::hash_of`]; [`same_read`] alone decides which one answers.
+/// `other` holds up a write to `stores` (EXEC-STORE-4): it writes one of them and either opened first or is already at the
+/// driver. A write the driver's own open call made (`counted` is false) waits only for one at the driver: an unsent one may
+/// itself wait for the place that open call holds. The one rule both the sending and the releasing read.
+fn blocks(other: &OpenCall, opened_first: bool, stores: &[Box<str>], counted: bool) -> bool {
+    (opened_first && counted || other.sent()) && other.serial.iter().any(|store| stores.contains(store))
+}
+
+fn entity_of(request: &IoRequest) -> Option<&str> {
+    match request {
+        IoRequest::ReadRow { entity_type, .. }
+        | IoRequest::ListRows { entity_type, .. }
+        | IoRequest::QueryRows { entity_type, .. } => Some(entity_type),
+        _ => None,
+    }
+}
+
+/// Whether `write` writes the entity `read` reads.
+fn writes_what(write: &IoRequest, read: &IoRequest) -> bool {
+    match (write, entity_of(read)) {
+        (IoRequest::WriteRows { batch, .. }, Some(entity)) => batch.ops.iter().any(|op| op.entity_type() == entity),
+        _ => false,
+    }
+}
+
+/// The landed reads a driver keeps for the `maxAgeMs` their replies carry (EXEC-STORE-8), indexed by [`KeptReads::hash_of`];
+/// equal requests alone decide which one answers.
 #[derive(Default)]
 struct KeptReads {
     reads: hashbrown::HashTable<Kept>,
@@ -287,11 +461,19 @@ struct KeptReads {
     next: u64,
 }
 
+/// A landed read kept until `until_ms` by the dispatch clock, answered under the key of the `ask` that made it.
+struct Kept {
+    ask: Arc<StoreAsk>,
+    reply: Arc<DispatchOutcomes>,
+    until_ms: f64,
+    hash: u64,
+    order: u64,
+}
+
 impl KeptReads {
     /// Hashes borrowed scalar fields of the ask only, so equal asks always hash alike and a lookup allocates nothing.
-    fn hash_of(&self, driver: &str, request: &IoRequest) -> u64 {
+    fn hash_of(&self, request: &IoRequest) -> u64 {
         let mut state = self.hasher.build_hasher();
-        driver.hash(&mut state);
         core::mem::discriminant(request).hash(&mut state);
         entity_of(request).hash(&mut state);
         match request {
@@ -309,22 +491,38 @@ impl KeptReads {
         }
         state.finish()
     }
-}
 
-/// Whether two store asks are the same read: the one notion a shared call and a kept read answer by.
-fn same_read(driver: &str, request: &IoRequest, ask_driver: &str, ask_request: &IoRequest) -> bool {
-    driver == ask_driver && request == ask_request
-}
+    /// The kept read identical to `request`: the key it answers under and its reply. An expired one is dropped.
+    fn answer(&mut self, request: &IoRequest, now: f64) -> Option<(String, Arc<DispatchOutcomes>)> {
+        let hash = self.hash_of(request);
+        let found = self.reads.find_entry(hash, |read| read.ask.request == *request).ok()?;
+        if found.get().until_ms <= now {
+            found.remove();
+            return None;
+        }
+        let read = found.get();
+        Some((read.ask.key.clone(), Arc::clone(&read.reply)))
+    }
 
-/// A landed read kept until `until_ms` by the dispatch clock (EXEC-STORE-8), answered under its leader's `key`.
-struct Kept {
-    driver: String,
-    request: IoRequest,
-    key: String,
-    reply: Arc<DispatchOutcomes>,
-    until_ms: f64,
-    hash: u64,
-    order: u64,
+    fn keep(&mut self, ask: &Arc<StoreAsk>, reply: &Arc<DispatchOutcomes>, now: f64, ms: f64) {
+        let hash = self.hash_of(&ask.request);
+        if let Ok(found) = self.reads.find_entry(hash, |read| read.ask.request == ask.request) {
+            found.remove();
+        }
+        if self.reads.len() >= READ_CACHE_ENTRIES {
+            self.reads.retain(|read| read.until_ms > now);
+        }
+        if self.reads.len() >= READ_CACHE_ENTRIES {
+            if let Some((hash, order)) = self.reads.iter().min_by_key(|read| read.order).map(|read| (read.hash, read.order)) {
+                if let Ok(oldest) = self.reads.find_entry(hash, |read| read.order == order) {
+                    oldest.remove();
+                }
+            }
+        }
+        let order = self.next;
+        self.next += 1;
+        self.reads.insert_unique(hash, Kept { ask: Arc::clone(ask), reply: Arc::clone(reply), until_ms: now + ms, hash, order }, |read| read.hash);
+    }
 }
 
 /// The `maxAgeMs` of the read reply to `key` in `outcomes`: a whole number of milliseconds of at least 1.
@@ -342,562 +540,327 @@ fn kept_for(key: &str, outcomes: &DispatchOutcomes) -> Option<f64> {
         .filter(|ms| *ms >= 1.0 && ms.fract() == 0.0)
 }
 
-impl std::fmt::Debug for StoreCalls {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StoreCalls")
-            .field("in_flight", &self.open.lock().len())
-            .finish()
+/// What a driver's turn reads beside its message.
+pub(crate) struct DriverFacts<'a> {
+    /// The most asks the driver declares it answers at the same time (`maxOpen`); `None` for no bound.
+    pub(crate) max_open: Option<usize>,
+    pub(crate) now: f64,
+    /// The number a follower's wait goes by.
+    pub(crate) wait: u64,
+    pub(crate) registered: Registration,
+    /// Whether a call of `origin`'s works waiting on the open call of `chain` would close a wait cycle (EXEC-CONC-14).
+    pub(crate) declines: &'a dyn Fn(Arc<CallChain>, &Origin) -> bool,
+}
+
+/// What a driver's turn sends once its message has run.
+#[derive(Default)]
+pub(crate) struct DriverSends {
+    ended: Vec<(OpenCall, CallReply)>,
+    answered: Option<(Callers, CallReply)>,
+    pub(crate) passes: Vec<Box<DriverPass>>,
+    /// The process whose wait now rests on another ask's call, and the works that wait is part of.
+    pub(crate) moved: Option<(ProcessId, Origin)>,
+}
+
+impl DriverSends {
+    /// Answer the askers of every call that ended. Called off every process's lock: each answer wakes its asker.
+    pub(crate) fn answer(&mut self) {
+        for (mut call, reply) in std::mem::take(&mut self.ended) {
+            tracing::debug!(key = %call.ask.key, callers = call.callers.calls.len(), failed = reply.is_err(), "store-call: ended");
+            call.frame.end();
+            call.callers.answer(&reply);
+        }
+        if let Some((mut callers, reply)) = self.answered.take() {
+            callers.answer(&reply);
+        }
     }
 }
 
-fn entity_of(request: &IoRequest) -> Option<&str> {
-    match request {
-        IoRequest::ReadRow { entity_type, .. }
-        | IoRequest::ListRows { entity_type, .. }
-        | IoRequest::QueryRows { entity_type, .. } => Some(entity_type),
-        _ => None,
-    }
-}
-
-/// A write of the entity `request` reads is open: it may land before or after that read looks.
-fn under_write(open: &[OpenCall], request: &IoRequest) -> bool {
-    entity_of(request).is_some_and(|entity| {
-        open.iter().any(|call| matches!(&call.request, IoRequest::WriteRows { batch, .. } if batch.ops.iter().any(|op| op.entity_type() == entity)))
+/// Why an ask made under `under` registrations is answered by no definition.
+fn registered_again(ask: &StoreAsk, under: u64, registered: Registration) -> Down {
+    let StoreAsk { driver, key, .. } = ask;
+    Down::ReRegistered(if under < registered.program {
+        format!("the program was registered again before store driver {driver} replied to ask {key}")
+    } else {
+        format!("store driver {driver} was registered again before it replied to ask {key}")
     })
 }
 
-fn deliver(mut call: OpenCall, outcomes: &Arc<DispatchOutcomes>) {
-    tracing::debug!(key = %call.key, callers = call.callers.len(), replied = carries_reply(&call.key, outcomes), "store-call: landed");
-    call.cell.end();
-    for slot in std::mem::take(&mut call.callers) {
-        slot.fill(Ok(Arc::clone(outcomes)));
-    }
+/// A store driver's process: the calls it answers now, in the order they opened, and the reads it keeps.
+#[derive(Default)]
+pub(crate) struct DriverCalls {
+    open: Vec<OpenCall>,
+    kept: KeptReads,
+    /// The registration the kept reads were landed under or after.
+    seen: u64,
 }
 
-fn end_callers(mut call: OpenCall, down: &Down) {
-    call.cell.end();
-    for slot in std::mem::take(&mut call.callers) {
-        slot.fill(Err(down.clone()));
-    }
-}
-
-impl StoreCalls {
-    pub(crate) fn clocked(clock: Option<DispatchClock>) -> Self {
-        Self { clock, ..Self::default() }
+impl DriverCalls {
+    /// Nothing is open and nothing is kept: the process may leave.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.open.is_empty() && self.kept.reads.is_empty()
     }
 
-    /// Record every call's landing on the schedule `tap` follows, as `call-landed:<ask key>`; `None` stops.
-    pub(crate) fn follow(&self, tap: Option<Tap>) {
-        *self.tap.lock() = tap;
+    pub(crate) fn open_count(&self) -> usize {
+        self.open.len()
     }
 
-    fn landing_of(&self, key: &str) -> Option<Landing> {
-        self.tap.lock().clone().map(|tap| Landing { tap, label: key.to_string() })
+    pub(crate) fn booked_count(&self) -> usize {
+        self.open.iter().map(|call| call.work.len()).sum()
     }
 
-    fn now(&self) -> f64 {
-        match &self.clock {
-            Some(clock) => clock(),
-            None => orbital_core_base::time_util::now_millis_f64(),
+    /// The age of the oldest open call, 0 when none, and whether a call is overdue ([`OpenCall::overdue`]). A read only:
+    /// the driver's own turn logs ([`DriverMail::Overdue`]).
+    pub(crate) fn oldest_age_ms(&self, now: f64) -> (f64, bool) {
+        let oldest = self.open.iter().map(|call| call.age_ms(now)).fold(0.0, f64::max);
+        (oldest, self.open.iter().any(|call| call.overdue(now)))
+    }
+
+    /// Log each overdue call, once. The calls stay open.
+    fn report_overdue(&mut self, now: f64) {
+        for call in self.open.iter_mut().filter(|call| call.overdue(now)) {
+            call.reported = true;
+            tracing::warn!(key = %call.ask.key, driver = %call.ask.driver, entity = ?entity_of(&call.ask.request), parked = call.parked, callers = call.callers.calls.len(), work = call.work.len(), age_ms = call.age_ms(now) as u64, "store-call: open past the report age, still waiting for its driver's reply");
         }
     }
 
-    pub(crate) fn in_flight_count(&self) -> usize {
-        self.open.lock().len()
-    }
-
-    /// The age in whole milliseconds of the oldest open call, 0 when none; each call open past
-    /// [`OPEN_CALL_REPORT_MS`] is logged once. The calls stay open.
-    pub(crate) fn oldest_age_ms(&self) -> usize {
-        let mut open = self.open.lock();
-        if open.is_empty() {
-            return 0;
+    /// One turn of the driver's process.
+    pub(crate) fn take(&mut self, mail: DriverMail, facts: &DriverFacts<'_>) -> DriverSends {
+        let mut sends = DriverSends::default();
+        let since = facts.registered.since();
+        if since > self.seen {
+            self.seen = since;
+            self.kept.reads.clear();
         }
-        let now = self.now();
-        let mut oldest: f64 = 0.0;
-        for call in open.iter_mut() {
-            let age = (now - call.opened_ms).max(0.0);
-            oldest = oldest.max(age);
-            if age >= OPEN_CALL_REPORT_MS && !call.reported {
-                call.reported = true;
-                tracing::warn!(key = %call.key, driver = %call.driver, entity = ?entity_of(&call.request), parked = call.parked, callers = call.callers.len(), work = ?call.work, age_ms = age as u64, "store-call: open past the report age, still waiting for its driver's reply");
-            }
-        }
-        oldest as usize
-    }
-
-    pub(crate) fn booking_count(&self) -> usize {
-        self.open.lock().iter().map(|call| call.work.len()).sum()
-    }
-
-    /// The program registered `drivers` again: their open calls end, each asker failing with the ask named. A
-    /// registration replaces a driver orbital's definition, so the work booked under the old one answers nobody.
-    pub(crate) fn end_driven_by(&self, drivers: &[String]) {
-        let ended: Vec<OpenCall> = {
-            let mut open = self.open.lock();
-            let (ended, kept): (Vec<OpenCall>, Vec<OpenCall>) =
-                std::mem::take(&mut *open).into_iter().partition(|call| drivers.contains(&call.driver));
-            *open = kept;
-            ended
-        };
-        self.kept.lock().reads.retain(|read| !drivers.contains(&read.driver));
-        for call in ended {
-            tracing::debug!(key = %call.key, driver = %call.driver, "store-call: its driver was registered again");
-            let down = Down::ReRegistered(format!("store driver {} was registered again before it replied to ask {}", call.driver, call.key));
-            end_callers(call, &down);
-        }
-        // The ended calls' kept passes went with them; the count is read again.
-        self.send_released();
-    }
-
-    /// The program was registered again: every open call ends, whatever its driver, each asker failing with the ask named.
-    pub(crate) fn end_all(&self) {
-        let ended: Vec<OpenCall> = {
-            let mut open = self.open.lock();
-            // Every kept pass goes with its call.
-            self.held.store(0, core::sync::atomic::Ordering::Relaxed);
-            std::mem::take(&mut *open)
-        };
-        self.kept.lock().reads.clear();
-        for call in ended {
-            tracing::debug!(key = %call.key, driver = %call.driver, "store-call: the program was registered again");
-            let down = Down::ReRegistered(format!("the program was registered again before store driver {} replied to ask {}", call.driver, call.key));
-            end_callers(call, &down);
-        }
-    }
-
-    /// The call for a step's `ask`: a follower of an identical read whose driver has parked on its own work, or a call
-    /// of its own. A write stops every call reading an entity it writes from taking followers, and a read opened while that
-    /// write is open takes none either. The call's frame is then
-    /// part of `origin`'s works too. A join is a wait: when `declines` says the open call's frame waits on `origin`,
-    /// the asker takes a call of its own (EXEC-CONC-14). `asker` is the process whose turn asks.
-    pub(crate) fn call_for(&self, ask: &StoreAsk, origin: &Origin, asker: ProcessId, declines: impl Fn(Arc<CallChain>) -> bool) -> StoreCall {
-        let now = self.now();
-        let landing = self.landing_of(&ask.key);
-        let serial = self.serial_of(&ask.request);
-        let mut open = self.open.lock();
-        if let IoRequest::WriteRows { batch, .. } = &ask.request {
-            for call in open.iter_mut() {
-                if entity_of(&call.request).is_some_and(|entity| batch.ops.iter().any(|op| op.entity_type() == entity)) {
-                    call.shares = false;
-                    call.keeps = false;
+        let mut ask = None;
+        // What this message itself ends goes first: a reply made before a registration still answers its askers.
+        match mail {
+            DriverMail::Ask(asked) => ask = Some(asked),
+            DriverMail::Replied { key, outcomes } => {
+                if let Some(call) = self.leave(&key) {
+                    if let Some(ms) = (call.keeps && !facts.registered.outdates(call.under)).then(|| kept_for(&key, &outcomes)).flatten() {
+                        self.kept.keep(&call.ask, &outcomes, facts.now, ms);
+                    }
+                    sends.ended.push((call, Ok(outcomes)));
                 }
             }
-            self.kept.lock().reads.retain(|kept| !entity_of(&kept.request).is_some_and(|entity| batch.ops.iter().any(|op| op.entity_type() == entity)));
+            #[cfg(not(target_arch = "wasm32"))]
+            DriverMail::Booked { key, work } => {
+                if let Some(call) = self.open.iter_mut().find(|call| call.ask.key == key) {
+                    call.work.push(work);
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            DriverMail::Answered { key, work } => {
+                if let Some(call) = self.open.iter_mut().find(|call| call.ask.key == key) {
+                    if let Some(one) = call.work.iter().position(|booked| *booked == work) {
+                        call.work.remove(one);
+                    }
+                }
+                self.leave_settled(&key, &mut sends);
+            }
+            DriverMail::Parked { key } => {
+                if let Some(call) = self.open.iter_mut().find(|call| call.ask.key == key) {
+                    call.parked = true;
+                }
+                self.leave_settled(&key, &mut sends);
+            }
+            DriverMail::Failed { key, down } => sends.ended.extend(self.leave(&key).map(|call| (call, Err(down)))),
+            DriverMail::Registered => {}
+            DriverMail::Overdue => self.report_overdue(facts.now),
         }
+        // Before anything is released: a held pass of an older registration is never sent.
+        self.end_registered_before(facts.registered, &mut sends);
+        if let Some(asked) = ask {
+            self.asked(*asked, facts, &mut sends);
+        }
+        self.release(facts, &mut sends);
+        sends
+    }
+
+    /// A parked call with no booked work left ends with no reply.
+    fn leave_settled(&mut self, key: &str, sends: &mut DriverSends) {
+        if self.open.iter().any(|call| call.ask.key == key && call.parked && call.work.is_empty()) {
+            sends.ended.extend(self.leave(key).map(|call| (call, Ok(Arc::default()))));
+        }
+    }
+
+    fn end_registered_before(&mut self, registered: Registration, sends: &mut DriverSends) {
+        let mut at = 0;
+        while at < self.open.len() {
+            if !registered.outdates(self.open[at].under) {
+                at += 1;
+                continue;
+            }
+            let call = self.open.remove(at);
+            let why = registered_again(&call.ask, call.under, registered);
+            sends.ended.push((call, Err(why)));
+        }
+    }
+
+    fn leave(&mut self, key: &str) -> Option<OpenCall> {
+        self.open.iter().position(|call| call.ask.key == key).map(|at| self.open.remove(at))
+    }
+
+    /// The places the driver has left; none stated is no bound.
+    fn places_left(&self, max_open: Option<usize>) -> usize {
+        max_open.map_or(usize::MAX, |most| most.saturating_sub(self.open.iter().filter(|call| call.sent() && call.counted).count()))
+    }
+
+    /// `origin`'s work is part of a call the driver is answering: what it asks takes no place and waits for none.
+    fn made_by_this_driver(&self, origin: &Origin) -> bool {
+        self.open.iter().any(|call| call.sent() && call.caused(origin))
+    }
+
+    fn asked(&mut self, asked: Asked, facts: &DriverFacts<'_>, sends: &mut DriverSends) {
+        if facts.registered.outdates(asked.under) {
+            let why = registered_again(&asked.ask, asked.under, facts.registered);
+            sends.answered = Some((asked.callers, Err(why)));
+            return;
+        }
+        if asked.shared {
+            for call in self.open.iter_mut().filter(|call| writes_what(&asked.ask.request, &call.ask.request)) {
+                call.shares = false;
+                call.keeps = false;
+            }
+            self.kept.reads.retain(|kept| !writes_what(&asked.ask.request, &kept.ask.request));
+        }
+        let of_driver = self.made_by_this_driver(&asked.origin);
         // A read opened while a write of its entity is still open may look before or after that write lands, so it is
         // nobody else's answer and is not kept.
-        let mut shares = SHARES && ask.ensure.is_none() && entity_of(&ask.request).is_some() && !under_write(&open, &ask.request);
-        let mut judged: Option<String> = None;
+        let shares = SHARES && asked.shared && asked.ask.ensure.is_none() && entity_of(&asked.ask.request).is_some() && !self.open.iter().any(|call| writes_what(&call.ask.request, &asked.ask.request));
         if shares {
-            // A read still waiting for its driver answers another like it too, except one that driver's own open call made:
-            // the place waited for may be that call's.
-            let follows_held = self.bounds_a_driver() && !made_by_its_driver(&open, &ask.driver, origin);
-            loop {
-                if let Some(call) = self.kept_answer(ask, now) {
-                    return call;
+            if let Some((key, reply)) = self.kept.answer(&asked.ask.request, facts.now) {
+                tracing::debug!(key = %asked.ask.key, kept = %key, "store-call: answered by a kept read");
+                for call in &asked.callers.calls {
+                    let _ = call.0.answered_as.set(key.clone());
                 }
-                let Some(call) = open
-                    .iter_mut()
-                    .find(|call| call.shares && (call.parked || follows_held && call.held.is_some()) && same_read(&call.driver, &call.request, &ask.driver, &ask.request))
-                else {
-                    break;
-                };
-                match judged.take() {
-                    Some(key) if key == call.key => {
-                        let slot = Arc::new(StoreSlot::new(String::new(), landing));
-                        call.callers.push(Arc::clone(&slot));
-                        call.cell.asked_by(asker);
-                        call.cell.join(origin);
-                        return StoreCall { key, slot, frame: Arc::clone(&call.cell.slot), follows: true, cell: None };
-                    }
-                    _ => {
-                        // Judged off the calls' lock, which is never held over a process's.
-                        let key = call.key.clone();
-                        let chain = call.cell.slot.chain_of(|| ProcessId::store_call(&key));
-                        drop(open);
-                        let declined = declines(chain);
-                        open = self.open.lock();
-                        // A write issued while the lock was away did not see this read.
-                        if under_write(&open, &ask.request) {
-                            shares = false;
-                            break;
-                        }
-                        if declined {
-                            break;
-                        }
-                        judged = Some(key);
-                    }
-                }
-            }
-        }
-        Self::open(&mut open, ask, asker, shares, now, landing, origin.clone(), serial)
-    }
-
-    /// The open call `key` answers an asker of `origin`'s works too.
-    pub(crate) fn join_origin(&self, key: &str, origin: &Origin) {
-        if let Some(call) = self.open.lock().iter().find(|call| call.key == key) {
-            call.cell.join(origin);
-        }
-    }
-
-    /// A follower answered at once by a kept landed read identical to `ask` (EXEC-STORE-8); an expired one is dropped.
-    fn kept_answer(&self, ask: &StoreAsk, now: f64) -> Option<StoreCall> {
-        let mut kept = self.kept.lock();
-        let hash = kept.hash_of(&ask.driver, &ask.request);
-        let found = kept.reads.find_entry(hash, |read| same_read(&read.driver, &read.request, &ask.driver, &ask.request)).ok()?;
-        if found.get().until_ms <= now {
-            found.remove();
-            return None;
-        }
-        let read = found.get();
-        let slot = Arc::new(StoreSlot::new(String::new(), self.landing_of(&ask.key)));
-        slot.fill(Ok(Arc::clone(&read.reply)));
-        tracing::debug!(key = %ask.key, kept = %read.key, "store-call: answered by a kept read");
-        Some(StoreCall { key: read.key.clone(), frame: Arc::clone(&slot), slot, follows: true, cell: None })
-    }
-
-    /// Keep `call`'s landed read for the `maxAgeMs` its reply carries, when it may be kept (EXEC-STORE-8).
-    fn keep(&self, call: &OpenCall, outcomes: &Arc<DispatchOutcomes>) {
-        if !call.keeps {
-            return;
-        }
-        let Some(ms) = kept_for(&call.key, outcomes) else {
-            return;
-        };
-        let now = self.now();
-        let mut kept = self.kept.lock();
-        let hash = kept.hash_of(&call.driver, &call.request);
-        if let Ok(found) = kept.reads.find_entry(hash, |read| same_read(&read.driver, &read.request, &call.driver, &call.request)) {
-            found.remove();
-        }
-        if kept.reads.len() >= READ_CACHE_ENTRIES {
-            kept.reads.retain(|read| read.until_ms > now);
-        }
-        if kept.reads.len() >= READ_CACHE_ENTRIES {
-            if let Some((hash, order)) = kept.reads.iter().min_by_key(|read| read.order).map(|read| (read.hash, read.order)) {
-                if let Ok(oldest) = kept.reads.find_entry(hash, |read| read.order == order) {
-                    oldest.remove();
-                }
-            }
-        }
-        let order = kept.next;
-        kept.next += 1;
-        let read = Kept {
-            driver: call.driver.clone(),
-            request: call.request.clone(),
-            key: call.key.clone(),
-            reply: Arc::clone(outcomes),
-            until_ms: now + ms,
-            hash,
-            order,
-        };
-        kept.reads.insert_unique(hash, read, |read| read.hash);
-    }
-
-    /// A call that stops no read from sharing: a seed, an index ensure, a resolve's read. An ensure another run has open
-    /// is the same work, so its asker waits for that one's reply (EXEC-STORE-6); no other is shared.
-    pub(crate) fn own(&self, ask: &StoreAsk, asker: ProcessId) -> StoreCall {
-        let now = self.now();
-        let landing = self.landing_of(&ask.key);
-        let serial = self.serial_of(&ask.request);
-        let mut open = self.open.lock();
-        if SHARES && ask.ensure.is_some() {
-            if let Some(call) = open.iter_mut().find(|call| call.driver == ask.driver && call.ensure == ask.ensure) {
-                let slot = Arc::new(StoreSlot::new(String::new(), landing));
-                call.callers.push(Arc::clone(&slot));
-                call.cell.asked_by(asker);
-                return StoreCall { key: call.key.clone(), slot, frame: Arc::clone(&call.cell.slot), follows: true, cell: None };
-            }
-        }
-        Self::open(&mut open, ask, asker, false, now, landing, Origin::root(), serial)
-    }
-
-    /// `serial` is set here, under the lock that orders the calls: a later call always finds an earlier write marked.
-    fn open(open: &mut Vec<OpenCall>, ask: &StoreAsk, asker: ProcessId, shares: bool, opened_ms: f64, landing: Option<Landing>, origin: Origin, serial: Vec<Box<str>>) -> StoreCall {
-        let slot = Arc::new(StoreSlot::new(String::new(), landing));
-        let cell = Arc::new(FrameCall { slot: Arc::clone(&slot), heard: Mutex::new(Some((origin, vec![asker]))), home: OnceLock::new() });
-        open.push(OpenCall {
-            cell: Arc::clone(&cell),
-            key: ask.key.clone(),
-            driver: ask.driver.clone(),
-            request: ask.request.clone(),
-            shares,
-            keeps: shares,
-            parked: false,
-            callers: vec![Arc::clone(&slot)],
-            work: Vec::new(),
-            opened_ms,
-            reported: false,
-            serial,
-            held: None,
-            waits_on: Vec::new(),
-            sent: false,
-            counted: true,
-            ensure: ask.ensure.clone(),
-        });
-        StoreCall { key: ask.key.clone(), frame: Arc::clone(&slot), slot, follows: false, cell: Some(cell) }
-    }
-
-    /// `entity_type`'s driver declared (or no longer declares) that its writes to one store run one at a time
-    /// (`serialWrites`): read when a call opens.
-    pub(crate) fn declare_serial(&self, entity_type: &str, serial: bool) {
-        let mut declared = self.serial_entities.lock();
-        declared.retain(|entity| &**entity != entity_type);
-        if serial {
-            declared.push(Box::from(entity_type));
-        }
-        self.declares_serial.store(!declared.is_empty(), core::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Some driver declared `serialWrites`: a program with none never takes the path that keeps a pass.
-    pub(crate) fn declares_serial(&self) -> bool {
-        self.declares_serial.load(core::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// `driver` states (or no longer states) that it answers at most `most` asks at the same time (`maxOpen`).
-    pub(crate) fn declare_max_open(&self, driver: &str, most: Option<usize>) {
-        let mut stated = self.max_open.lock();
-        stated.retain(|(bounded, _)| &**bounded != driver);
-        stated.extend(most.map(|most| (Box::from(driver), most)));
-        self.bounds_a_driver.store(!stated.is_empty(), core::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Some driver states `maxOpen`: a program with none never takes the path that keeps a pass.
-    pub(crate) fn bounds_a_driver(&self) -> bool {
-        self.bounds_a_driver.load(core::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// The places `driver` has left among `open`; none stated is no bound.
-    fn places_left(&self, open: &[OpenCall], driver: &str) -> usize {
-        let Some(most) = self.max_open.lock().iter().find(|(bounded, _)| **bounded == *driver).map(|(_, most)| *most) else {
-            return usize::MAX;
-        };
-        most.saturating_sub(open.iter().filter(|call| call.sent && call.counted && call.driver == driver).count())
-    }
-
-    /// The stores `request` writes whose driver writes them one at a time; none for a read.
-    fn serial_of(&self, request: &IoRequest) -> Vec<Box<str>> {
-        let IoRequest::WriteRows { collections, .. } = request else {
-            return Vec::new();
-        };
-        if !self.declares_serial() {
-            return Vec::new();
-        }
-        let declared = self.serial_entities.lock();
-        collections.iter().filter(|(entity, _)| declared.iter().any(|d| **d == **entity)).map(|(_, store)| Box::from(store.as_str())).collect()
-    }
-
-    /// Send `key`'s driver pass in its turn (EXEC-STORE-4). A write to stores its driver writes one at a time is kept
-    /// until every earlier open write of one of them by that driver has left `open`; `send` runs then, off the calls'
-    /// lock. A write the work of such an earlier call makes (`origin` is part of its frame) is sent now, ahead of
-    /// whatever else waits: the call that made it cannot leave before it. Any ask waits, oldest first, while its driver
-    /// answers as many as its `maxOpen` states; one the driver's own open call made takes no place, for the same reason.
-    pub(crate) fn send_in_turn(&self, key: &str, origin: &Origin, send: Held) {
-        let send = {
-            let mut open = self.open.lock();
-            match open.iter().position(|call| call.key == key) {
-                None => Some(send),
-                Some(at) => {
-                    let driver = open[at].driver.as_str();
-                    // Store by store: a store an open write that caused this one holds is not waited on.
-                    let waits_on: Vec<Box<str>> = open[at]
-                        .serial
-                        .iter()
-                        .filter(|store| {
-                            !open[..at].iter().any(|before| {
-                                before.driver == driver
-                                    && before.serial.contains(*store)
-                                    && origin.part_of(&super::process::Work::Frame(Arc::from(before.key.as_str())))
-                            })
-                        })
-                        .cloned()
-                        .collect();
-                    let counted = !made_by_its_driver(&open, driver, origin);
-                    let waits_a_write = open.iter().enumerate().any(|(i, other)| i != at && blocks(other, i < at, driver, &waits_on, counted));
-                    let waits_a_place = counted && self.bounds_a_driver() && (self.places_left(&open, driver) == 0 || open[..at].iter().any(|other| other.driver == driver && other.counted && other.held.is_some() && other.waits_on.is_empty()));
-                    let call = &mut open[at];
-                    call.counted = counted;
-                    if waits_a_write || waits_a_place {
-                        tracing::debug!(key = %call.key, driver = %call.driver, waits_a_write, "store-call: its pass waits its turn");
-                        call.held = Some(send);
-                        call.waits_on = waits_on;
-                        self.held.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                        None
-                    } else {
-                        call.sent = true;
-                        Some(send)
-                    }
-                }
-            }
-        };
-        if let Some(send) = send {
-            send();
-        }
-    }
-
-    /// Send the kept passes whose turn has come: called wherever a call leaves `open`.
-    fn send_released(&self) {
-        if self.held.load(core::sync::atomic::Ordering::Relaxed) == 0 {
-            return;
-        }
-        let ready: Vec<Held> = {
-            let mut open = self.open.lock();
-            let mut ready = Vec::new();
-            // Each driver's places are counted once, then taken one by one as its asks are sent, oldest first.
-            let mut places: Vec<(String, usize)> = Vec::new();
-            for at in 0..open.len() {
-                let call = &open[at];
-                if call.held.is_none() {
-                    continue;
-                }
-                let of_driver = places.iter().position(|(driver, _)| *driver == call.driver).unwrap_or_else(|| {
-                    places.push((call.driver.clone(), self.places_left(&open, &call.driver)));
-                    places.len() - 1
-                });
-                if call.counted && places[of_driver].1 == 0 {
-                    continue;
-                }
-                if !call.waits_on.is_empty() && open.iter().enumerate().any(|(i, other)| i != at && blocks(other, i < at, &call.driver, &call.waits_on, call.counted)) {
-                    continue;
-                }
-                let call = &mut open[at];
-                call.sent = true;
-                if call.counted {
-                    places[of_driver].1 -= 1;
-                }
-                ready.extend(call.held.take());
-            }
-            self.held.store(open.iter().filter(|call| call.held.is_some()).count(), core::sync::atomic::Ordering::Relaxed);
-            ready
-        };
-        for send in ready {
-            send();
-        }
-    }
-
-    /// Every caller of `key` has `outcomes`: the driver replied in its own run, or failed (no reply).
-    pub(crate) fn land(&self, key: &str, outcomes: &DispatchOutcomes) {
-        // Kept under the calls' lock, so a write issued next finds the kept read and drops it.
-        let landed = {
-            let mut open = self.open.lock();
-            open.iter().position(|call| call.key == key).map(|at| {
-                let call = open.remove(at);
-                let outcomes = Arc::new(outcomes.clone());
-                self.keep(&call, &outcomes);
-                (call, outcomes)
-            })
-        };
-        if let Some((call, outcomes)) = landed {
-            deliver(call, &outcomes);
-            self.send_released();
-        }
-    }
-
-    /// The driver's pass for call `key` failed, crashed or was refused: every caller of it ends for `down`.
-    pub(crate) fn fail_call(&self, key: &str, down: &Down) {
-        let failed = {
-            let mut open = self.open.lock();
-            open.iter().position(|call| call.key == key).map(|at| open.remove(at))
-        };
-        if let Some(call) = failed {
-            end_callers(call, down);
-            self.send_released();
-        }
-    }
-
-    /// The driver's own run ended without a reply: the call now waits for the work booked for it, and ends with no
-    /// reply at once when none is open.
-    pub(crate) fn park(&self, call: &StoreCall) {
-        let settled = {
-            let mut open = self.open.lock();
-            let Some(at) = open.iter().position(|c| c.key == call.key) else { return };
-            open[at].parked = true;
-            let done = open[at].work.is_empty();
-            done.then(|| open.remove(at))
-        };
-        if let Some(settled) = settled {
-            deliver(settled, &Arc::default());
-            self.send_released();
-        }
-    }
-
-    /// A finished dispatch's outcomes reply to every call whose key a reply event carries.
-    pub(crate) fn offer(&self, outcomes: &DispatchOutcomes) {
-        let keys = reply_keys(outcomes);
-        if keys.is_empty() {
-            return;
-        }
-        let (landed, outcomes) = {
-            let mut open = self.open.lock();
-            let (landed, kept): (Vec<OpenCall>, Vec<OpenCall>) =
-                std::mem::take(&mut *open).into_iter().partition(|call| keys.contains(&call.key.as_str()));
-            *open = kept;
-            if landed.is_empty() {
+                sends.answered = Some((asked.callers, Ok(reply)));
                 return;
             }
-            let outcomes = Arc::new(outcomes.clone());
-            for call in &landed {
-                self.keep(call, &outcomes);
-            }
-            (landed, outcomes)
-        };
-        for call in landed {
-            deliver(call, &outcomes);
         }
-        self.send_released();
-    }
-
-    /// The driver's work for call `key` deferred the host ask `work`: the call waits for it too.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn book(&self, key: &str, work: &str) {
-        if let Some(call) = self.open.lock().iter_mut().find(|call| call.key == key) {
-            call.work.push(work.to_string());
+        if let Some(at) = self.shared_call(&asked, shares, of_driver).filter(|at| asked.ask.ensure.is_some() || !(facts.declines)(self.open[*at].frame.call.chain(), &asked.origin)) {
+            self.follow(at, asked, facts.wait, sends);
+            return;
         }
+        self.open_call(asked, shares, of_driver, facts.now);
     }
 
-    /// The booking of `work` for call `key`, answered when the guard drops (its completion has run, whatever it did).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn booked(&self, key: &str, work: &str) -> BookedWork {
-        BookedWork { calls: self.clone(), key: key.to_string(), work: work.to_string() }
+    /// The open call `asked` may wait for instead of one of its own: an identical read whose
+    /// frame has told that only work it booked is still to come, or that still waits for its place (not for an ask the
+    /// driver's own open call made: the place may be that call's);
+    /// or the same table ensure (EXEC-STORE-6).
+    fn shared_call(&self, asked: &Asked, shares: bool, of_driver: bool) -> Option<usize> {
+        if SHARES && asked.ask.ensure.is_some() {
+            return self.open.iter().position(|call| call.ask.ensure == asked.ask.ensure);
+        }
+        if !shares {
+            return None;
+        }
+        self.open.iter().position(|call| call.shares && (call.awaits_work() || !of_driver && !call.sent()) && call.ask.request == asked.ask.request)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn answered(&self, key: &str, work: &str) {
-        let settled = {
-            let mut open = self.open.lock();
-            let Some(at) = open.iter().position(|c| c.key == key) else { return };
-            let call = &mut open[at];
-            if let Some(one) = call.work.iter().position(|w| w == work) {
-                call.work.remove(one);
+    /// `asked` waits for the open call at `at`. Its own call's chain now rests on that call's, so whoever judges a wait on it
+    /// reads on (EXEC-CONC-14).
+    fn follow(&mut self, at: usize, mut asked: Asked, wait: u64, sends: &mut DriverSends) {
+        let lead = &mut self.open[at];
+        lead.frame.joined_by(asked.asker.clone(), &asked.origin);
+        let on: Arc<[Work]> = [Work::Frame(Arc::from(lead.ask.key.as_str())), lead.frame.call.frame_work()].into();
+        for call in std::mem::take(&mut asked.callers.calls) {
+            let _ = call.0.answered_as.set(lead.ask.key.clone());
+            call.chain().publish(wait, Arc::clone(&on));
+            lead.callers.calls.push(call);
+        }
+        sends.moved = Some((asked.asker, asked.origin));
+    }
+
+    /// `asked` opens a call of its own, whose pass [`Self::release`] sends in its turn. A write waits for every open write of
+    /// one of its serial stores, store by store: one an open write that caused this one holds is not waited on, since
+    /// that write cannot leave before this one.
+    fn open_call(&mut self, asked: Asked, shares: bool, of_driver: bool, now: f64) {
+        let Asked { ask, callers, asker, serial, context, origin, under, .. } = asked;
+        let waits_on = serial.iter().filter(|store| !self.open.iter().any(|before| before.serial.contains(*store) && before.caused(&origin))).cloned().collect();
+        let driver = ProcessId::driver(&ask.driver);
+        let frame = FrameCall::new(callers.calls[0].clone(), driver, origin.clone(), asker);
+        let held = Some(Box::new(DriverPass { ask: Arc::clone(&ask), frame: Arc::clone(&frame), context, origin, under }));
+        self.open.push(OpenCall { ask, frame, callers, shares, keeps: shares, opened_ms: now, reported: false, serial, held, waits_on, counted: !of_driver, under, parked: false, work: Vec::new() });
+    }
+
+    /// Send the kept passes whose turn has come, oldest first: a write once no other [`blocks`] it, any counted ask while a
+    /// place is free.
+    fn release(&mut self, facts: &DriverFacts<'_>, sends: &mut DriverSends) {
+        if self.open.iter().all(OpenCall::sent) {
+            return;
+        }
+        let mut places = self.places_left(facts.max_open);
+        for at in 0..self.open.len() {
+            let call = &self.open[at];
+            if call.sent() || call.counted && places == 0 {
+                continue;
             }
-            let done = call.parked && call.work.is_empty();
-            done.then(|| open.remove(at))
-        };
-        if let Some(settled) = settled {
-            deliver(settled, &Arc::default());
-            self.send_released();
+            if !call.waits_on.is_empty() && self.open.iter().enumerate().any(|(i, other)| i != at && blocks(other, i < at, &call.waits_on, call.counted)) {
+                continue;
+            }
+            if call.counted {
+                places -= 1;
+            }
+            sends.passes.extend(self.open[at].held.take());
         }
     }
 }
 
-/// One booked ask of a store call's work: dropped once its completion has run (or the host ended it), it is answered,
-/// and the last one of a parked call ends that call with no reply.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct BookedWork {
-    calls: StoreCalls,
-    key: String,
-    work: String,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for BookedWork {
-    fn drop(&mut self) {
-        self.calls.answered(&self.key, &self.work);
+impl crate::kernel::Turn<'_> {
+    /// Ask `ask` of its driver's process: the leg waits on the call's reply. `shared`: a step's own ask ([`Asked::shared`]).
+    pub(crate) fn ask_driver(&self, ask: StoreAsk, shared: bool, seed: Option<String>) -> crate::resumable::StoreLeg {
+        let call = StoreCall::new(&ask.key, self.call_landing(|| ask.key.clone()));
+        let kernel = self.kernel();
+        let asked = Asked::new(&ask, call.clone(), self.running_process(), shared, kernel.io.serial_stores_of(&ask.request), self.measured_envelope(), self.origin()).under(kernel.program().registrations);
+        kernel.owner_pool().tell_driver(ProcessId::driver(&ask.driver), DriverMail::Ask(Box::new(asked)));
+        crate::resumable::StoreLeg { ask, call, seed, round: None }
     }
 }
 
 impl RuntimeKernel {
+    /// The replies `outcomes` carry, each sent to the driver whose open call it answers (EXEC-STORE-4): the ask's frame
+    /// names its driver.
+    pub(crate) fn offer_store_replies(&self, outcomes: &DispatchOutcomes) {
+        let keys = reply_keys(outcomes);
+        if keys.is_empty() {
+            return;
+        }
+        let pool = self.owner_pool();
+        let mut shared = None;
+        for (at, key) in keys.iter().enumerate() {
+            let Some(frame) = pool.frame_call(key).filter(|_| !keys[..at].contains(key)) else { continue };
+            let outcomes = Arc::clone(shared.get_or_insert_with(|| Arc::new(outcomes.clone())));
+            pool.tell_driver(frame.driver().clone(), DriverMail::Replied { key: (*key).to_string(), outcomes });
+        }
+    }
+
+    /// The driver's pass for call `key` failed, crashed or was refused: every caller of it ends for `down`.
+    pub(crate) fn fail_store_call(&self, key: &str, down: Down) {
+        let pool = self.owner_pool();
+        if let Some(frame) = pool.frame_call(key) {
+            pool.tell_driver(frame.driver().clone(), DriverMail::Failed { key: key.to_string(), down });
+        }
+    }
+
+    /// `drivers` were registered again: their open calls end, each asker failing with the ask named.
+    pub(crate) fn drivers_registered_again(&self, drivers: &[String]) {
+        let pool = self.owner_pool();
+        for id in pool.driver_processes().into_iter().filter(|id| matches!(id, ProcessId::Driver(name) if drivers.iter().any(|driver| **driver == **name))) {
+            pool.tell_driver(id, DriverMail::Registered);
+        }
+    }
+
+    /// The program was registered again: every open store call ends, whatever its driver.
+    pub(crate) fn end_every_store_call(&self) {
+        let pool = self.owner_pool();
+        for id in pool.driver_processes() {
+            pool.tell_driver(id, DriverMail::Registered);
+        }
+    }
+
     /// Whether `row` is the frame of a store ask a driver is answering now (EXEC-STORE-4).
     pub(crate) fn is_store_call_row(&self, row: &str) -> bool {
         self.records.frame_open(row)
@@ -924,6 +887,224 @@ mod tests {
     use super::*;
     use crate::row_query::{RowWriteBatch, RowWriteFailureMode, RowWriteOp};
     use orbital_core_base::value::Value;
+    use std::collections::BTreeMap;
+
+    /// The processes of the drivers asked, each message run as one turn of its driver, with no kernel round them.
+    #[derive(Clone)]
+    struct Drivers(Arc<Mutex<Turned>>);
+
+    struct Turned {
+        calls: BTreeMap<String, DriverCalls>,
+        serial: Vec<String>,
+        max_open: Option<usize>,
+        clock: Arc<std::sync::atomic::AtomicU64>,
+        sent: Vec<String>,
+        registrations: u64,
+        program_registered: u64,
+        registered: BTreeMap<String, u64>,
+    }
+
+    impl Default for Drivers {
+        fn default() -> Self {
+            Drivers::clocked(Arc::default())
+        }
+    }
+
+    impl Drivers {
+        fn clocked(clock: Arc<std::sync::atomic::AtomicU64>) -> Self {
+            Drivers(Arc::new(Mutex::new(Turned { calls: BTreeMap::new(), serial: Vec::new(), max_open: None, clock, sent: Vec::new(), registrations: 0, program_registered: 0, registered: BTreeMap::new() })))
+        }
+
+        fn turn(&self, driver: &str, mail: DriverMail, declines: &dyn Fn(Arc<CallChain>, &Origin) -> bool) {
+            let mut sends = {
+                let mut turned = self.0.lock();
+                let registered = Registration { program: turned.program_registered, driver: turned.registered.get(driver).copied().unwrap_or(0) };
+                let facts = DriverFacts { max_open: turned.max_open, now: turned.now(), wait: 1, registered, declines };
+                turned.calls.entry(driver.to_string()).or_default().take(mail, &facts)
+            };
+            sends.answer();
+            self.0.lock().sent.extend(sends.passes.iter().map(|pass| pass.key().to_string()));
+        }
+
+        fn end(&self, key: &str, mail: impl FnOnce(String) -> DriverMail) {
+            let driver = self.0.lock().calls.iter().find(|(_, calls)| calls.open.iter().any(|call| call.ask.key == key)).map(|(driver, _)| driver.clone());
+            if let Some(driver) = driver {
+                self.turn(&driver, mail(key.to_string()), &|_, _| false);
+            }
+        }
+
+        fn asked(&self, ask: &StoreAsk, origin: &Origin, asker: ProcessId, shared: bool, declines: impl Fn(Arc<CallChain>) -> bool) -> StoreCall {
+            let call = StoreCall::new(&ask.key, None);
+            let serial = match &ask.request {
+                IoRequest::WriteRows { collections, .. } => collections.iter().filter(|(entity, _)| self.0.lock().serial.iter().any(|declared| **declared == ***entity)).map(|(_, store)| Box::from(store.as_str())).collect(),
+                _ => Vec::new(),
+            };
+            let asked = Asked::new(ask, call.clone(), asker, shared, serial, Arc::default(), origin.clone()).under(self.0.lock().registrations);
+            self.turn(&ask.driver, DriverMail::Ask(Box::new(asked)), &|chain, _| declines(chain));
+            call
+        }
+
+        fn call_for(&self, ask: &StoreAsk, origin: &Origin, asker: ProcessId, declines: impl Fn(Arc<CallChain>) -> bool) -> StoreCall {
+            self.asked(ask, origin, asker, true, declines)
+        }
+
+        fn own(&self, ask: &StoreAsk, asker: ProcessId) -> StoreCall {
+            self.asked(ask, &Origin::root(), asker, false, |_| false)
+        }
+
+        /// What the frame, which has no pool here, would have told its driver.
+        fn book(&self, key: &str, work: &str) {
+            self.end(key, |key| DriverMail::Booked { key, work: work.to_string() });
+        }
+
+        fn booked(&self, key: &str, work: &str) -> Booked {
+            Booked { drivers: self.clone(), key: key.to_string(), work: work.to_string() }
+        }
+
+        fn park(&self, call: &StoreCall) {
+            self.end(call.key(), |key| DriverMail::Parked { key });
+        }
+
+        /// A registration published and not yet told to any driver: of the whole program, or of one driver's orbital.
+        fn publish(&self, driver: Option<&str>) {
+            let mut turned = self.0.lock();
+            turned.registrations += 1;
+            let now = turned.registrations;
+            match driver {
+                Some(driver) => {
+                    turned.registered.insert(driver.to_string(), now);
+                }
+                None => turned.program_registered = now,
+            }
+        }
+
+        fn land(&self, key: &str, outcomes: &DispatchOutcomes) {
+            self.end(key, |key| DriverMail::Replied { key, outcomes: Arc::new(outcomes.clone()) });
+        }
+
+        fn offer(&self, outcomes: &DispatchOutcomes) {
+            for key in reply_keys(outcomes) {
+                self.land(key, outcomes);
+            }
+        }
+
+        fn fail_call(&self, key: &str, down: &Down) {
+            self.end(key, |key| DriverMail::Failed { key, down: down.clone() });
+        }
+
+        fn end_driven_by(&self, drivers: &[String]) {
+            for driver in drivers {
+                self.publish(Some(driver));
+                self.turn(driver, DriverMail::Registered, &|_, _| false);
+            }
+        }
+
+        fn end_all(&self) {
+            self.publish(None);
+            let drivers: Vec<String> = self.0.lock().calls.keys().cloned().collect();
+            for driver in drivers {
+                self.turn(&driver, DriverMail::Registered, &|_, _| false);
+            }
+        }
+
+        fn declare_serial(&self, entity: &str, serial: bool) {
+            let mut turned = self.0.lock();
+            turned.serial.retain(|declared| declared != entity);
+            turned.serial.extend(serial.then(|| entity.to_string()));
+        }
+
+        fn in_flight_count(&self) -> usize {
+            self.0.lock().calls.values().map(DriverCalls::open_count).sum()
+        }
+
+        fn booking_count(&self) -> usize {
+            self.0.lock().calls.values().map(DriverCalls::booked_count).sum()
+        }
+
+        fn kept_count(&self) -> usize {
+            self.0.lock().calls.values().map(|calls| calls.kept.reads.len()).sum()
+        }
+
+        fn oldest_age_ms(&self) -> usize {
+            let (oldest, overdue) = {
+                let turned = self.0.lock();
+                let now = turned.now();
+                let mut oldest = 0.0_f64;
+                let mut overdue = Vec::new();
+                for (driver, calls) in &turned.calls {
+                    let (age, unlogged) = calls.oldest_age_ms(now);
+                    oldest = oldest.max(age);
+                    if unlogged {
+                        overdue.push(driver.clone());
+                    }
+                }
+                (oldest, overdue)
+            };
+            for driver in overdue {
+                self.turn(&driver, DriverMail::Overdue, &|_, _| false);
+            }
+            oldest as usize
+        }
+
+        /// The keys whose driver pass was sent, in the order they were sent.
+        fn sent(&self) -> Vec<String> {
+            self.0.lock().sent.clone()
+        }
+    }
+
+    impl Turned {
+        fn now(&self) -> f64 {
+            self.clock.load(std::sync::atomic::Ordering::SeqCst) as f64
+        }
+    }
+
+    /// A booking answered when dropped, as [`BookedWork`] is in a pool.
+    struct Booked {
+        drivers: Drivers,
+        key: String,
+        work: String,
+    }
+
+    impl Drop for Booked {
+        fn drop(&mut self) {
+            let work = std::mem::take(&mut self.work);
+            self.drivers.end(&self.key, |key| DriverMail::Answered { key, work });
+        }
+    }
+
+    // A registration the driver has not been told of yet: the reply ahead of that notice sends no held write.
+    #[test]
+    fn a_reply_taken_after_a_registration_sends_no_held_write_of_the_old_one() {
+        for driver in [None, Some("Rows")] {
+            let calls = serial_calls(&["Project"]);
+            let a = opened(&calls, "a", write("Project"));
+            let b = opened(&calls, "b", write("Project"));
+            calls.publish(driver);
+            calls.land("a", &DispatchOutcomes::default());
+            assert!(a.reply().is_some_and(|reply| reply.is_ok()), "the write already sent was answered");
+            assert_eq!(calls.sent(), ["a"], "the held write was sent under the old registration");
+            assert!(matches!(b.reply(), Some(Err(Down::ReRegistered(_)))));
+        }
+    }
+
+    #[test]
+    fn control_a_registration_of_another_driver_sends_the_held_write() {
+        let calls = serial_calls(&["Project"]);
+        let _a = opened(&calls, "a", write("Project"));
+        let b = opened(&calls, "b", write("Project"));
+        calls.publish(Some("Other"));
+        calls.land("a", &DispatchOutcomes::default());
+        assert_eq!(calls.sent(), ["a", "b"]);
+        assert!(!b.ready());
+    }
+
+    #[test]
+    fn a_read_kept_before_a_registration_not_yet_told_answers_nothing() {
+        let calls = Drivers::default();
+        landed_read(&calls, "s1", "Project", "p1", &found("s1"));
+        calls.publish(Some("Rows"));
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).follows());
+    }
 
     fn ask(key: &str, request: IoRequest) -> StoreAsk {
         StoreAsk {
@@ -953,7 +1134,7 @@ mod tests {
     }
 
     /// A read whose driver deferred work `w-<key>` and has parked on it.
-    fn parked_read(calls: &StoreCalls, key: &str, entity: &str, id: &str) -> StoreCall {
+    fn parked_read(calls: &Drivers, key: &str, entity: &str, id: &str) -> StoreCall {
         let call = calls.call_for(&ask(key, read(entity, id)), &Origin::root(), ProcessId::Program, |_| false);
         calls.book(key, &format!("w-{key}"));
         calls.park(&call);
@@ -962,7 +1143,7 @@ mod tests {
 
     #[test]
     fn an_identical_read_in_flight_is_followed_and_answered_by_the_leaders_reply() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let lead = parked_read(&calls, "s1", "Project", "p1");
         let follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false);
         assert!(!lead.follows());
@@ -977,7 +1158,7 @@ mod tests {
 
     #[test]
     fn control_a_different_read_leads_its_own() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _first = parked_read(&calls, "s1", "Project", "p1");
         assert!(!calls.call_for(&ask("s2", read("Project", "p2")), &Origin::root(), ProcessId::Program, |_| false).follows());
         assert!(!calls.call_for(&ask("s3", read("Task", "p1")), &Origin::root(), ProcessId::Program, |_| false).follows());
@@ -985,7 +1166,7 @@ mod tests {
 
     #[test]
     fn a_landed_read_takes_no_more_followers() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _lead = parked_read(&calls, "s1", "Project", "p1");
         calls.land("s1", &DispatchOutcomes::default());
         assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).follows());
@@ -993,7 +1174,7 @@ mod tests {
 
     #[test]
     fn a_write_to_the_entity_stops_a_read_in_flight_from_taking_followers() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _lead = parked_read(&calls, "s1", "Project", "p1");
         let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root(), ProcessId::Program, |_| false);
         assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).follows());
@@ -1001,7 +1182,7 @@ mod tests {
 
     #[test]
     fn control_a_write_to_another_entity_keeps_the_read_shared() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _lead = parked_read(&calls, "s1", "Project", "p1");
         let _write = calls.call_for(&ask("w1", write("Task")), &Origin::root(), ProcessId::Program, |_| false);
         assert_eq!(calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).key(), "s1");
@@ -1009,7 +1190,7 @@ mod tests {
 
     #[test]
     fn a_leader_whose_driver_failed_ends_its_followers_with_none() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _lead = parked_read(&calls, "s1", "Project", "p1");
         let follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false);
         calls.land("s1", &DispatchOutcomes::default());
@@ -1027,6 +1208,7 @@ mod tests {
         let emit = EffectResult::executed(Effect::Emit { event: event.to_string(), payload });
         let result = crate::process_result::ProcessEventResult {
             ran_as: Default::default(),
+            step: 0,
             cost: None,
             notices: Vec::new(),
             event: Some("TIMER_DUE".to_string()),
@@ -1063,7 +1245,7 @@ mod tests {
     // G-CROSS-922: a deadline tick runs outside the ask's lineage; the reply it emits still answers the ask by key.
     #[test]
     fn a_reply_emitted_outside_the_asks_lineage_reaches_the_ask_by_its_key() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let leg = calls.call_for(&ask("s1", read("Person", "p1")), &Origin::root(), ProcessId::Program, |_| false);
         calls.offer(&reply("s1"));
         assert!(one_reply(&leg));
@@ -1071,7 +1253,7 @@ mod tests {
 
     #[test]
     fn a_reply_outside_the_lineage_reaches_an_unshared_ask_and_its_followers() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let own = calls.own(&ask("w1", read("Person", "p2")), ProcessId::Program);
         let lead = parked_read(&calls, "s1", "Person", "p1");
         let follow = calls.call_for(&ask("s2", read("Person", "p1")), &Origin::root(), ProcessId::Program, |_| false);
@@ -1086,7 +1268,7 @@ mod tests {
 
     #[test]
     fn control_a_reply_naming_another_ask_leaves_the_ask_waiting() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let leg = calls.call_for(&ask("s1", read("Person", "p1")), &Origin::root(), ProcessId::Program, |_| false);
         calls.offer(&reply("s9"));
         assert!(!leg.ready());
@@ -1094,7 +1276,7 @@ mod tests {
 
     #[test]
     fn edge_a_reply_for_an_ask_already_ended_is_dropped() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let ended = calls.own(&ask("w1", read("Person", "p1")), ProcessId::Program);
         calls.park(&ended);
         calls.offer(&reply("w1"));
@@ -1104,7 +1286,7 @@ mod tests {
 
     #[test]
     fn edge_the_first_reply_stands_when_the_lineage_and_the_key_both_offer() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let leg = calls.own(&ask("w1", read("Person", "p1")), ProcessId::Program);
         calls.offer(&reply("w1"));
         calls.land("w1", &DispatchOutcomes::default());
@@ -1114,7 +1296,7 @@ mod tests {
 
     #[test]
     fn a_write_never_shares() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let first = calls.call_for(&ask("w1", write("Project")), &Origin::root(), ProcessId::Program, |_| false);
         calls.book("w1", "w");
         calls.park(&first);
@@ -1123,14 +1305,14 @@ mod tests {
 
     #[test]
     fn a_read_whose_leader_is_still_running_its_driver_leads_its_own() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _running = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false);
         assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).follows());
     }
 
     #[test]
     fn a_call_parked_with_no_booked_work_ends_at_once_with_no_reply() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let call = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false);
         calls.park(&call);
         assert_eq!(call.reply().map(|r| r.map(|o| o.len())), Some(Ok(0)));
@@ -1139,7 +1321,7 @@ mod tests {
 
     #[test]
     fn a_parked_call_ends_with_no_reply_once_its_last_booked_work_is_answered() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let call = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false);
         calls.book("s1", "k1");
         calls.book("s1", "k2");
@@ -1152,7 +1334,7 @@ mod tests {
 
     #[test]
     fn control_work_booked_again_under_the_same_key_while_its_completion_runs_keeps_the_call_open() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let call = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false);
         calls.book("s1", "read");
         calls.park(&call);
@@ -1164,7 +1346,7 @@ mod tests {
 
     #[test]
     fn control_a_call_whose_work_is_answered_before_it_parks_waits_for_the_park() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let call = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false);
         calls.book("s1", "k1");
         drop(calls.booked("s1", "k1"));
@@ -1175,7 +1357,7 @@ mod tests {
 
     #[test]
     fn a_driver_registered_again_ends_its_open_calls_naming_each_ask() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let lead = parked_read(&calls, "s1", "Project", "p1");
         let follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false);
         calls.end_driven_by(&["Rows".to_string()]);
@@ -1188,7 +1370,7 @@ mod tests {
 
     #[test]
     fn control_another_drivers_registration_leaves_the_call_open() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let lead = parked_read(&calls, "s1", "Project", "p1");
         calls.end_driven_by(&["Other".to_string()]);
         assert!(!lead.ready());
@@ -1197,7 +1379,7 @@ mod tests {
 
     #[test]
     fn a_table_dropped_with_callers_waiting_ends_them() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let lead = parked_read(&calls, "s1", "Project", "p1");
         drop(calls);
         assert!(lead.reply().is_some_and(|reply| reply.is_err_and(|ended| ended.contains("store driver Rows"))));
@@ -1205,7 +1387,7 @@ mod tests {
 
     #[test]
     fn every_path_that_ends_a_call_leaves_no_call_and_no_booking() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let replied = parked_read(&calls, "s1", "Project", "p1");
         calls.land("s1", &DispatchOutcomes::default());
         let settled = parked_read(&calls, "s2", "Project", "p2");
@@ -1222,7 +1404,7 @@ mod tests {
 
     #[test]
     fn a_caller_that_gives_up_ends_only_its_own_call() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _lead = parked_read(&calls, "s1", "Project", "p1");
         let follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false);
         follow.give_up();
@@ -1241,7 +1423,7 @@ mod tests {
     #[test]
     fn a_parked_asker_is_woken_once_by_whatever_ends_its_call() {
         for path in ["reply", "settled", "registered", "dropped"] {
-            let calls = StoreCalls::default();
+            let calls = Drivers::default();
             let call = parked_read(&calls, "s1", "Project", "p1");
             let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             call.when_ready(counting_wake(&woken));
@@ -1261,7 +1443,7 @@ mod tests {
     // Control: a wake registered after the reply landed runs at once.
     #[test]
     fn control_a_wake_registered_after_the_reply_runs_at_once() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let call = parked_read(&calls, "s1", "Project", "p1");
         calls.land("s1", &DispatchOutcomes::default());
         let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1270,11 +1452,9 @@ mod tests {
     }
 
     /// Calls on a clock the test moves, starting at `start` ms.
-    fn clocked_calls(start: u64) -> (StoreCalls, Arc<std::sync::atomic::AtomicU64>) {
+    fn clocked_calls(start: u64) -> (Drivers, Arc<std::sync::atomic::AtomicU64>) {
         let now = Arc::new(std::sync::atomic::AtomicU64::new(start));
-        let read = Arc::clone(&now);
-        let clock: DispatchClock = Arc::new(move || read.load(std::sync::atomic::Ordering::SeqCst) as f64);
-        (StoreCalls::clocked(Some(clock)), now)
+        (Drivers::clocked(Arc::clone(&now)), now)
     }
 
     fn set(now: &std::sync::atomic::AtomicU64, ms: u64) {
@@ -1314,17 +1494,18 @@ mod tests {
 
     #[test]
     fn a_declined_join_opens_a_call_of_its_own_and_leaves_the_open_call_untouched() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let lead = parked_read(&calls, "s1", "Project", "p1");
         let asker = Origin::root().also(super::super::process::Work::Program);
         let own = calls.call_for(&ask("s2", read("Project", "p1")), &asker, ProcessId::Program, |_| true);
         assert!(!own.follows());
         assert_eq!(own.key(), "s2");
         {
-            let open = calls.open.lock();
-            assert_eq!(open.iter().map(|call| (call.key.as_str(), call.callers.len())).collect::<Vec<_>>(), [("s1", 1), ("s2", 1)]);
-            assert!(open[0].cell.origin() == Origin::root());
-            assert!(open[1].cell.origin() == asker && open[1].shares && !open[1].parked);
+            let turned = calls.0.lock();
+            let open = &turned.calls["Rows"].open;
+            assert_eq!(open.iter().map(|call| (call.ask.key.as_str(), call.callers.calls.len())).collect::<Vec<_>>(), [("s1", 1), ("s2", 1)]);
+            assert!(open[0].frame.origin() == Origin::root());
+            assert!(open[1].frame.origin() == asker && open[1].shares && !open[1].parked);
         }
         calls.land("s1", &DispatchOutcomes::default());
         assert!(lead.ready() && !own.ready());
@@ -1336,7 +1517,7 @@ mod tests {
 
     #[test]
     fn control_a_join_that_closes_no_cycle_still_follows() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _lead = parked_read(&calls, "s1", "Project", "p1");
         let follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false);
         assert!(follow.follows() && follow.key() == "s1");
@@ -1358,10 +1539,10 @@ mod tests {
         let call = parked_read(&calls, "s1", "Project", "p1");
         set(&now, OPEN_CALL_REPORT_MS as u64 - 1);
         calls.oldest_age_ms();
-        assert!(!calls.open.lock()[0].reported);
+        assert!(!calls.0.lock().calls["Rows"].open[0].reported);
         set(&now, OPEN_CALL_REPORT_MS as u64);
         assert_eq!(calls.oldest_age_ms(), OPEN_CALL_REPORT_MS as usize);
-        assert!(calls.open.lock()[0].reported);
+        assert!(calls.0.lock().calls["Rows"].open[0].reported);
         assert!(!call.ready(), "a report ends nothing");
         assert_eq!((calls.in_flight_count(), calls.booking_count()), (1, 1));
     }
@@ -1393,7 +1574,7 @@ mod tests {
     }
 
     /// Read `id` of `entity` under `key` and land `outcomes` for it.
-    fn landed_read(calls: &StoreCalls, key: &str, entity: &str, id: &str, outcomes: &DispatchOutcomes) {
+    fn landed_read(calls: &Drivers, key: &str, entity: &str, id: &str, outcomes: &DispatchOutcomes) {
         let _call = calls.call_for(&ask(key, read(entity, id)), &Origin::root(), ProcessId::Program, |_| false);
         calls.land(key, outcomes);
     }
@@ -1401,7 +1582,7 @@ mod tests {
     // EXEC-STORE-8: a landed read is kept for the maxAgeMs its reply carries and answers an identical read.
     #[test]
     fn a_landed_read_answers_an_identical_read_within_its_replys_max_age() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         landed_read(&calls, "s1", "Project", "p1", &found("s1"));
         let again = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false);
         assert!(again.follows());
@@ -1413,7 +1594,7 @@ mod tests {
 
     #[test]
     fn a_reply_offered_outside_the_call_is_kept_as_one_landed_in_it() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _call = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false);
         calls.offer(&found("s1"));
         assert_eq!(calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).key(), "s1");
@@ -1421,7 +1602,7 @@ mod tests {
 
     #[test]
     fn control_a_reply_with_no_max_age_is_not_kept() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         landed_read(&calls, "s1", "Project", "p1", &found_for("s1", None));
         assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).follows());
     }
@@ -1429,7 +1610,7 @@ mod tests {
     #[test]
     fn edge_a_reply_whose_max_age_is_zero_or_fractional_is_not_kept() {
         for ms in [0.0, 0.5, 1.5] {
-            let calls = StoreCalls::default();
+            let calls = Drivers::default();
             landed_read(&calls, "s1", "Project", "p1", &found_for("s1", Some(ms)));
             assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).follows(), "{ms}");
         }
@@ -1437,7 +1618,7 @@ mod tests {
 
     #[test]
     fn control_a_kept_read_answers_no_different_read() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         landed_read(&calls, "s1", "Project", "p1", &found("s1"));
         assert!(!calls.call_for(&ask("s2", read("Project", "p2")), &Origin::root(), ProcessId::Program, |_| false).follows());
         assert!(!calls.call_for(&StoreAsk { driver: "Other".into(), ..ask("s3", read("Project", "p1")) }, &Origin::root(), ProcessId::Program, |_| false).follows());
@@ -1445,18 +1626,18 @@ mod tests {
 
     #[test]
     fn two_equal_asks_find_one_kept_answer_and_a_differing_ask_does_not() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         landed_read(&calls, "s1", "Project", "p1", &found("s1"));
         for key in ["s2", "s3"] {
             assert_eq!(calls.call_for(&ask(key, read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).key(), "s1");
         }
-        assert_eq!(calls.kept.lock().reads.len(), 1);
+        assert_eq!(calls.kept_count(), 1);
         assert!(!calls.call_for(&ask("s4", read("Project", "p2")), &Origin::root(), ProcessId::Program, |_| false).follows());
     }
 
     #[test]
     fn a_write_to_the_entity_drops_its_kept_reads() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         landed_read(&calls, "s1", "Project", "p1", &found("s1"));
         let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root(), ProcessId::Program, |_| false);
         assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).follows());
@@ -1464,7 +1645,7 @@ mod tests {
 
     #[test]
     fn control_a_write_to_another_entity_keeps_the_kept_read() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         landed_read(&calls, "s1", "Project", "p1", &found("s1"));
         let _write = calls.call_for(&ask("w1", write("Task")), &Origin::root(), ProcessId::Program, |_| false);
         assert_eq!(calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).key(), "s1");
@@ -1482,7 +1663,7 @@ mod tests {
 
     #[test]
     fn a_read_whose_entity_was_written_while_it_was_in_flight_is_not_kept() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _lead = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false);
         let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root(), ProcessId::Program, |_| false);
         calls.land("s1", &found("s1"));
@@ -1491,14 +1672,14 @@ mod tests {
 
     #[test]
     fn a_failed_read_is_not_kept() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         landed_read(&calls, "s1", "Project", "p1", &reply("s1"));
         assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).follows());
     }
 
     #[test]
     fn control_an_unshared_ask_is_never_kept() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _own = calls.own(&ask("s1", read("Project", "p1")), ProcessId::Program);
         calls.land("s1", &found("s1"));
         assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).follows());
@@ -1506,7 +1687,7 @@ mod tests {
 
     #[test]
     fn a_driver_registered_again_drops_its_kept_reads() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         landed_read(&calls, "s1", "Project", "p1", &found("s1"));
         calls.end_driven_by(&["Rows".to_string()]);
         assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).follows());
@@ -1514,7 +1695,7 @@ mod tests {
 
     #[test]
     fn edge_the_kept_reads_hold_at_most_their_entry_limit_and_drop_the_oldest() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         for n in 0..=READ_CACHE_ENTRIES {
             let key = format!("s{n}");
             landed_read(&calls, &key, "Project", &format!("p{n}"), &found(&key));
@@ -1526,7 +1707,7 @@ mod tests {
 
     #[test]
     fn a_read_opened_while_a_write_is_open_takes_no_followers() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root(), ProcessId::Program, |_| false);
         let _lead = parked_read(&calls, "s1", "Project", "p1");
         calls.land("w1", &DispatchOutcomes::default());
@@ -1535,7 +1716,7 @@ mod tests {
 
     #[test]
     fn a_read_opened_while_a_write_is_open_is_not_kept() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root(), ProcessId::Program, |_| false);
         landed_read(&calls, "s1", "Project", "p1", &found("s1"));
         calls.land("w1", &DispatchOutcomes::default());
@@ -1543,23 +1724,8 @@ mod tests {
     }
 
     #[test]
-    fn a_write_issued_while_a_join_is_judged_leaves_the_new_read_unshared() {
-        let calls = StoreCalls::default();
-        let _lead = parked_read(&calls, "s1", "Project", "p1");
-        let own = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| {
-            let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root(), ProcessId::Program, |_| false);
-            false
-        });
-        assert!(!own.follows());
-        calls.book("s2", "w-s2");
-        calls.park(&own);
-        calls.land("w1", &DispatchOutcomes::default());
-        assert!(!calls.call_for(&ask("s3", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).follows());
-    }
-
-    #[test]
     fn control_a_read_opened_after_the_write_landed_is_shared_and_kept() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root(), ProcessId::Program, |_| false);
         calls.land("w1", &DispatchOutcomes::default());
         let _lead = parked_read(&calls, "s1", "Project", "p1");
@@ -1570,238 +1736,190 @@ mod tests {
 
     #[test]
     fn control_an_open_write_of_another_entity_leaves_a_new_read_shared() {
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _write = calls.call_for(&ask("w1", write("Task")), &Origin::root(), ProcessId::Program, |_| false);
         let _lead = parked_read(&calls, "s1", "Project", "p1");
         assert!(calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), ProcessId::Program, |_| false).follows());
     }
 
-    /// The keys whose driver pass was sent, in the order they were sent.
-    type Sent = Arc<Mutex<Vec<&'static str>>>;
-
     /// Calls whose driver writes `entities` one store at a time.
-    fn serial_calls(entities: &[&str]) -> StoreCalls {
-        let calls = StoreCalls::default();
+    fn serial_calls(entities: &[&str]) -> Drivers {
+        let calls = Drivers::default();
         for entity in entities {
             calls.declare_serial(entity, true);
         }
         calls
     }
 
-    fn opened(calls: &StoreCalls, key: &str, request: IoRequest) -> StoreCall {
+    fn opened(calls: &Drivers, key: &str, request: IoRequest) -> StoreCall {
         calls.call_for(&ask(key, request), &Origin::root(), ProcessId::Program, |_| false)
     }
 
-    fn send_from(calls: &StoreCalls, sent: &Sent, key: &'static str, origin: &Origin) {
-        let sent = Arc::clone(sent);
-        calls.send_in_turn(key, origin, Box::new(move || sent.lock().push(key)));
-    }
-
-    fn send(calls: &StoreCalls, sent: &Sent, key: &'static str) {
-        send_from(calls, sent, key, &Origin::root());
-    }
-
-    fn keys(sent: &Sent) -> Vec<&'static str> {
-        sent.lock().clone()
-    }
-
     #[test]
-    fn the_later_of_two_writes_to_a_serial_store_is_kept_even_when_it_asks_to_be_sent_first() {
-        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+    fn the_later_of_two_writes_to_a_serial_store_is_kept_until_the_first_lands() {
+        let calls = serial_calls(&["Project"]);
         let _a = opened(&calls, "a", write("Project"));
         let _b = opened(&calls, "b", write("Project"));
-        send(&calls, &sent, "b");
-        assert!(keys(&sent).is_empty());
-        send(&calls, &sent, "a");
-        assert_eq!(keys(&sent), ["a"]);
+        assert_eq!(calls.sent(), ["a"]);
         calls.land("a", &DispatchOutcomes::default());
-        assert_eq!(keys(&sent), ["a", "b"]);
+        assert_eq!(calls.sent(), ["a", "b"]);
     }
 
     #[test]
     fn a_kept_write_is_sent_when_the_write_before_it_fails() {
-        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let calls = serial_calls(&["Project"]);
         let _a = opened(&calls, "a", write("Project"));
         let _b = opened(&calls, "b", write("Project"));
-        send(&calls, &sent, "a");
-        send(&calls, &sent, "b");
-        assert_eq!(keys(&sent), ["a"]);
+        assert_eq!(calls.sent(), ["a"]);
         calls.fail_call("a", &Down::Ended("failed".to_string()));
-        assert_eq!(keys(&sent), ["a", "b"]);
+        assert_eq!(calls.sent(), ["a", "b"]);
     }
 
     #[test]
     fn a_kept_write_is_sent_when_the_write_before_it_parks_with_no_work() {
-        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let calls = serial_calls(&["Project"]);
         let a = opened(&calls, "a", write("Project"));
         let _b = opened(&calls, "b", write("Project"));
-        send(&calls, &sent, "a");
-        send(&calls, &sent, "b");
-        assert_eq!(keys(&sent), ["a"]);
+        assert_eq!(calls.sent(), ["a"]);
         calls.park(&a);
-        assert_eq!(keys(&sent), ["a", "b"]);
+        assert_eq!(calls.sent(), ["a", "b"]);
     }
 
     #[test]
     fn a_kept_write_is_sent_when_the_last_booked_work_of_the_write_before_it_is_answered() {
-        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let calls = serial_calls(&["Project"]);
         let a = opened(&calls, "a", write("Project"));
         let _b = opened(&calls, "b", write("Project"));
-        send(&calls, &sent, "a");
-        send(&calls, &sent, "b");
         calls.book("a", "w-a");
         calls.park(&a);
-        assert_eq!(keys(&sent), ["a"]);
+        assert_eq!(calls.sent(), ["a"]);
         drop(calls.booked("a", "w-a"));
-        assert_eq!(keys(&sent), ["a", "b"]);
+        assert_eq!(calls.sent(), ["a", "b"]);
     }
 
     #[test]
     fn three_writes_are_sent_one_after_another_in_the_order_they_opened() {
-        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let calls = serial_calls(&["Project"]);
         for key in ["a", "b", "c"] {
             let _call = opened(&calls, key, write("Project"));
         }
-        for key in ["c", "b", "a"] {
-            send(&calls, &sent, key);
-        }
-        assert_eq!(keys(&sent), ["a"]);
+        assert_eq!(calls.sent(), ["a"]);
         calls.land("a", &DispatchOutcomes::default());
-        assert_eq!(keys(&sent), ["a", "b"]);
+        assert_eq!(calls.sent(), ["a", "b"]);
         calls.land("b", &DispatchOutcomes::default());
-        assert_eq!(keys(&sent), ["a", "b", "c"]);
+        assert_eq!(calls.sent(), ["a", "b", "c"]);
     }
 
     #[test]
     fn a_write_made_by_the_work_of_an_open_write_is_sent_ahead_of_a_kept_one() {
-        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let calls = serial_calls(&["Project"]);
         let _w1 = opened(&calls, "w1", write("Project"));
-        send(&calls, &sent, "w1");
         let _w2 = opened(&calls, "w2", write("Project"));
-        send(&calls, &sent, "w2");
         let inside = Origin::root().also(super::super::process::Work::Frame(Arc::from("w1")));
         let _n = calls.call_for(&ask("n", write("Project")), &inside, ProcessId::Program, |_| false);
-        send_from(&calls, &sent, "n", &inside);
-        assert_eq!(keys(&sent), ["w1", "n"]);
+        assert_eq!(calls.sent(), ["w1", "n"]);
         calls.land("n", &DispatchOutcomes::default());
-        assert_eq!(keys(&sent), ["w1", "n"]);
+        assert_eq!(calls.sent(), ["w1", "n"]);
         calls.land("w1", &DispatchOutcomes::default());
-        assert_eq!(keys(&sent), ["w1", "n", "w2"]);
+        assert_eq!(calls.sent(), ["w1", "n", "w2"]);
     }
 
     #[test]
     fn control_writes_to_a_store_no_driver_declared_serial_are_all_sent_at_once() {
-        let (calls, sent) = (StoreCalls::default(), Sent::default());
+        let calls = Drivers::default();
         let _a = opened(&calls, "a", write("Project"));
         let _b = opened(&calls, "b", write("Project"));
-        send(&calls, &sent, "b");
-        send(&calls, &sent, "a");
-        assert_eq!(keys(&sent), ["b", "a"]);
+        assert_eq!(calls.sent(), ["a", "b"]);
     }
 
     #[test]
     fn control_writes_to_two_different_serial_stores_do_not_wait_on_each_other() {
-        let (calls, sent) = (serial_calls(&["Project", "Task"]), Sent::default());
+        let calls = serial_calls(&["Project", "Task"]);
         let _a = opened(&calls, "a", write("Project"));
         let _b = opened(&calls, "b", write("Task"));
-        send(&calls, &sent, "b");
-        send(&calls, &sent, "a");
-        assert_eq!(keys(&sent), ["b", "a"]);
+        assert_eq!(calls.sent(), ["a", "b"]);
     }
 
     #[test]
     fn control_a_read_is_never_kept() {
-        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let calls = serial_calls(&["Project"]);
         let _write = opened(&calls, "w1", write("Project"));
         let _read = opened(&calls, "s1", read("Project", "p1"));
-        send(&calls, &sent, "s1");
-        assert_eq!(keys(&sent), ["s1"]);
+        assert_eq!(calls.sent(), ["w1", "s1"]);
     }
 
     #[test]
     fn registering_the_program_again_drops_the_kept_sends_and_ends_their_askers() {
-        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let calls = serial_calls(&["Project"]);
         let _a = opened(&calls, "a", write("Project"));
         let b = opened(&calls, "b", write("Project"));
-        send(&calls, &sent, "a");
-        send(&calls, &sent, "b");
         calls.end_all();
-        assert_eq!(keys(&sent), ["a"]);
+        assert_eq!(calls.sent(), ["a"]);
         assert!(b.reply().is_some_and(|reply| reply.is_err()));
         assert_eq!(calls.in_flight_count(), 0);
     }
 
     #[test]
     fn an_entity_that_stops_declaring_serial_is_no_longer_ordered() {
-        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let calls = serial_calls(&["Project"]);
         calls.declare_serial("Project", false);
-        assert!(!calls.declares_serial());
         let _a = opened(&calls, "a", write("Project"));
         let _b = opened(&calls, "b", write("Project"));
-        send(&calls, &sent, "b");
-        send(&calls, &sent, "a");
-        assert_eq!(keys(&sent), ["b", "a"]);
+        assert_eq!(calls.sent(), ["a", "b"]);
     }
 
     /// Calls whose driver "Rows" answers at most `most` asks at the same time.
-    fn bounded_calls(most: usize) -> StoreCalls {
-        let calls = StoreCalls::default();
-        calls.declare_max_open("Rows", Some(most));
+    fn bounded_calls(most: usize) -> Drivers {
+        let calls = Drivers::default();
+        calls.0.lock().max_open = Some(most);
         calls
     }
 
     #[test]
     fn asks_past_a_drivers_max_open_are_sent_oldest_first_as_places_come_free() {
-        let (calls, sent) = (bounded_calls(1), Sent::default());
+        let calls = bounded_calls(1);
         for (key, id) in [("a", "p1"), ("b", "p2"), ("c", "p3")] {
             let _call = opened(&calls, key, read("Project", id));
-            send(&calls, &sent, key);
         }
-        assert_eq!(keys(&sent), ["a"]);
+        assert_eq!(calls.sent(), ["a"]);
         calls.fail_call("a", &Down::Ended("failed".to_string()));
-        assert_eq!(keys(&sent), ["a", "b"]);
+        assert_eq!(calls.sent(), ["a", "b"]);
         calls.land("b", &DispatchOutcomes::default());
-        assert_eq!(keys(&sent), ["a", "b", "c"]);
+        assert_eq!(calls.sent(), ["a", "b", "c"]);
     }
 
     #[test]
     fn what_an_open_call_asks_of_its_own_driver_takes_no_place() {
-        let (calls, sent) = (bounded_calls(1), Sent::default());
+        let calls = bounded_calls(1);
         let _a = opened(&calls, "a", read("Project", "p1"));
-        send(&calls, &sent, "a");
         let _b = opened(&calls, "b", read("Project", "p2"));
-        send(&calls, &sent, "b");
-        made_by(&calls, &sent, "a", "n", read("Project", "p3"));
-        assert_eq!(keys(&sent), ["a", "n"]);
+        made_by(&calls, "a", "n", read("Project", "p3"));
+        assert_eq!(calls.sent(), ["a", "n"]);
         calls.land("n", &DispatchOutcomes::default());
-        assert_eq!(keys(&sent), ["a", "n"], "the nested ask gave back a place it never took");
+        assert_eq!(calls.sent(), ["a", "n"], "the nested ask gave back a place it never took");
         calls.land("a", &DispatchOutcomes::default());
-        assert_eq!(keys(&sent), ["a", "n", "b"]);
+        assert_eq!(calls.sent(), ["a", "n", "b"]);
     }
 
     #[test]
     fn a_nested_write_does_not_wait_for_a_write_that_waits_for_its_callers_place() {
-        let (calls, sent) = (bounded_calls(1), Sent::default());
+        let calls = bounded_calls(1);
         calls.declare_serial("Project", true);
         let _h = opened(&calls, "h", read("Task", "t1"));
-        send(&calls, &sent, "h");
         let _w1 = opened(&calls, "w1", write("Project"));
-        send(&calls, &sent, "w1");
-        made_by(&calls, &sent, "h", "n", write("Project"));
-        assert_eq!(keys(&sent), ["h", "n"], "h waits for n, n for w1 and w1 for h's place");
+        made_by(&calls, "h", "n", write("Project"));
+        assert_eq!(calls.sent(), ["h", "n"], "h waits for n, n for w1 and w1 for h's place");
         calls.land("h", &DispatchOutcomes::default());
-        assert_eq!(keys(&sent), ["h", "n"], "w1 writes the store n is still writing");
+        assert_eq!(calls.sent(), ["h", "n"], "w1 writes the store n is still writing");
         calls.land("n", &DispatchOutcomes::default());
-        assert_eq!(keys(&sent), ["h", "n", "w1"]);
+        assert_eq!(calls.sent(), ["h", "n", "w1"]);
     }
 
     #[test]
     fn a_read_waiting_for_its_driver_answers_an_identical_one_too() {
-        let (calls, sent) = (bounded_calls(1), Sent::default());
+        let calls = bounded_calls(1);
         let _a = opened(&calls, "a", read("Project", "p1"));
-        send(&calls, &sent, "a");
         let _b = opened(&calls, "b", read("Project", "p2"));
-        send(&calls, &sent, "b");
         assert!(opened(&calls, "c", read("Project", "p2")).follows());
         assert!(!calls.call_for(&ask("n", read("Project", "p2")), &inside("a"), ProcessId::Program, |_| false).follows(), "a would wait for b, and b waits for a's place");
     }
@@ -1812,7 +1930,7 @@ mod tests {
             ensure: Some(crate::resumable::EnsureIndexes { entity_type: entity.into(), indexes: Vec::new(), fields: Vec::new() }),
             ..ask(key, read(entity, ""))
         };
-        let calls = StoreCalls::default();
+        let calls = Drivers::default();
         let _first = calls.own(&ensure("e1", "Project"), ProcessId::Program);
         let second = calls.own(&ensure("e2", "Project"), ProcessId::Program);
         assert!(second.follows());
@@ -1828,80 +1946,66 @@ mod tests {
     }
 
     /// A write the work of the open write `of` makes, opened and asked to be sent.
-    fn made_by(calls: &StoreCalls, sent: &Sent, of: &str, key: &'static str, request: IoRequest) {
-        let origin = inside(of);
-        let _call = calls.call_for(&ask(key, request), &origin, ProcessId::Program, |_| false);
-        send_from(calls, sent, key, &origin);
+    fn made_by(calls: &Drivers, of: &str, key: &'static str, request: IoRequest) {
+        let _call = calls.call_for(&ask(key, request), &inside(of), ProcessId::Program, |_| false);
     }
 
     #[test]
     fn a_kept_write_is_sent_when_the_write_before_it_is_answered_by_its_driver() {
-        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let calls = serial_calls(&["Project"]);
         let _a = opened(&calls, "a", write("Project"));
         let _b = opened(&calls, "b", write("Project"));
-        send(&calls, &sent, "a");
-        send(&calls, &sent, "b");
-        assert_eq!(keys(&sent), ["a"]);
+        assert_eq!(calls.sent(), ["a"]);
         calls.offer(&reply("a"));
-        assert_eq!(keys(&sent), ["a", "b"]);
+        assert_eq!(calls.sent(), ["a", "b"]);
     }
 
     // A write is held only by writes of its own driver, so they end together; another driver's kept write stays counted.
     #[test]
     fn a_kept_write_ends_unsent_with_its_driver_and_another_drivers_kept_write_is_still_released() {
-        let (calls, sent) = (serial_calls(&["Project", "Task"]), Sent::default());
+        let calls = serial_calls(&["Project", "Task"]);
         let _a = opened(&calls, "a", write("Project"));
         let b = opened(&calls, "b", write("Project"));
         for key in ["c", "d"] {
             let _call = calls.call_for(&StoreAsk { driver: "Other".into(), ..ask(key, write("Task")) }, &Origin::root(), ProcessId::Program, |_| false);
         }
-        for key in ["a", "b", "c", "d"] {
-            send(&calls, &sent, key);
-        }
-        assert_eq!(keys(&sent), ["a", "c"]);
+        assert_eq!(calls.sent(), ["a", "c"]);
         calls.end_driven_by(&["Rows".to_string()]);
         assert!(b.reply().is_some_and(|reply| reply.is_err()));
-        assert_eq!(keys(&sent), ["a", "c"]);
+        assert_eq!(calls.sent(), ["a", "c"]);
         calls.land("c", &DispatchOutcomes::default());
-        assert_eq!(keys(&sent), ["a", "c", "d"]);
+        assert_eq!(calls.sent(), ["a", "c", "d"]);
     }
 
     #[test]
     fn registering_again_leaves_no_kept_count_behind() {
-        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let calls = serial_calls(&["Project"]);
         let _a = opened(&calls, "a", write("Project"));
         let _b = opened(&calls, "b", write("Project"));
-        send(&calls, &sent, "a");
-        send(&calls, &sent, "b");
         calls.end_all();
-        assert_eq!(calls.held.load(core::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(calls.in_flight_count(), 0);
         let _c = opened(&calls, "c", write("Project"));
-        send(&calls, &sent, "c");
-        assert_eq!(keys(&sent), ["a", "c"]);
+        assert_eq!(calls.sent(), ["a", "c"]);
     }
 
     #[test]
     fn a_kept_write_waits_for_a_write_its_predecessors_work_made_that_is_still_at_its_driver() {
-        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let calls = serial_calls(&["Project"]);
         let _w1 = opened(&calls, "w1", write("Project"));
-        send(&calls, &sent, "w1");
         let _w2 = opened(&calls, "w2", write("Project"));
-        send(&calls, &sent, "w2");
-        made_by(&calls, &sent, "w1", "n", write("Project"));
-        assert_eq!(keys(&sent), ["w1", "n"]);
+        made_by(&calls, "w1", "n", write("Project"));
+        assert_eq!(calls.sent(), ["w1", "n"]);
         calls.land("w1", &DispatchOutcomes::default());
-        assert_eq!(keys(&sent), ["w1", "n"]);
+        assert_eq!(calls.sent(), ["w1", "n"]);
         calls.land("n", &DispatchOutcomes::default());
-        assert_eq!(keys(&sent), ["w1", "n", "w2"]);
+        assert_eq!(calls.sent(), ["w1", "n", "w2"]);
     }
 
     #[test]
     fn a_write_to_two_stores_made_by_the_work_of_a_writer_of_one_still_waits_on_the_other() {
-        let (calls, sent) = (serial_calls(&["Project", "Task"]), Sent::default());
+        let calls = serial_calls(&["Project", "Task"]);
         let _w0 = opened(&calls, "w0", write("Project"));
-        send(&calls, &sent, "w0");
         let _w1 = opened(&calls, "w1", write("Task"));
-        send(&calls, &sent, "w1");
         let both = IoRequest::write_rows_in(
             RowWriteBatch {
                 ops: ["Project", "Task"].map(|entity| RowWriteOp::Upsert { entity_type: entity.into(), data: Value::Null }).into(),
@@ -1909,20 +2013,155 @@ mod tests {
             },
             str::to_string,
         );
-        made_by(&calls, &sent, "w1", "n", both);
-        assert_eq!(keys(&sent), ["w0", "w1"]);
+        made_by(&calls, "w1", "n", both);
+        assert_eq!(calls.sent(), ["w0", "w1"]);
         calls.land("w0", &DispatchOutcomes::default());
-        assert_eq!(keys(&sent), ["w0", "w1", "n"]);
+        assert_eq!(calls.sent(), ["w0", "w1", "n"]);
     }
 
     // Both are exempt from the store their cause holds, so neither waits for the other.
     #[test]
     fn two_writes_made_by_one_open_writes_work_are_both_sent_at_once() {
-        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let calls = serial_calls(&["Project"]);
         let _w1 = opened(&calls, "w1", write("Project"));
-        send(&calls, &sent, "w1");
-        made_by(&calls, &sent, "w1", "n1", write("Project"));
-        made_by(&calls, &sent, "w1", "n2", write("Project"));
-        assert_eq!(keys(&sent), ["w1", "n1", "n2"]);
+        made_by(&calls, "w1", "n1", write("Project"));
+        made_by(&calls, "w1", "n2", write("Project"));
+        assert_eq!(calls.sent(), ["w1", "n1", "n2"]);
+    }
+
+    #[test]
+    fn a_read_after_a_landed_write_follows_no_read_opened_before_the_write() {
+        let calls = Drivers::default();
+        let _lead = parked_read(&calls, "s1", "Project", "p1");
+        let _write = opened(&calls, "w1", write("Project"));
+        calls.land("w1", &DispatchOutcomes::default());
+        assert!(!opened(&calls, "s2", read("Project", "p1")).follows());
+    }
+
+    #[test]
+    fn control_a_read_after_a_landed_write_of_another_entity_follows_the_open_read() {
+        let calls = Drivers::default();
+        let _lead = parked_read(&calls, "s1", "Project", "p1");
+        let _write = opened(&calls, "w1", write("Task"));
+        calls.land("w1", &DispatchOutcomes::default());
+        assert_eq!(opened(&calls, "s2", read("Project", "p1")).key(), "s1");
+    }
+
+    #[test]
+    fn a_read_in_flight_across_a_whole_write_is_not_kept() {
+        let calls = Drivers::default();
+        let _lead = opened(&calls, "s1", read("Project", "p1"));
+        let _write = opened(&calls, "w1", write("Project"));
+        calls.land("w1", &DispatchOutcomes::default());
+        calls.land("s1", &found("s1"));
+        assert!(!opened(&calls, "s2", read("Project", "p1")).follows());
+    }
+
+    #[test]
+    fn control_a_read_in_flight_across_a_write_of_another_entity_is_kept() {
+        let calls = Drivers::default();
+        let _lead = opened(&calls, "s1", read("Project", "p1"));
+        let _write = opened(&calls, "w1", write("Task"));
+        calls.land("w1", &DispatchOutcomes::default());
+        calls.land("s1", &found("s1"));
+        assert!(opened(&calls, "s2", read("Project", "p1")).follows());
+    }
+
+    #[test]
+    fn a_landed_write_leaves_no_read_kept_before_it() {
+        let calls = Drivers::default();
+        landed_read(&calls, "s1", "Project", "p1", &found("s1"));
+        let _write = opened(&calls, "w1", write("Project"));
+        calls.land("w1", &DispatchOutcomes::default());
+        assert!(!opened(&calls, "s2", read("Project", "p1")).follows());
+    }
+
+    #[test]
+    fn a_reply_taken_after_a_registration_is_not_kept() {
+        let calls = Drivers::default();
+        let _lead = opened(&calls, "s1", read("Project", "p1"));
+        calls.publish(Some("Rows"));
+        calls.land("s1", &found("s1"));
+        assert!(!opened(&calls, "s2", read("Project", "p1")).follows());
+    }
+
+    #[test]
+    fn control_a_reply_taken_after_another_drivers_registration_is_kept() {
+        let calls = Drivers::default();
+        let _lead = opened(&calls, "s1", read("Project", "p1"));
+        calls.publish(Some("Other"));
+        calls.land("s1", &found("s1"));
+        assert!(opened(&calls, "s2", read("Project", "p1")).follows());
+    }
+
+    #[test]
+    fn an_ask_made_before_a_registration_is_refused_and_sends_no_pass() {
+        for driver in [None, Some("Rows")] {
+            let calls = Drivers::default();
+            calls.publish(driver);
+            let call = StoreCall::new("s1", None);
+            let asked = Asked::new(&ask("s1", read("Project", "p1")), call.clone(), ProcessId::Program, true, Vec::new(), Arc::default(), Origin::root()).under(0);
+            calls.turn("Rows", DriverMail::Ask(Box::new(asked)), &|_, _| false);
+            assert!(matches!(call.reply(), Some(Err(Down::ReRegistered(_)))));
+            assert!(calls.sent().is_empty());
+            assert_eq!(calls.in_flight_count(), 0);
+        }
+    }
+
+    #[test]
+    fn control_an_ask_made_after_a_registration_is_sent() {
+        for driver in [None, Some("Rows")] {
+            let calls = Drivers::default();
+            calls.publish(driver);
+            let call = opened(&calls, "s1", read("Project", "p1"));
+            assert!(!call.ready());
+            assert_eq!(calls.sent(), ["s1"]);
+        }
+    }
+
+    #[test]
+    fn a_later_write_does_not_overtake_a_held_write_on_the_store_they_share() {
+        let calls = serial_calls(&["Project", "Task"]);
+        let _a = opened(&calls, "a", write("Project"));
+        let both = IoRequest::write_rows_in(
+            RowWriteBatch {
+                ops: ["Project", "Task"].map(|entity| RowWriteOp::Upsert { entity_type: entity.into(), data: Value::Null }).into(),
+                on_failure: RowWriteFailureMode::Atomic,
+            },
+            str::to_string,
+        );
+        let _b = opened(&calls, "b", both);
+        let _c = opened(&calls, "c", write("Task"));
+        assert_eq!(calls.sent(), ["a"]);
+        calls.land("a", &DispatchOutcomes::default());
+        assert_eq!(calls.sent(), ["a", "b"]);
+        calls.land("b", &DispatchOutcomes::default());
+        assert_eq!(calls.sent(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn control_a_later_write_passes_a_held_write_it_shares_no_store_with() {
+        let calls = serial_calls(&["Project", "Task"]);
+        let _a = opened(&calls, "a", write("Project"));
+        let _b = opened(&calls, "b", write("Project"));
+        let _c = opened(&calls, "c", write("Task"));
+        assert_eq!(calls.sent(), ["a", "c"]);
+    }
+
+    #[test]
+    fn a_follower_is_listed_among_the_askers_of_the_call_it_joined() {
+        let calls = Drivers::default();
+        let _lead = parked_read(&calls, "s1", "Project", "p1");
+        let follower = ProcessId::viewer("v");
+        let _follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), follower.clone(), |_| false);
+        assert!(calls.0.lock().calls["Rows"].open[0].frame.askers() == [ProcessId::Program, follower]);
+    }
+
+    #[test]
+    fn control_an_asker_of_another_row_is_not_listed_on_the_open_call() {
+        let calls = Drivers::default();
+        let _lead = parked_read(&calls, "s1", "Project", "p1");
+        let _other = calls.call_for(&ask("s2", read("Project", "p2")), &Origin::root(), ProcessId::viewer("v"), |_| false);
+        assert!(calls.0.lock().calls["Rows"].open[0].frame.askers() == [ProcessId::Program]);
     }
 }

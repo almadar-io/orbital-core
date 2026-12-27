@@ -753,13 +753,13 @@ fn list_opened_guest(
 ) {
     // Every hosted guest's kernel keeps its own clock, split or not: no viewer pass runs its ticks.
     let ticker = match &session.host {
-        Some(host) => Some((Arc::clone(host), Arc::clone(&session.viewer_ticked_ms), Arc::clone(&session.outbox))),
+        Some(host) => Some((Arc::clone(host), (!session.own_stream_only).then(|| (Arc::clone(&session.viewer_ticked_ms), Arc::clone(&session.outbox))))),
         _ => None,
     };
     lives.link_guest(&session.owner, handle);
     guests.write().insert(handle.to_string(), session);
-    if let Some((host, viewer_ticked_ms, outbox)) = ticker {
-        keep_guest_clock(kernel, Arc::downgrade(guests), handle.to_string(), &host, viewer_ticked_ms, outbox);
+    if let Some((host, outbox)) = ticker {
+        keep_guest_clock(kernel, Arc::downgrade(guests), handle.to_string(), &host, outbox);
     }
 }
 

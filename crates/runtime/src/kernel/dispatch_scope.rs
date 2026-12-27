@@ -206,6 +206,8 @@ pub(super) struct ProcessState {
     gone: bool,
     /// Counts up over the records made: of two records of one name, the later has the higher.
     life: u64,
+    /// How many steps this process ran (EXEC-CONC-1a).
+    steps: u64,
     /// Which of the [`FactIndex`] sets this record is in, as last written (bit 0 asks, 1 instances).
     indexed: u8,
 }
@@ -586,6 +588,7 @@ impl ProcessRecords {
             ProcessRef::Session(viewer) => ProcessId::viewer(viewer),
             ProcessRef::Row(owner, row) => ProcessId::row(owner, row),
             ProcessRef::StoreCall(frame) => ProcessId::store_call(frame),
+            ProcessRef::Driver(name) => ProcessId::driver(name),
         };
         self.write_key(&id, f)
     }
@@ -654,6 +657,15 @@ impl ProcessRecords {
     /// Commits the replayed step of `commit` to `new_state` at `at_millis` in the record of `process`, unless the trait moved.
     pub(super) fn commit_replayed_in(&self, process: ProcessRef<'_>, commit: &ProvisionalCommit, new_state: &str, at_millis: i64) {
         self.write_commit(process, commit, |held| held.transition_to(new_state, at_millis));
+    }
+
+    /// Counts one more step of `process`, in its own record: above every step of a record of its name made before.
+    pub(super) fn number_step(&self, process: ProcessRef<'_>) -> u64 {
+        self.write_existing(process, |record| {
+            record.steps += 1;
+            (record.life << 32) + record.steps
+        })
+        .unwrap_or(0)
     }
 
     /// Takes the last refused keyed delivery of the record of `process`.
@@ -2308,7 +2320,7 @@ mod session_end_tests {
         let mut journal = Vec::new();
         let mut writes = 0;
         for _ in 0..6 {
-            let ((), end) = kernel.io.run_step(journal, |io| {
+            let ((), end) = kernel.io.run_step_as(journal, Default::default(), Default::default(), |io| {
                 let _frame = turn.enter_context(&RunContext::default().in_step(io.step_handle().cloned()));
                 let _ = op(&turn);
                 if waits_after && !io.suspended() {

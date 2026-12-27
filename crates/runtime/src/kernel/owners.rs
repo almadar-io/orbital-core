@@ -344,6 +344,10 @@ pub(crate) enum OwnerMessage {
     /// A store ask's driver pass, the first message of its frame (EXEC-STORE-4): every completion of the frame's asks
     /// runs after it has ended.
     Pass(Box<super::store_park::DriverPass>),
+    /// Mail to a store driver's process (EXEC-STORE-4): an ask, or the end of one.
+    Driver(super::store_park::DriverMail),
+    /// A store driver to the frame of a call it answered or ended: the frame ends, in a turn of its own (EXEC-STORE-4).
+    CallEnded,
     /// A host's raw run (a start, or the resume of a run parked without holding its process) waiting for its process to
     /// be free (EXEC-CONC-2): it runs as the process's message, and a run it starts takes its process's hold as a host's
     /// raw start does (P-058 W19b-3, one queue).

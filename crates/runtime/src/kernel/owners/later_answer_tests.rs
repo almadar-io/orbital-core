@@ -36,7 +36,7 @@
     fn pending_of_a_two_ask_step(kernel: &RuntimeKernel, journal: Vec<crate::resumable::Exchange>) -> Vec<IoRequest> {
         let dones = Arc::default();
         let works = [waiting_work(1, &dones), waiting_work(2, &dones)];
-        let (_, end) = kernel.io.run_step(journal, |io| {
+        let (_, end) = kernel.io.run_step_as(journal, Default::default(), Default::default(), |io| {
             for pending in &works {
                 if let IoRequest::GuestWork { work, .. } = &pending.request {
                     let _withheld = io.guest_work("kernel/submit", work.clone(), Vec::new());

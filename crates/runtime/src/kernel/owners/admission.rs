@@ -66,7 +66,7 @@ impl OwnerPool {
 
     /// What `run` is parked on: its store calls with no reply yet and the owner calls it waits for.
     pub(super) fn waited(run: &crate::resumable::DispatchContinuation) -> Vec<Work> {
-        let mut on: Vec<Work> = run.open_store_calls().into_iter().filter(|(call, _)| !call.ready()).flat_map(|(call, _)| [Work::Frame(Arc::from(call.key())), call.frame_work()]).collect();
+        let mut on: Vec<Work> = run.open_store_calls().into_iter().filter(|call| !call.ready()).flat_map(|call| [Work::Frame(Arc::from(call.key())), call.frame_work()]).collect();
         let children = RuntimeKernel::child_waits(run);
         let calls: Vec<&Arc<CalledSlot>> = if children.is_empty() {
             run.parked_on_owner_call().into_iter().collect()
@@ -106,13 +106,28 @@ impl OwnerPool {
             let behind = parked.part_of(&Work::Tick(tick.0.clone(), tick.1.clone()))
                 || parked.part_of(&Work::Program)
                 || holders.iter().any(|holder| matches!(holder, ProcessId::Program))
-                || self.works_waited_by(asker).iter().any(|work| parked.part_of(work) || holders.iter().any(|holder| matches!((holder, work), (ProcessId::StoreCall(own), Work::Frame(frame)) if own == frame)));
+                || self.resting_on(self.works_waited_by(asker)).iter().any(|work| parked.part_of(work) || holders.iter().any(|holder| matches!((holder, work), (ProcessId::StoreCall(own), Work::Frame(frame)) if own == frame)));
             // The answer may have landed since: only a turn still parked under this wait takes the longer one.
             let extended = behind && self.procs.with(asker, |proc| proc.extend_tick_wait(&ask, wait, &on)).unwrap_or(false);
             if extended {
                 self.publish_frame_wait(asker, wait, &on);
                 self.wake_process(asker);
             }
+        }
+    }
+
+    /// What `asker` waits on, for work of `origin`, now rests on another ask's call: each process whose own wait rests on
+    /// that work judges its mailbox again, one blocked in its turn on its host's answer now, since it takes no message to
+    /// judge at (EXEC-CONC-14). Called off every lock.
+    pub(super) fn wait_moved(self: &Arc<Self>, asker: ProcessId, origin: &Origin) {
+        let mut behind = self.askers_of(origin);
+        behind.push(asker);
+        behind.extend(self.due_ticks.awaited().iter().filter_map(|ask| ask.asker().cloned()));
+        for process in &behind {
+            if self.procs.with(process, |proc| !proc.answering.is_empty()).unwrap_or(false) {
+                self.refuse_all(self.judge(process));
+            }
+            self.wake_process(process);
         }
     }
 
@@ -148,8 +163,8 @@ impl OwnerPool {
     }
 
     fn frame_chain(&self, process: &ProcessId) -> Option<Arc<crate::kernel::process::CallChain>> {
-        let ProcessId::StoreCall(key) = process else { return None };
-        self.procs.with(process, |proc| proc.frame.as_ref().and_then(|call| call.chain(key))).flatten()
+        let ProcessId::StoreCall(_) = process else { return None };
+        self.procs.with(process, |proc| proc.frame.as_ref().and_then(|call| call.chain())).flatten()
     }
 
     /// The number the next wait goes by.
@@ -184,7 +199,7 @@ impl OwnerPool {
                     let step = self.due_ticks.book.lock().part_ended(&(trait_name, tick), join);
                     self.firing_moved(step);
                 }
-                OwnerMessage::Pass(pass) => self.refuse_call_of(pass.call.key(), WAIT_CYCLE.to_string()),
+                OwnerMessage::Pass(pass) => self.refuse_pass(&pass, WAIT_CYCLE.to_string()),
                 OwnerMessage::Completion(completion) => self.refuse_call_of(&completion.key, WAIT_CYCLE.to_string()),
                 OwnerMessage::Answer { answer, .. } => {
                     tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %process.spelled(), why = WAIT_CYCLE, "owner:answer-refused");
@@ -194,7 +209,7 @@ impl OwnerPool {
                     tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %process.spelled(), why = WAIT_CYCLE, "owner:host-work-refused");
                     drop(work);
                 }
-                message @ (OwnerMessage::DueTick { waiter: None, .. } | OwnerMessage::Tick { due: false, .. } | OwnerMessage::Deliver(_) | OwnerMessage::Continue(..) | OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. }) => {
+                message @ (OwnerMessage::Driver(_) | OwnerMessage::CallEnded | OwnerMessage::DueTick { waiter: None, .. } | OwnerMessage::Tick { due: false, .. } | OwnerMessage::Deliver(_) | OwnerMessage::Continue(..) | OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. }) => {
                     tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %process.spelled(), message = %message.point_in(&process), "owner: a message no wait cycle refuses was refused and dropped");
                 }
             }
@@ -307,8 +322,14 @@ impl OwnerPool {
     /// waiting for, as a call of a dropped message does.
     pub(super) fn refuse_call_of(&self, key: &str, why: String) {
         if let Some(program) = self.program.upgrade() {
-            program.store_calls.fail_call(key, &super::call::Down::Refused(why));
-            program.program_turn().end_store_call(key);
+            program.fail_store_call(key, super::call::Down::Refused(why));
+        }
+    }
+
+    /// [`Self::refuse_call_of`] for a driver pass, whose frame may not have a process yet: the pass names its driver.
+    pub(super) fn refuse_pass(&self, pass: &crate::kernel::store_park::DriverPass, why: String) {
+        if let Some(program) = self.program.upgrade() {
+            program.owner_pool().tell_driver(pass.frame.driver().clone(), crate::kernel::store_park::DriverMail::Failed { key: pass.key().to_string(), down: super::call::Down::Refused(why) });
         }
     }
 
@@ -326,6 +347,8 @@ impl OwnerPool {
         }
         let (asking, hold) = (proc.asking > 0, proc.held > 0);
         match message {
+            // A driver decides from its own calls and never waits; a frame whose call ended holds nothing for it.
+            OwnerMessage::Driver(_) | OwnerMessage::CallEnded => true,
             // A drop waits for every turn and ask of its process to end; the submit holds it releases itself.
             OwnerMessage::Drop { .. } => !asking && proc.held == proc.holds_made,
             // A turn waiting on host asks waits on nobody's caller: only its own rest runs (S9).

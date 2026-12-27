@@ -88,6 +88,9 @@ impl Drop for GuestHops {
 }
 
 /// Whether a viewer's stream has ticked the guest within [`VIEWER_TICKS_FOR_MS`].
+/// When the opener last read a guest it paints, and what the guest's ticks moved since.
+pub(super) type GuestOutbox = (Arc<std::sync::atomic::AtomicU64>, Arc<orbital_core_base::sync::Mutex<super::resumable::DispatchOutcomes>>);
+
 fn viewer_watching(viewer_ticked_ms: &std::sync::atomic::AtomicU64) -> bool {
     let last = viewer_ticked_ms.load(Ordering::Relaxed);
     last != 0 && guest_ticks_now_ms().saturating_sub(last) < VIEWER_TICKS_FOR_MS
@@ -95,26 +98,27 @@ fn viewer_watching(viewer_ticked_ms: &std::sync::atomic::AtomicU64) -> bool {
 
 /// A hosted guest's kernel keeps its own clock (G-CROSS-708, EXEC-CONC-7): at each instant its next declared tick
 /// is due, the kernel finds the due ticks and hands them to the guest's host ([`super::guest_hosting::GuestHost::due`]).
-/// What they move while a viewer's stream watches goes to the guest's outbox for that stream's next pass; unwatched, it
-/// is dropped. The clock stops when the guest closes or is no longer open.
+/// What they move goes to the guest's own streams, as any host's does; a guest its opener paints keeps it in `outbox`
+/// for the opener's next pass, and drops it unwatched. The clock stops when the guest closes or is no longer open.
 pub(super) fn keep_guest_clock(
     guest: &Arc<RuntimeKernel>,
     guests: std::sync::Weak<GuestTable>,
     handle: String,
     host: &Arc<dyn super::guest_hosting::GuestHost>,
-    viewer_ticked_ms: Arc<std::sync::atomic::AtomicU64>,
-    outbox: Arc<orbital_core_base::sync::Mutex<super::resumable::DispatchOutcomes>>,
+    outbox: Option<GuestOutbox>,
 ) {
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     {
-        guest.set_due_sink(Some(Arc::new(move |outcomes: &super::resumable::DispatchOutcomes| {
-            if viewer_watching(&viewer_ticked_ms) {
-                outbox.lock().extend(outcomes.iter().cloned());
-                crate::os_host::stream_pump::wake_streams();
-            } else {
-                tracing::trace!(target: "almadar:trace:delivery", outcomes = outcomes.len(), receiver = "guest-viewer", reason = "no-viewer-watching", "due tick outcomes dropped");
-            }
-        })));
+        guest.set_due_sink(outbox.map(|(viewer_ticked_ms, outbox)| -> DueSink {
+            Arc::new(move |outcomes: &super::resumable::DispatchOutcomes| {
+                if viewer_watching(&viewer_ticked_ms) {
+                    outbox.lock().extend(outcomes.iter().cloned());
+                    crate::os_host::stream_pump::wake_streams();
+                } else {
+                    tracing::trace!(target: "almadar:trace:delivery", outcomes = outcomes.len(), receiver = "guest-viewer", reason = "no-viewer-watching", "due tick outcomes dropped");
+                }
+            })
+        }));
         let kernel = Arc::downgrade(guest);
         let host = Arc::downgrade(host);
         guest.keep_guest_clock(Arc::new(move |due| {
@@ -130,7 +134,7 @@ pub(super) fn keep_guest_clock(
         }));
     }
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-    drop((guest, guests, handle, host, viewer_ticked_ms, outbox));
+    drop((guest, guests, handle, host, outbox));
 }
 
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]

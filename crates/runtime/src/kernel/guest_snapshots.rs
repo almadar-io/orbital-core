@@ -122,6 +122,8 @@ impl RuntimeKernel {
         match key {
             ProcessId::Program => false,
             ProcessId::Session(id) => self.session_ended(id) || !self.records.holds(key.borrowed()),
+            // A store driver holds no record.
+            ProcessId::Driver(_) => false,
             ProcessId::StoreCall(..) => !self.records.holds(key.borrowed()),
             ProcessId::Row(..) => was_live && !self.records.holds(key.borrowed()),
         }

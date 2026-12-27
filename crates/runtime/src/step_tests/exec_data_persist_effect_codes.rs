@@ -475,6 +475,11 @@ fn stateful_driver_program(resets: bool) -> OrbitalSchema {
     from_json_value(&program).unwrap()
 }
 
+fn table(kernel: &RuntimeKernel, name: &str) -> f64 {
+    let tables = orbital_core_base::json_value::value_to_json(&kernel.tables_fact());
+    tables.as_array().unwrap().iter().find(|t| t["table"] == name).unwrap_or_else(|| panic!("no table {name}: {tables}"))["entries"].as_f64().unwrap()
+}
+
 /// The kernel's live instance count after each of `looks` fetches through the driver, and what each fetch saw.
 fn instances_after_looks(program: OrbitalSchema, looks: usize) -> (Vec<usize>, Vec<bool>) {
     let kernel = RuntimeKernel::new(
@@ -495,6 +500,8 @@ fn instances_after_looks(program: OrbitalSchema, looks: usize) -> (Vec<usize>, V
         let outcomes = crate::support::door::run(&kernel.program_turn(), "Desk", None, "LOOK", payload).unwrap();
         let results = EventResponse::from_process_results(&outcomes, "Desk", "LOOK").effect_results;
         seen.push(results.iter().flatten().map(|r| serde_json::to_value(r).unwrap()).any(|r| r["effect"] == "emit" && r["target"] == "SEEN"));
+        // The frame of an answered ask ends in its own turn, after the answer.
+        crate::support::until("the answered asks' frames end", || table(&kernel, "storeAskFrames") == 0.0);
         counts.push(kernel.stats().active_instances);
     }
     (counts, seen)
@@ -550,12 +557,12 @@ fn an_answered_store_asks_helper_still_closing_is_dropped_once_its_close_lands()
     assert!(seen.iter().flatten().any(|r| r.target.as_deref() == Some("SEEN")), "the fetch read its row: {seen:?}");
     for close in &pending {
         assert!(kernel.program_turn().get_state("RowsHelper", Some(&close.key)).is_some(), "the helper waits for its close: {close:?}");
-        assert!(kernel.program_turn().get_state("RowsDriver", Some(&close.key)).is_none(), "control: the driver itself is gone at once: {close:?}");
+        crate::support::until("control: the driver itself goes while its helper waits", || kernel.program_turn().get_state("RowsDriver", Some(&close.key)).is_none());
     }
     for close in &pending {
         let closed: Value = from_json_value(&serde_json::json!({ "key": close.key })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "RowsHelper", Some(&close.key), "CLOSED", closed).unwrap();
-        assert!(kernel.program_turn().get_state("RowsHelper", Some(&close.key)).is_none(), "the close landed and the helper went: {close:?}");
+        crate::support::until("the close landed and the helper went", || kernel.program_turn().get_state("RowsHelper", Some(&close.key)).is_none());
     }
 }
 
@@ -776,6 +783,18 @@ fn a_failed_ensure_fails_the_first_row_ask_with_the_named_error_and_scans_nothin
     assert!(saw(&results[0], "UNSEEN") && !saw(&results[0], "SEEN"), "{results:?}");
     let text = serde_json::to_string(&results[0]).unwrap();
     assert!(text.contains("could not ensure the indexes of Ticket: cannot create index"), "{text}");
+}
+
+// EXEC-STORE-6: nothing of the driver handles the verb, so its indexes were never made: no row ask scans without them.
+#[test]
+fn a_driver_that_handles_no_ensure_fails_every_row_ask_by_name() {
+    let mut program = indexed_store_json(Some("runtime"), false);
+    program["orbitals"][1]["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap().retain(|t| t["event"] != "ROWS_ENSURE_INDEXES");
+    let (results, _) = run_events(from_json_value(&program).unwrap(), &["LOOK", "TAKE"]);
+    for result in &results {
+        let text = serde_json::to_string(result).unwrap();
+        assert!(text.contains("could not ensure the indexes of Ticket"), "{text}");
+    }
 }
 
 /// A failing ensure that still mirrors its batch, so the host sees each time the driver ran the ensure verb.

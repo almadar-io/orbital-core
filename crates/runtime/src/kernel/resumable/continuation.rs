@@ -171,7 +171,7 @@ impl DispatchContinuation {
         if self.store.is_none() {
             return self.children.front().and_then(Self::parked_on_call);
         }
-        self.store.as_ref()?.parked_on_call()
+        self.store.as_ref().map(|leg| &leg.call)
     }
 
     /// The reply slot of the call to another owner this dispatch's unit sent and is parked on (P5-4).
@@ -179,23 +179,19 @@ impl DispatchContinuation {
         if let Some(run) = self.own_running() {
             return run.parked_on_owner_call();
         }
-        self.run.parked_owner_call().or_else(|| self.store.as_ref()?.parked_on_owner_call())
+        self.run.parked_owner_call()
     }
 
-    /// Every store call this dispatch's legs and children have open, each with whether its driver runs here, nested in
-    /// this dispatch, rather than on its frame's mailbox.
-    pub(crate) fn open_store_calls(&self) -> Vec<(crate::kernel::store_park::StoreCall, bool)> {
+    /// Every store call this dispatch's legs and children have open.
+    pub(crate) fn open_store_calls(&self) -> Vec<crate::kernel::store_park::StoreCall> {
         let mut calls = Vec::new();
         self.collect_store_calls(&mut calls);
         calls
     }
 
-    fn collect_store_calls(&self, calls: &mut Vec<(crate::kernel::store_park::StoreCall, bool)>) {
+    fn collect_store_calls(&self, calls: &mut Vec<crate::kernel::store_park::StoreCall>) {
         for leg in self.store.as_deref().into_iter().chain(self.store.iter().flat_map(|leg| leg.round.iter().flatten())) {
-            calls.push((leg.call.clone(), leg.driver.is_some()));
-            if let Some(driver) = &leg.driver {
-                driver.collect_store_calls(calls);
-            }
+            calls.push(leg.call.clone());
         }
         if let Some(run) = self.own_running() {
             run.collect_store_calls(calls);
@@ -217,13 +213,10 @@ impl DispatchContinuation {
     }
 }
 
-/// A parked row ask and the driver dispatch that answers it; the driver's own host asks are this dispatch's.
+/// A parked row ask, answered by its driver's process.
 pub(crate) struct StoreLeg {
     pub(crate) ask: StoreAsk,
-    /// The driver's dispatch run here; `None` once it has ended and the ask is parked on its call, for a follower, and
-    /// for a driver whose pass runs on its frame's worker.
-    pub(crate) driver: Option<DispatchContinuation>,
-    /// The call the driver's reply answers (EXEC-STORE-4); a follower's is the read it shares (EXEC-STORE-7).
+    /// The call the driver's reply answers (EXEC-STORE-4).
     pub(crate) call: crate::kernel::store_park::StoreCall,
     /// A boot ensure of a driver's declared indexes and fields (its registered key): no step asked it, so its answer is checked,
     /// never journaled.
@@ -231,36 +224,6 @@ pub(crate) struct StoreLeg {
     /// Set on a leg of a round of several asks (EXEC-QUEUE-8a): the round's later legs, their drivers already sent,
     /// journaled in order after this one.
     pub(crate) round: Option<std::collections::VecDeque<StoreLeg>>,
-}
-
-impl StoreLeg {
-    /// The store call the leg waits on: its own once its driver's run has ended, else the one that run is parked on.
-    fn parked_on_call(&self) -> Option<&crate::kernel::store_park::StoreCall> {
-        match &self.driver {
-            None => Some(&self.call),
-            Some(driver) => driver.parked_on_call(),
-        }
-    }
-
-    fn parked_on_owner_call(&self) -> Option<&Arc<crate::kernel::owners::CalledSlot>> {
-        self.driver.as_ref()?.parked_on_owner_call()
-    }
-}
-
-impl crate::kernel::owners::ChildWait {
-    pub(crate) fn ready(&self) -> bool {
-        match self {
-            Self::Store(call) => call.ready(),
-            Self::Owner(slot) => slot.ready(),
-        }
-    }
-
-    pub(crate) fn when_ready(&self, wake: Box<dyn FnOnce() + Send>) {
-        match self {
-            Self::Store(call) => call.when_ready(wake),
-            Self::Owner(slot) => slot.when_ready(wake),
-        }
-    }
 }
 
 /// Accept `replies` into `c`, or into the driver dispatch it is parked on.
@@ -291,9 +254,10 @@ pub(crate) fn accept_into(
         c.pending.clear();
         return Ok(());
     }
-    if let Some(leg) = c.store.as_mut() {
-        if let Some(driver) = leg.driver.as_mut() {
-            accept_into(driver, replies, check)?;
+    if c.store.is_some() {
+        // A leg waits on its driver's process, never on a host's reply.
+        if let Some(reply) = replies.first() {
+            return Err(ResumeError::Unknown(reply.id));
         }
     } else if let Some(child) = c.children.front_mut() {
         accept_into(child, replies, check)?;
@@ -333,16 +297,24 @@ pub struct ResolveContinuation {
     pub(crate) store: Option<Box<StoreLeg>>,
     /// The boot seeds still to write before the resolve reads; `None` until taken (the seed barrier).
     pub(crate) seeds: Option<std::collections::VecDeque<(String, StoreAsk)>>,
-    /// Set when it reads something other than the row-set reference.
+    /// What is read instead of the row-set reference.
     pub(crate) instead: Option<Box<ReadInstead>>,
 }
 
-/// What a resolve reads in place of its row-set reference.
+/// A read made as a resolve is, that names no row-set reference.
 pub(crate) enum ReadInstead {
     /// Every row of one entity, read as `viewer`.
     Service(ServiceRead),
-    /// A live push judged for one client; its `Done` page is empty.
-    Push(crate::kernel::JudgeWork),
+    /// Rows about to leave the kernel, judged for their receiver. Its reads are asked for `asker`, the turn that began
+    /// it, whichever turn goes on with it.
+    Judge { asker: crate::resumable::Asker, judgement: Box<dyn Judgement> },
+}
+
+/// Rows about to leave the kernel, judged as a step: a membership its `@read` asks for parks it (EXEC-CONC-9a,
+/// EXEC-STORE-4). It is always ended once; one dropped before its reads were answered ends refused.
+pub(crate) trait Judgement: Send {
+    fn pass(&mut self, kernel: &crate::kernel::RuntimeKernel, step: &orbital_core_eval::evaluator::context::BindingContext) -> Result<(), crate::kernel::KernelError>;
+    fn end(&mut self, judged: Result<(), crate::kernel::KernelError>);
 }
 
 /// The entity a service read lists and the viewer whose `@read` narrows it.
@@ -352,12 +324,9 @@ pub(crate) struct ServiceRead {
 }
 
 impl ResolveContinuation {
-    /// The live push this resolve judges.
-    pub(crate) fn push(&self) -> Option<&crate::kernel::JudgeWork> {
-        match self.instead.as_deref() {
-            Some(ReadInstead::Push(job)) => Some(job),
-            _ => None,
-        }
+    /// Whether this is a judgement, which the kernel itself waits for.
+    pub(crate) fn judges(&self) -> bool {
+        matches!(self.instead.as_deref(), Some(ReadInstead::Judge { .. }))
     }
 
     /// Whether the reply this resolve is parked on has landed (`true` when it is parked on none).
@@ -373,13 +342,9 @@ impl ResolveContinuation {
         }
     }
 
-    /// The call whose reply this resolve waits on; `None` when it awaits none.
-    pub(crate) fn awaited_call(&self) -> Option<crate::kernel::owners::ChildWait> {
-        use crate::kernel::owners::ChildWait;
-        let leg = self.store.as_ref()?;
-        leg.parked_on_call()
-            .map(|call| ChildWait::Store(call.clone()))
-            .or_else(|| leg.parked_on_owner_call().map(|slot| ChildWait::Owner(Arc::clone(slot))))
+    /// The store call whose reply this resolve waits on; `None` when it awaits none.
+    pub(crate) fn awaited_call(&self) -> Option<&crate::kernel::store_park::StoreCall> {
+        self.store.as_ref().map(|leg| &leg.call)
     }
 }
 
@@ -408,53 +373,8 @@ pub enum ResolveProgress {
 #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::entity_source::{EntitySource, InMemoryEntityCache};
-    use crate::kernel::owners::ChildWait;
-    use crate::kernel::RuntimeKernel;
-    use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_base::json_value::from_json_value;
     use serde_json::json;
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    /// Session trait `Page` emits to the program-wide `Counter`, so a viewer's `ASK` calls another owner.
-    fn served() -> Arc<RuntimeKernel> {
-        let schema = from_json_value(&json!({ "name": "legs", "typeContractVersion": 1, "orbitals": [{
-            "name": "Main",
-            "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-            "traits": [
-                { "name": "Page", "linkedEntity": "Item",
-                  "emits": [{ "event": "BUMP", "scope": "external", "payloadSchema": [] }],
-                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                      { "from": "idle", "to": "idle", "event": "ASK", "effects": [["emit", "BUMP", {}]] }] } },
-                { "name": "Counter", "linkedEntity": "Item",
-                  "listens": [{ "event": "BUMP", "triggers": "BUMP", "source": { "kind": "orbital", "orbital": "Main", "trait": "Page" } }],
-                  "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [
-                      { "from": "ready", "to": "ready", "event": "BUMP" }] } }
-            ],
-            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Counter" }] }] }] }))
-        .unwrap();
-        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
-        kernel.register_schema(schema).unwrap();
-        let handles = Arc::new(crate::os_host::OsHandles::default());
-        let native = Arc::new(crate::native_host::NativeHost::new(
-            store,
-            Arc::new(crate::credentials::Credentials::from_env(Default::default())),
-            crate::os_host::OsGrants::default(),
-            handles.clone(),
-        ));
-        let sink = crate::os_host::completion::KernelCompletionSink::new(
-            kernel.clone(),
-            native,
-            Arc::new(|_: &crate::resumable::CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>| {}),
-        );
-        let sink = Arc::new(sink.on_calling_thread());
-        handles.completions.set_sink(sink.clone());
-        std::mem::forget(sink);
-        std::mem::forget(handles);
-        kernel
-    }
 
     fn resolve_on(store: Option<Box<StoreLeg>>) -> ResolveContinuation {
         ResolveContinuation {
@@ -467,35 +387,6 @@ mod tests {
             seeds: None,
             instead: None,
         }
-    }
-
-    #[test]
-    fn a_resolve_parked_on_a_driver_legs_owner_call_reports_that_call() {
-        let kernel = served();
-        let (told, parked) = mpsc::channel();
-        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done = Arc::clone(&ran);
-        kernel.post_host_run(Some("ana"), false, Box::new(move |turn| {
-            let _ = told.send(turn.start_dispatch("Page", None, "ASK", Value::Null, None, None));
-            done.store(true, std::sync::atomic::Ordering::SeqCst);
-        }));
-        crate::kernel::scheduler::host_wait::drain_here_until(kernel.owner_pool(), || ran.load(std::sync::atomic::Ordering::SeqCst)).unwrap();
-        let driver = match parked.recv_timeout(Duration::from_secs(5)).expect("the dispatch was never started") {
-            Ok(Progress::Await { continuation, requests }) if requests.is_empty() => continuation,
-            other => panic!("not parked on its call: {:?}", other.map(|progress| matches!(progress, Progress::Done(_)))),
-        };
-        let slot = Arc::clone(driver.parked_on_owner_call().expect("parked on an owner call"));
-        assert!(!slot.ready(), "the callee ran before the caller looked");
-        let ask = StoreAsk {
-            driver: "Rows".into(),
-            key: "k1".into(),
-            request: IoRequest::ReadRow { entity_type: "Item".into(), id: "i1".into(), collection: "Item".into() },
-            ensure: None,
-        };
-        let call = kernel.store_calls.own(&ask, crate::kernel::process::ProcessId::Program);
-        let resolve = resolve_on(Some(Box::new(StoreLeg { ask, driver: Some(driver), call, seed: None, round: None })));
-        assert!(matches!(resolve.awaited_call(), Some(ChildWait::Owner(awaited)) if Arc::ptr_eq(&awaited, &slot)));
-        assert!(!resolve.reply_ready(), "a host would resume it in a loop");
     }
 
     #[test]

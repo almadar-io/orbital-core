@@ -390,7 +390,9 @@ fn publish_delivered(kernel: &RuntimeKernel, asker: &crate::resumable::Asker, tr
     let turn = kernel.asked_turn(asker);
     let session = turn.thread_session();
     turn.seal_pushed(trait_name, &mut response, outcomes, session.as_deref());
-    let items = kernel.live_items_stepped_in(&response, None, session.as_deref());
+    // A program-wide step serving someone keeps who asked, not a session of its own.
+    let answered = session.as_deref().or(asker.client()).or(asker.session());
+    let items = kernel.live_items_stepped_in(&response, None, answered);
     drop(turn);
     let runner = kernel.owner_runner.read().clone();
     if let Some(runner) = runner.and_then(|runner| runner.upgrade()) {

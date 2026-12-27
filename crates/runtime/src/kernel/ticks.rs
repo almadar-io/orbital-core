@@ -317,6 +317,7 @@ impl crate::kernel::Turn<'_> {
         if !judged && (!tick.waited(entered_at, stamp.now as i64) || !tick.runs_in(&current_state)) {
             return Ok(ProcessEventResult {
                 ran_as: self.run_viewer(),
+                step: 0,
                 cost: None,
                 notices: Vec::new(),
                 event: None,
@@ -368,6 +369,7 @@ impl crate::kernel::Turn<'_> {
             {
                 return Ok(ProcessEventResult {
                     ran_as: self.run_viewer(),
+                    step: 0,
                     cost: None,
                     notices: Vec::new(),
                     event: None,
@@ -450,6 +452,7 @@ impl crate::kernel::Turn<'_> {
 
         Ok(ProcessEventResult {
             ran_as: self.run_viewer(),
+            step: self.number_step(trait_name, state_entity),
             cost: None,
             notices: Vec::new(),
             event: None,

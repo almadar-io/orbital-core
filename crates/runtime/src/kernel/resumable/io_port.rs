@@ -48,6 +48,8 @@ pub(crate) struct PortShared {
     pub(super) query_capabilities: Arc<RwLock<HashMap<String, QueryCapabilities>>>,
     /// What the host's conditional writes honour, per entity type; an entity not listed is never sent `WriteRows`.
     pub(super) write_capabilities: Arc<RwLock<HashMap<String, WriteCapabilities>>>,
+    /// How many asks each store driver that states `maxOpen` answers at the same time (EXEC-STORE-4), set at registration.
+    max_open: Arc<RwLock<HashMap<String, usize>>>,
     /// Fallback notices already logged, one per (kind, entity, reason).
     pub(super) noticed: Arc<Mutex<HashSet<String>>>,
     /// Per entity, how many commits of this kernel landed (EXEC-STORE-5); a step reads it only through [`IoPort::sealed`].
@@ -186,6 +188,7 @@ impl IoPort {
             outside: Scratch::default(),
             query_capabilities: Arc::default(),
             write_capabilities: Arc::default(),
+            max_open: Arc::default(),
             noticed: Arc::default(),
             commit_marks: Arc::default(),
             clock: None,
@@ -734,6 +737,26 @@ impl IoPort {
         };
     }
 
+    /// `None`: `driver` states no bound.
+    pub(crate) fn set_max_open(&self, driver: &str, most: Option<usize>) {
+        let mut declared = self.max_open.write();
+        match most {
+            Some(most) => declared.insert(driver.to_string(), most),
+            None => declared.remove(driver),
+        };
+    }
+
+    pub(crate) fn max_open_of(&self, driver: &str) -> Option<usize> {
+        self.max_open.read().get(driver).copied()
+    }
+
+    /// The stores `request` writes whose driver declares it writes them one at a time (`serialWrites`); none for a read.
+    pub(crate) fn serial_stores_of(&self, request: &IoRequest) -> Vec<Box<str>> {
+        let IoRequest::WriteRows { collections, .. } = request else { return Vec::new() };
+        let declared = self.write_capabilities.read();
+        collections.iter().filter(|(entity, _)| declared.get(&***entity).is_some_and(|write| write.serial_writes == Some(true))).map(|(_, store)| Box::from(store.as_str())).collect()
+    }
+
     pub(crate) fn unbind_store(&self, entity_type: &str) {
         self.store_drivers.write().remove(entity_type);
         self.set_index_failure(entity_type, None);
@@ -988,25 +1011,7 @@ impl IoPort {
 
     /// Run `step` with `journal` as the answers its I/O is served from. The step gets the view of this port that names
     /// its own ledger: what it asks through the view is journaled into the step, what it asks any other way is not.
-    pub(crate) fn run_step<R>(
-        &self,
-        journal: Vec<Exchange>,
-        step: impl FnOnce(&IoPort) -> R,
-    ) -> (R, StepEnd) {
-        self.run_step_reading(journal, Reads::default(), step)
-    }
-
-    /// [`Self::run_step`] with the rows the dispatch has already read: the step reads them without asking.
-    pub(crate) fn run_step_reading<R>(
-        &self,
-        journal: Vec<Exchange>,
-        reads: Reads,
-        step: impl FnOnce(&IoPort) -> R,
-    ) -> (R, StepEnd) {
-        self.run_step_as(journal, reads, Asker::default(), step)
-    }
-
-    /// [`Self::run_step_reading`] for a step that works for `asker`: every ask it makes carries it.
+    /// `reads` are the rows the dispatch has already read, which the step reads without asking; every ask carries `asker`.
     pub(crate) fn run_step_as<R>(
         &self,
         journal: Vec<Exchange>,

@@ -147,6 +147,7 @@ tags!(HopProcessKind {
     Session = "session",
     Row = "row",
     StoreCall = "store-call",
+    StoreDriver = "store-driver",
 });
 
 tags!(
@@ -201,6 +202,7 @@ impl HopProcess {
             ProcessId::Session(session) => Self::session(session),
             ProcessId::Row(..) => HopProcess { kind: HopProcessKind::Row, ordinal: mark(&process.spelled()) },
             ProcessId::StoreCall(_) => HopProcess { kind: HopProcessKind::StoreCall, ordinal: mark(&process.spelled()) },
+            ProcessId::Driver(_) => HopProcess { kind: HopProcessKind::StoreDriver, ordinal: mark(&process.spelled()) },
         }
     }
 

@@ -429,6 +429,7 @@ impl ProcRow {
             super::process::ProcessId::Session(_) => "session",
             super::process::ProcessId::Row(..) => "row",
             super::process::ProcessId::StoreCall(_) => "store-call",
+            super::process::ProcessId::Driver(_) => "store-driver",
         };
         ProcRow { id: id.spelled(), kind, mailbox, held, asking, arrival, rank }
     }
@@ -2451,8 +2452,7 @@ impl RuntimeKernel {
         let deadline_instants_failed = self.failed_instants();
         let keyed_parks = self.keyed_open_count();
         let completions_dropped = self.keyed_parks.completions_dropped();
-        let shared_reads = self.store_calls.in_flight_count();
-        let store_call_bookings = self.store_calls.booking_count();
+        let (shared_reads, store_call_bookings, store_calls_oldest_ms) = self.store_call_counts();
         let store_call_mailboxes = self.store_call_mailbox_count();
         let deliveries_seen = self.deliveries.read().seen_count();
         let (store_calls, retired_store_asks) = self.records.frame_counts();
@@ -2571,7 +2571,7 @@ impl RuntimeKernel {
         let (calls_open, callers_waiting) = self.owner_call_counts();
         counted.extend([("ownerCallsOpen", calls_open), ("ownerCallersWaiting", callers_waiting)]);
         counted.extend(self.session_lives.pending_tables());
-        counted.push(("storeCallsOldestMs", self.store_calls.oldest_age_ms()));
+        counted.push(("storeCallsOldestMs", store_calls_oldest_ms));
         counted.push(("ownerDecidedLegs", self.owner_decided_legs()));
         counted.push(("yieldedTurns", self.yielded_turn_count()));
         counted.push(("unitStepsPeak", usize::try_from(self.unit_steps_peak()).unwrap_or(usize::MAX)));

@@ -229,6 +229,24 @@ impl crate::kernel::Turn<'_> {
         self.resolve_listen_key(&key, trait_name, payload, user).ok()
     }
 
+    /// The deliveries a posted message is to `trait_name`'s input `event` when a `per` listen hears it (EXEC-STEP-1a, EXEC-DIST-17):
+    /// the program's own listens applied to what the browser-run emitter sent, as any emit's. `None` when none of them is
+    /// keyed, or the emitter is not one a browser runs: the request is then an ordinary one.
+    pub(super) fn posted_keyed_deliveries(&self, trait_name: &str, event: &str, record: &crate::effects::response::DeliveryRecord) -> Option<Vec<CascadeItem>> {
+        let emitter = record.source.r#trait.as_deref().filter(|_| !orbital_core_base::events::is_bus_excluded_event(event))?;
+        if self.kernel().effect_executor.environment().is_client() || self.kernel().trait_dispatch_mode(emitter) != Some(DispatchMode::HybridClientOnly) {
+            return None;
+        }
+        let heard = self.kernel().program().listeners.matching(&record.event, &record.source);
+        heard.iter().find(|l| l.trait_name == trait_name && l.triggers == event && l.key.is_some())?;
+        let sent = record.payload.clone().unwrap_or(Value::Null);
+        let mut fanned = Vec::new();
+        self.collect_listener_targets(&record.source, emitter, &record.event, &sent, &[], &mut fanned);
+        fanned.retain(|item| item.trait_name == trait_name && item.event == event);
+        fanned.iter_mut().for_each(|item| item.asker = self.thread_session());
+        Some(fanned)
+    }
+
     /// A viewer's request to a program-wide trait's input that one `per` listen keys, as that listen's delivery (EXEC-STEP-1a,
     /// EXEC-DIST-9): it steps the row the listen names on the program-wide instance, working for the viewer.
     pub(super) fn program_request_delivery(&self, trait_name: &str, event: &str, payload: &Value) -> Option<CascadeItem> {
@@ -480,7 +498,7 @@ impl crate::kernel::Turn<'_> {
         self.drop_keyed_row(trait_name, row)
     }
 
-    /// Frame exit (EXEC-STORE-4): the frame of a store ask ends once the kernel has read the driver's answer. Each
+    /// Frame exit (EXEC-STORE-4): the frame of a store ask ends, in its own turn, once its call has. Each
     /// instance its record holds goes now, with no search of the instance table and no change of the thread's session;
     /// one still waiting on deferred I/O goes when that settles, and the record with the last of them.
     pub(super) fn exit_store_call(&self, key: &str) {
@@ -1113,7 +1131,7 @@ mod session_end_tests {
         kernel.open_store_call("store-1", "Driver");
         instance_in(&kernel, &ProcessId::store_call("store-1"), "Driver", "store-1");
         instance_in(&kernel, &ProcessId::Program, "Bystander", "store-1");
-        turn.end_store_call("store-1");
+        turn.exit_store_call("store-1");
         assert!(!held_anywhere(&kernel, "Driver", "store-1"), "the frame's own instance outlived its exit");
         assert!(held_anywhere(&kernel, "Bystander", "store-1"), "an instance the frame's record does not hold went with it: a scan of the table");
         assert!(!kernel.records.holds(ProcessRef::StoreCall("store-1")), "the frame's record outlived its exit");
@@ -1143,7 +1161,7 @@ mod session_end_tests {
         kernel.open_store_call("store-1", "Driver");
         step_noop(&kernel, "Bystander", "store-1");
         assert!(kernel.records.holds_state(ProcessRef::StoreCall("store-1"), "Bystander", "store-1"), "control: the instance was created in the frame's record");
-        kernel.program_turn().end_store_call("store-1");
+        kernel.program_turn().exit_store_call("store-1");
         assert!(!held_anywhere(&kernel, "Bystander", "store-1"), "an instance created under the frame key outlived the frame");
     }
 
@@ -1152,7 +1170,7 @@ mod session_end_tests {
         let kernel = frame_kernel();
         kernel.open_store_call("store-1", "Driver");
         step_noop(&kernel, "Bystander", "other");
-        kernel.program_turn().end_store_call("store-1");
+        kernel.program_turn().exit_store_call("store-1");
         assert!(held_anywhere(&kernel, "Bystander", "other"));
     }
 
@@ -1163,7 +1181,7 @@ mod session_end_tests {
         instance_in(&kernel, &ProcessId::store_call("store-1"), "Driver", "store-1");
         assert!(kernel.is_store_call_row("store-1") && !kernel.is_retired_store_ask("store-1"));
         assert!(held_anywhere(&kernel, "Driver", "store-1"));
-        kernel.program_turn().end_store_call("store-1");
+        kernel.program_turn().exit_store_call("store-1");
         assert!(!kernel.is_store_call_row("store-1"));
     }
 
@@ -1183,7 +1201,7 @@ mod session_end_tests {
         };
         let routes = ask.routes.clone();
         kernel.records.note_deferred(&kernel.program_turn().row_process("Driver", "store-1").expect("the frame"), "Driver".to_string(), "store-1".to_string(), || ask, "k1", &routes);
-        kernel.program_turn().end_store_call("store-1");
+        kernel.program_turn().exit_store_call("store-1");
         assert!(kernel.is_retired_store_ask("store-1"), "the frame ended with a deferred ask open and is not retired");
         assert!(held_anywhere(&kernel, "Driver", "store-1"), "an instance waiting on the host went with the exit");
         let turn = kernel.program_turn();

@@ -602,8 +602,6 @@ pub struct RuntimeKernel {
     /// The registered ensures that already failed and have a retry in flight: a run does not ask one again until that
     /// retry lands, so a store that does not answer holds one worker per entity, not one per request (G-ORBITAL-CORE-366).
     pub(crate) ensure_retries: Arc<orbital_core_base::sync::Mutex<std::collections::HashSet<String>>>,
-    /// The store asks in flight as calls by reference, and the reads an identical read shares (EXEC-STORE-4, -7).
-    pub(crate) store_calls: crate::kernel::store_park::StoreCalls,
     /// The order the kernel recorded its deferred asks in.
     deferred_seq: Arc<std::sync::atomic::AtomicU64>,
     /// How many flights this kernel's embedding has opened; stays 0 in a kernel that posts none.
@@ -712,6 +710,8 @@ pub(crate) struct ProvisionalCommit {
     pub(crate) entity_before: SharedEntity,
     /// The process whose record holds the instance: the one the step committed in.
     pub(super) process: Option<ProcessId>,
+    /// The step's number, taken as it committed: its replay reports the same one.
+    pub(super) step: u64,
 }
 
 /// The leg of a server-backed dispatch that delegated nothing: the host holds the circuit state,
@@ -932,7 +932,6 @@ impl RuntimeKernel {
             Arc::clone(&ended_sessions),
             Arc::clone(&self_ref),
         ));
-        let store_calls = crate::kernel::store_park::StoreCalls::clocked(config.clock.clone());
         Self {
             config,
             machine: StateMachineCore::new(),
@@ -995,7 +994,6 @@ impl RuntimeKernel {
             lazy: Arc::default(),
             store_seeds: Arc::default(),
             ensure_retries: Arc::default(),
-            store_calls,
             presentation: Presentation {
                 theme_mode: Arc::default(),
             },
@@ -1468,7 +1466,6 @@ mod row_gate;
 pub(crate) mod deleted_rows;
 mod live;
 pub use live::{live_boot_id, AnonymousLiveStream, HostRan, LiveFrame, LiveFrames, LiveStream, RunViewer, SENT_KEPT};
-pub(crate) use live::JudgeWork;
 mod session_life;
 mod session_grant;
 mod identity_session;

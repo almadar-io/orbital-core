@@ -239,12 +239,11 @@ impl RuntimeKernel {
     /// The browser-run seeds the browser posted with the state it stepped them from, because their step owes this host
     /// (EXEC-DIST-2).
     pub(super) fn owed_mount_seeds(&self, seeds: &[MountSeed], traits: Option<&[crate::effects::response::TraitFrom]>) -> Vec<crate::effects::response::TraitFrom> {
-        let program = self.program();
         traits
             .into_iter()
             .flatten()
             .filter(|t| seeds.iter().any(|seed| seed.r#trait == t.r#trait))
-            .filter(|t| program.trait_definitions.get(&t.r#trait).is_some_and(|d| self.dispatch_mode_of(d) != crate::kernel::DispatchMode::PersistedAwaited))
+            .filter(|t| self.browser_placed(&t.r#trait))
             .cloned()
             .collect()
     }

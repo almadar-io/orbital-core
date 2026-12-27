@@ -19,6 +19,8 @@ pub(crate) enum ProcessId {
     Row(Arc<str>, Arc<str>),
     /// One store ask: the driver instances held under its key, run on the row kernel the key chose (EXEC-STORE-4).
     StoreCall(Arc<str>),
+    /// A declared store driver, by its orbital's name: it alone keeps the calls it answers (EXEC-STORE-4).
+    Driver(Arc<str>),
 }
 
 /// [`ProcessId`], borrowed: a lookup builds no id.
@@ -28,6 +30,7 @@ pub(crate) enum ProcessRef<'a> {
     Session(&'a str),
     Row(&'a str, &'a str),
     StoreCall(&'a str),
+    Driver(&'a str),
 }
 
 // Hashes as its borrowed form, so a table keyed by the id is looked up by either.
@@ -56,12 +59,17 @@ impl ProcessId {
         ProcessId::StoreCall(Arc::from(key))
     }
 
+    pub(crate) fn driver(name: &str) -> Self {
+        ProcessId::Driver(Arc::from(name))
+    }
+
     pub(crate) fn borrowed(&self) -> ProcessRef<'_> {
         match self {
             ProcessId::Program => ProcessRef::Program,
             ProcessId::Session(viewer) => ProcessRef::Session(viewer),
             ProcessId::Row(owner, row) => ProcessRef::Row(owner, row),
             ProcessId::StoreCall(key) => ProcessRef::StoreCall(key),
+            ProcessId::Driver(name) => ProcessRef::Driver(name),
         }
     }
 
@@ -94,18 +102,19 @@ impl ProcessId {
         match self {
             ProcessId::Program => Some(SessionKey::Program),
             ProcessId::Session(id) => SessionKey::viewer_shared(Arc::clone(id)).ok(),
-            ProcessId::Row(..) | ProcessId::StoreCall(_) => None,
+            ProcessId::Row(..) | ProcessId::StoreCall(_) | ProcessId::Driver(_) => None,
         }
     }
 
     /// The process as the `.lolo` kernel spells an owner: `program`, `session:<viewer>`, `<trait>#<row>` (a `[shared]`
-    /// entity's row: `<entity>#<row>`), `store-call:<key>`.
+    /// entity's row: `<entity>#<row>`), `store-call:<key>`, `store-driver:<orbital>`.
     pub(crate) fn spelled(&self) -> String {
         match self {
             ProcessId::Program => "program".to_string(),
             ProcessId::Session(viewer) => format!("session:{viewer}"),
             ProcessId::Row(owner, row) => format!("{owner}#{row}"),
             ProcessId::StoreCall(key) => format!("store-call:{key}"),
+            ProcessId::Driver(name) => format!("store-driver:{name}"),
         }
     }
 
@@ -119,6 +128,9 @@ impl ProcessId {
         }
         if let Some(key) = spelled.strip_prefix("store-call:") {
             return (!key.is_empty()).then(|| ProcessId::store_call(key));
+        }
+        if let Some(name) = spelled.strip_prefix("store-driver:") {
+            return (!name.is_empty()).then(|| ProcessId::driver(name));
         }
         let (owner, row) = spelled.split_once('#')?;
         (!owner.is_empty() && !row.is_empty()).then(|| ProcessId::row(owner, row))
@@ -141,6 +153,7 @@ impl<'a> ProcessRef<'a> {
             ProcessRef::Session(id) => SessionKey::viewer(id).ok().map(|session| ProcessId::from(&session)),
             ProcessRef::Row(owner, row) => Some(ProcessId::row(owner, row)),
             ProcessRef::StoreCall(key) => Some(ProcessId::store_call(key)),
+            ProcessRef::Driver(name) => Some(ProcessId::driver(name)),
         }
     }
 }

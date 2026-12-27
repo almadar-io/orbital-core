@@ -180,7 +180,7 @@ impl OwnerPool {
     fn instance_waits_on_this_store_call(&self, origin: &Origin, owner: &ProcessId, trait_name: &str, row: &str) -> Option<String> {
         let owner_name = self.row_owner(trait_name);
         self.procs
-            .with(owner, |proc| proc.instances.iter().find(|held| *held.trait_name == *owner_name && held.row == row).and_then(|held| held.waits_on.clone()))
+            .with(owner, |proc| proc.instances.iter().find(|held| *held.trait_name == *owner_name && held.row == row).and_then(|held| held.waits_on.as_ref().map(|call| call.key().to_string())))
             .flatten()
             .filter(|frame| origin.part_of(&Work::Frame(Arc::from(frame.as_str()))))
     }

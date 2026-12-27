@@ -513,7 +513,7 @@ mod answer_now_tests {
         });
         let (found, end) = {
             let _now = port.answer_now(answer);
-            port.run_step(Vec::new(), |port| {
+            port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| {
                 evaluated.set(evaluated.get() + 1);
                 (port.find("T", "1"), port.find("T", "2"))
             })
@@ -531,7 +531,7 @@ mod answer_now_tests {
         let mut journal = Vec::new();
         let found = loop {
             evaluated.set(evaluated.get() + 1);
-            let (found, end) = port.run_step(journal, |port| (port.find("T", "1"), port.find("T", "2")));
+            let (found, end) = port.run_step_as(journal, Default::default(), Default::default(), |port| (port.find("T", "1"), port.find("T", "2")));
             if end.pending.is_empty() {
                 break found;
             }
@@ -566,7 +566,7 @@ mod answer_now_tests {
         let mut journal = Vec::new();
         let mut rounds = Vec::new();
         let found = loop {
-            let (found, end) = port.run_step(journal, group_step);
+            let (found, end) = port.run_step_as(journal, Default::default(), Default::default(), group_step);
             assert!(end.diverged.is_none(), "{:?}", end.diverged);
             if end.pending.is_empty() {
                 break found;
@@ -584,7 +584,7 @@ mod answer_now_tests {
         let port = port();
         let mut journal = Vec::new();
         answer_round(&mut journal, &[read("1"), read("2")]);
-        let (_, end) = port.run_step(journal, |port| port.find("T", "1"));
+        let (_, end) = port.run_step_as(journal, Default::default(), Default::default(), |port| port.find("T", "1"));
         assert!(matches!(&end.diverged, Some(ResumeError::Unclaimed(request)) if **request == read("2")), "{:?}", end.diverged);
     }
 
@@ -594,11 +594,11 @@ mod answer_now_tests {
         let answer: Arc<NowFn> = Arc::new(|request: &IoRequest| (*request == read("1")).then(|| answered_row(request)));
         let (_, end) = {
             let _now = port.answer_now(answer);
-            port.run_step(Vec::new(), |port| (port.find("T", "1"), port.find("T", "2")))
+            port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| (port.find("T", "1"), port.find("T", "2")))
         };
         assert_eq!(end.pending.as_slice(), &[read("2")]);
         assert_eq!(end.journal.len(), 1);
-        let (found, replayed) = port.run_step(end.journal, |port| (port.find("T", "1"), port.find("T", "2")));
+        let (found, replayed) = port.run_step_as(end.journal, Default::default(), Default::default(), |port| (port.find("T", "1"), port.find("T", "2")));
         assert_eq!(replayed.pending.as_slice(), &[read("2")], "the answered ask replays from the journal, not the answerer");
         assert!(found.1.is_err());
     }
@@ -609,7 +609,7 @@ mod answer_now_tests {
         let answer: Arc<NowFn> = Arc::new(|_: &IoRequest| Some(IoAnswer::Clock(Ok(0))));
         let (_, end) = {
             let _now = port.answer_now(answer);
-            port.run_step(Vec::new(), |port| port.find("T", "1"))
+            port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| port.find("T", "1"))
         };
         assert_eq!(end.pending.as_slice(), &[read("1")]);
         assert!(end.journal.is_empty());
@@ -620,7 +620,7 @@ mod answer_now_tests {
         let port = port();
         let answer: Arc<NowFn> = Arc::new(|request: &IoRequest| Some(answered_row(request)));
         drop(port.answer_now(answer));
-        let (_, end) = port.run_step(Vec::new(), |port| port.find("T", "1"));
+        let (_, end) = port.run_step_as(Vec::new(), Default::default(), Default::default(), |port| port.find("T", "1"));
         assert_eq!(end.pending.as_slice(), &[read("1")]);
     }
 
@@ -637,7 +637,7 @@ mod answer_now_tests {
         let stepping = Arc::clone(&port);
         std::thread::spawn(move || {
             let _now = stepping.answer_now(answer);
-            let (_, end) = stepping.run_step(Vec::new(), |step| step.ask(|| IoRequest::CredentialModeRead));
+            let (_, end) = stepping.run_step_as(Vec::new(), Default::default(), Default::default(), |step| step.ask(|| IoRequest::CredentialModeRead));
             let _ = done.send(end.pending.len());
         });
         assert_eq!(wait.recv_timeout(std::time::Duration::from_secs(10)).expect("the step finished"), 1);

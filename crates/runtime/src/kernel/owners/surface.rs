@@ -2,6 +2,21 @@
 
 use super::*;
 
+/// A store driver's turn under way, forgotten once it has sent all it decided. Dropped by an unwind, the process's calls
+/// go with it, and each answers its askers as it drops: an ask never waits forever.
+struct DriverTurn<'a> {
+    pool: &'a OwnerPool,
+    id: &'a ProcessId,
+}
+
+impl Drop for DriverTurn<'_> {
+    fn drop(&mut self) {
+        // Off the process's lock: ending a call mails its frame and wakes its askers.
+        let lost = self.pool.procs.with(self.id, |proc| proc.driver.take()).flatten();
+        drop(lost);
+    }
+}
+
 /// What the host holds for the dispatch a scope of its serves, opaque to the kernel: a run started on a turn that carries
 /// it carries it, and a unit that run calls another owner for is answered in it.
 pub type HostHandle = Arc<dyn CallerScope>;
@@ -108,7 +123,7 @@ impl OwnerPool {
         (reply, waiting)
     }
 
-    pub(super) fn runner(&self) -> Option<Arc<dyn OwnerRunner>> {
+    pub(in crate::kernel) fn runner(&self) -> Option<Arc<dyn OwnerRunner>> {
         self.runner.read().upgrade()
     }
 
@@ -248,6 +263,33 @@ impl RuntimeKernel {
             .collect();
         out.sort_by_key(|row| std::cmp::Reverse(row.4));
         out
+    }
+
+    /// The open store calls, their asks booked and not answered, and the age in whole milliseconds of the oldest call: each
+    /// driver answers for its own.
+    pub(crate) fn store_call_counts(&self) -> (usize, usize, usize) {
+        let (mut open, mut booked, mut oldest) = (0, 0, 0.0_f64);
+        self.owners.procs.each(|_, proc| {
+            open += proc.driver.as_ref().map_or(0, |driver| driver.open_count());
+            booked += proc.driver.as_ref().map_or(0, |driver| driver.booked_count());
+        });
+        if open > 0 {
+            let now = self.clock_now();
+            let mut overdue = Vec::new();
+            self.owners.procs.each(|id, proc| {
+                if let Some(driver) = &proc.driver {
+                    let (age, unlogged) = driver.oldest_age_ms(now);
+                    oldest = oldest.max(age);
+                    if unlogged {
+                        overdue.push(id.clone());
+                    }
+                }
+            });
+            for id in overdue {
+                self.owner_pool().tell_driver(id, crate::kernel::store_park::DriverMail::Overdue);
+            }
+        }
+        (open, booked, oldest as usize)
     }
 
     /// The store calls with messages waiting or running in their own mailbox.
@@ -412,5 +454,46 @@ impl RuntimeKernel {
     /// The scheduler place a store call steps at, once a host serves the program's owners.
     pub fn place_of_store_call(&self, frame: &str) -> Option<usize> {
         self.owner_pool().place_of(&ProcessId::store_call(frame))
+    }
+}
+
+impl OwnerPool {
+    /// Send `mail` to the store driver process `driver`. Only an ask is new work a full mailbox refuses: the end of one is
+    /// never lost, or its place would be.
+    pub(crate) fn tell_driver(self: &Arc<Self>, driver: ProcessId, mail: crate::kernel::store_park::DriverMail) {
+        let how = if matches!(mail, crate::kernel::store_park::DriverMail::Ask(_)) { Deposit::Bounded } else { Deposit::PastBound };
+        let _ = self.mail_as(driver, OwnerMessage::Driver(mail), how);
+    }
+
+    /// One turn of the store driver process `id`: it decides from its own calls, then sends what it decided.
+    pub(super) fn run_driver_mail(self: &Arc<Self>, kernel: &RuntimeKernel, id: &ProcessId, mail: crate::kernel::store_park::DriverMail) {
+        let ProcessId::Driver(name) = id else { return };
+        let turn = DriverTurn { pool: self, id };
+        let facts = crate::kernel::store_park::DriverFacts { max_open: kernel.io.max_open_of(name), now: kernel.clock_now(), wait: self.next_wait(), registered: kernel.program().driver_registration(name), declines: &|chain, origin| self.join_closes_cycle(chain, origin) };
+        let mut sends = self.procs.with_or_new(id, |proc| proc.driver.get_or_insert_with(Default::default).take(mail, &facts));
+        if let Some((asker, origin)) = sends.moved.take() {
+            self.wait_moved(asker, &origin);
+        }
+        sends.answer();
+        for pass in sends.passes {
+            let frame = ProcessId::store_call(pass.key());
+            self.mail(frame, OwnerMessage::Pass(pass));
+        }
+        core::mem::forget(turn);
+    }
+
+    /// The call of the store frame `frame` ended: its process hears it, whatever its mailbox holds.
+    pub(crate) fn frame_call_ended(self: &Arc<Self>, frame: &ProcessId) {
+        let _ = self.mail_as(frame.clone(), OwnerMessage::CallEnded, Deposit::PastBound);
+    }
+
+    /// What the frame of the open store ask `key` holds of its call.
+    pub(crate) fn frame_call(&self, key: &str) -> Option<Arc<crate::kernel::store_park::FrameCall>> {
+        self.procs.with(&ProcessId::store_call(key), |proc| proc.frame.clone()).flatten()
+    }
+
+    /// The store drivers that have a process now.
+    pub(crate) fn driver_processes(&self) -> Vec<ProcessId> {
+        self.procs.map.read().keys().filter(|id| matches!(id, ProcessId::Driver(_))).cloned().collect()
     }
 }

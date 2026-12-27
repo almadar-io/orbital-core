@@ -3,7 +3,26 @@
     use std::sync::atomic::Ordering;
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_base::json_value::from_json_value;
+    use crate::kernel::store_park::StoreCall;
     use serde_json::json;
+
+    /// Every store driver has run the mail it was sent.
+    pub(super) fn settled(kernel: &RuntimeKernel) {
+        let pool = kernel.owner_pool();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let at_work: Vec<ProcessId> = pool.driver_processes().into_iter().filter(|id| pool.procs.with(id, |proc| proc.queued || !proc.queue.is_empty()).unwrap_or(false)).collect();
+            if at_work.is_empty() {
+                return;
+            }
+            assert!(std::time::Instant::now() < until, "a store driver never ran its mail");
+            if pool.threads() {
+                std::thread::yield_now();
+            } else {
+                at_work.iter().for_each(|id| { pool.drain_turn(id, 8); });
+            }
+        }
+    }
 
     fn served() -> Arc<RuntimeKernel> {
         served_with(json!({ "name": "frames", "typeContractVersion": 1, "orbitals": [{
@@ -37,9 +56,14 @@
 
     /// A served kernel whose owners' mailboxes run on the scheduler threads, or, `calling_thread`, on the calling thread.
     pub(super) fn served_on(calling_thread: bool, program: serde_json::Value) -> Arc<RuntimeKernel> {
+        served_configured(calling_thread, program, Default::default())
+    }
+
+    /// [`served_on`] for a kernel made with `config`.
+    pub(super) fn served_configured(calling_thread: bool, program: serde_json::Value, config: crate::config::KernelConfig) -> Arc<RuntimeKernel> {
         let schema = from_json_value(&program).unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(crate::os_host::OsHandles::default());
         let native = Arc::new(crate::native_host::NativeHost::new(
@@ -390,7 +414,7 @@
         let kernel = served();
         let pool = Arc::clone(kernel.owner_pool());
         let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-held".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into(), collection: "Ask".into(), limit: None }, ensure: None };
-        let call = kernel.store_calls.own(&ask, ProcessId::Program);
+        let call = StoreCall::new(&ask.key, None);
         fill_mailbox(&pool, &ProcessId::Program);
         let hold = kernel.program_turn().hold_parked_owner(None);
         assert!(hold.as_ref().is_some_and(|hold| hold.process == ProcessId::Program));
@@ -713,16 +737,15 @@
         let kernel = served();
         let pool = Arc::clone(kernel.owner_pool());
         let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-full".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into(), collection: "Ask".into(), limit: None }, ensure: None };
-        let call = kernel.store_calls.own(&ask, ProcessId::Program);
-        {
+        let call = {
             let _hold = running_store_call(&pool, "store-full");
             fill_store_call(&pool, MAILBOX_BOUND);
-            let driver = kernel.program_turn().idle_continuation();
-            let pass = OwnerMessage::Pass(Box::new(super::super::store_park::DriverPass { driver, call: call.clone(), context: Arc::default(), origin: Origin::root() }));
-            let to = Some(pool.store_call_scheduler("store-full"));
-            pool.mail(pool.process_of(to, &pass), pass);
+            let call = kernel.program_turn().ask_driver(ask, false, None).call;
+            settled(&kernel);
             clear_store_call(&pool);
-        }
+            call
+        };
+        settled(&kernel);
         assert!(call.ready(), "the refused pass's call was not ended");
         assert!(matches!(call.reply(), Some(Err(super::call::Down::Refused(why))) if why.contains("mailbox is full")));
         assert_eq!(kernel.store_call_mailbox_count(), 0);
@@ -1043,9 +1066,9 @@
         let row = line("k1");
         pool.procs.with_or_new(&row, |proc| proc.queued = true);
         let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-child".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into(), collection: "Ask".into(), limit: None }, ensure: None };
-        let call = kernel.store_calls.own(&ask, ProcessId::Program);
+        let call = StoreCall::new(&ask.key, None);
         let mut child = kernel.program_turn().idle_continuation();
-        child.store = Some(Box::new(crate::resumable::StoreLeg { ask, driver: None, call, seed: None, round: None }));
+        child.store = Some(Box::new(crate::resumable::StoreLeg { ask, call, seed: None, round: None }));
         let mut parent = kernel.program_turn().idle_continuation();
         parent.children.push_back(child);
         kernel.park_turn(&row_turn(&kernel, "k1"), parked_turn(parent));
@@ -1386,13 +1409,16 @@
         let kernel = served();
         let pool = Arc::clone(kernel.owner_pool());
         let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-full".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into(), collection: "Ask".into(), limit: None }, ensure: None };
-        let call = kernel.store_calls.own(&ask, ProcessId::Program);
-        {
+        let call = {
             let _hold = running_store_call(&pool, "store-full");
+            let call = kernel.program_turn().ask_driver(ask, false, None).call;
+            settled(&kernel);
             fill_store_call(&pool, fill);
             send(&pool);
+            settled(&kernel);
             clear_store_call(&pool);
-        }
+            call
+        };
         (kernel, call)
     }
 
@@ -2160,9 +2186,9 @@
         let rest = parked_turn(kernel.program_turn().idle_continuation());
         if park {
             let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-child".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into(), collection: "Ask".into(), limit: None }, ensure: None };
-            let call = kernel.store_calls.own(&ask, ProcessId::Program);
+            let call = StoreCall::new(&ask.key, None);
             let mut child = kernel.program_turn().idle_continuation();
-            child.store = Some(Box::new(crate::resumable::StoreLeg { ask, driver: None, call: call.clone(), seed: None, round: None }));
+            child.store = Some(Box::new(crate::resumable::StoreLeg { ask, call: call.clone(), seed: None, round: None }));
             let mut rest = rest;
             rest.continuation.children.push_back(child);
             kernel.park_turn(&message, rest);

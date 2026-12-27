@@ -149,7 +149,8 @@ pub(crate) struct RouteReply {
 
 /// Which of the program's own cascades a turn drives.
 enum OwnedRun {
-    Delivery { chain: Option<super::mount_barrier::LineageTicket>, fired: Option<MailedTick> },
+    /// `sender`: the viewer the message works for, `None` for the program's own.
+    Delivery { chain: Option<super::mount_barrier::LineageTicket>, sender: Option<Arc<str>>, fired: Option<MailedTick> },
     DueTick { waiter: Option<Box<super::owners::DueWaiter>>, asked_by_host: Option<u64> },
 }
 
@@ -163,8 +164,9 @@ pub(crate) struct MailedTick {
 pub(crate) enum ReplyTo {
     /// A delivery's, a tick's or a due tick's cascade: the runner reports it, or, for a due tick a host's own pass
     /// waits on, its waiter hears it.
+    /// `sender`: the viewer a delivery works for, whom alone it answers (EXEC-DIST-8).
     /// `due_tick` is set for a tick's cascade: the session it beats in, `None` inside for the program's.
-    Owned { site: CallSite, event: String, waiter: Option<Box<super::owners::DueWaiter>>, due_tick: Option<Option<Arc<str>>>, monitored: bool, _ticket: Option<super::mount_barrier::LineageTicket> },
+    Owned { site: CallSite, event: String, sender: Option<Arc<str>>, waiter: Option<Box<super::owners::DueWaiter>>, due_tick: Option<Option<Arc<str>>>, monitored: bool, _ticket: Option<super::mount_barrier::LineageTicket> },
     /// A store driver's pass: its call lands, parks or fails.
     StorePass(super::store_park::StoreCall),
     /// A viewer's dispatch sent to its session's owner (P5-3): its caller waits on the result.
@@ -318,8 +320,8 @@ impl Held {
 
     fn report(&self, kernel: Option<&RuntimeKernel>, reply: ReplyTo, result: Result<DispatchOutcomes, DispatchError>) {
         match reply {
-            ReplyTo::Owned { site, event, waiter, due_tick, monitored, .. } => {
-                let (due_tick, session) = (due_tick.is_some(), due_tick.flatten());
+            ReplyTo::Owned { site, event, sender, waiter, due_tick, monitored, .. } => {
+                let (due_tick, session) = (due_tick.is_some(), due_tick.flatten().or(sender));
                 let session = session.as_deref();
                 match waiter {
                 None => {
@@ -402,8 +404,8 @@ impl RuntimeKernel {
 
     /// A message's cascade (a delivery, a tick, a due tick), first at `(trait, row, event)`, driven as the program's own
     /// work: its keyed asks are booked as a completion's are, and the runner reports what it did.
-    pub(crate) fn drive_owned(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>, chain: Option<super::mount_barrier::LineageTicket>, fired: Option<MailedTick>) {
-        self.drive_owned_waited(message, runner, first, progress, OwnedRun::Delivery { chain, fired });
+    pub(crate) fn drive_owned(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>, chain: Option<super::mount_barrier::LineageTicket>, sender: Option<Arc<str>>, fired: Option<MailedTick>) {
+        self.drive_owned_waited(message, runner, first, progress, OwnedRun::Delivery { chain, sender, fired });
     }
 
     /// A due tick's program-session firing driven on its turns; `waiter`, when a host's own pass waits on it, hears it.
@@ -413,10 +415,10 @@ impl RuntimeKernel {
     }
 
     fn drive_owned_waited(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>, run: OwnedRun) {
-        let (waiter, asked_by_host, due_tick, monitored, chain) = match run {
-            OwnedRun::Delivery { chain, fired: None } => (None, None, None, true, chain),
-            OwnedRun::Delivery { chain, fired: Some(tick) } => (None, None, Some(tick.session), tick.failure_is_a_crash, chain),
-            OwnedRun::DueTick { waiter, asked_by_host } => (waiter, asked_by_host, Some(None), false, None),
+        let (waiter, asked_by_host, due_tick, monitored, chain, sender) = match run {
+            OwnedRun::Delivery { chain, sender, fired: None } => (None, None, None, true, chain, sender),
+            OwnedRun::Delivery { chain, sender, fired: Some(tick) } => (None, None, Some(tick.session), tick.failure_is_a_crash, chain, sender),
+            OwnedRun::DueTick { waiter, asked_by_host } => (waiter, asked_by_host, Some(None), false, None, None),
         };
         let (trait_name, row, event) = first;
         let site = CallSite {
@@ -426,7 +428,7 @@ impl RuntimeKernel {
             entity_id: if row.is_empty() { crate::process_result::RUNTIME_SINGLETON.to_string() } else { row.to_string() },
             emit: crate::resumable::CallRoutes::default(),
         };
-        let held = self.held(runner, ReplyTo::Owned { site, event: event.to_string(), waiter, due_tick, monitored, _ticket: chain }, HeldScope::Runner(runner.scope(AskScopeOf::Program)), asked_by_host);
+        let held = self.held(runner, ReplyTo::Owned { site, event: event.to_string(), sender, waiter, due_tick, monitored, _ticket: chain }, HeldScope::Runner(runner.scope(AskScopeOf::Program)), asked_by_host);
         self.drive_held(message, runner, progress, held);
     }
 
@@ -729,7 +731,7 @@ mod tests {
         let (reply, waiting) = kernel.owner_pool().viewer_dispatches_reply_to();
         let site = CallSite { orbital: None, trait_name: "Clock".to_string(), follow_on: true, entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(), emit: Default::default() };
         let waiter = Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: true, origin: crate::kernel::process::Origin::root(), op: None });
-        let mut held = kernel.held(&runner, ReplyTo::Owned { site, event: "tick".to_string(), waiter: Some(waiter), due_tick: Some(None), monitored: false, _ticket: None }, HeldScope::Runner(Box::new(NoAsks)), None);
+        let mut held = kernel.held(&runner, ReplyTo::Owned { site, event: "tick".to_string(), sender: None, waiter: Some(waiter), due_tick: Some(None), monitored: false, _ticket: None }, HeldScope::Runner(Box::new(NoAsks)), None);
         let failed = DispatchError::Kernel(KernelError::ProcessBusy { process: "Clock".to_string() });
         let text = failed.to_string();
         let reply = held.reply.take().expect("the held reply");

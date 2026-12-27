@@ -20,6 +20,15 @@ pub fn schema(value: Json) -> OrbitalSchema {
     from_json_value(&value).expect("test schema parses")
 }
 
+/// Wait, bounded, for what another process does in a turn of its own.
+pub fn until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "never reached: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 pub struct Answers<F>(pub F);
 
 impl<F> orbital_core_runtime::os_host::completion::CompletionAnswerer for Answers<F>

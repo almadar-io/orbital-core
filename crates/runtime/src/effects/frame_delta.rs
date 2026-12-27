@@ -79,6 +79,13 @@ pub struct FrameDelta {
     pub locale: Option<FrameLocale>,
 }
 
+impl FrameDelta {
+    /// Which versions of which session this delta carries, without what they hold.
+    pub fn versions(&self) -> Self {
+        Self { session: self.session.clone(), epoch: self.epoch.clone(), from: self.from, to: self.to, ..Default::default() }
+    }
+}
+
 /// The locale a session is bound to by `locale/set`: absent when none is bound and the request's locale applies.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

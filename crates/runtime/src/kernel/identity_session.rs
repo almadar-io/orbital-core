@@ -239,6 +239,12 @@ impl RunIdentity {
         held.first.iter().chain(held.more.iter()).any(|(held, _)| held == session)
     }
 
+    /// Whether this run and `other` hold the same subject for `session`, or both none; a run that read no binding of it knows neither.
+    pub(super) fn binds_as(&self, other: &RunIdentity, session: &SessionKey) -> bool {
+        let held = |run: &RunIdentity| run.bindings.lock().slot(session).map(|binding| binding.as_ref().and_then(IdentityBinding::subject).cloned());
+        held(self).zip(held(other)).is_some_and(|(own, other)| own == other)
+    }
+
     /// Whether a session bound as `now` is the identity the run holds for `session`.
     pub(super) fn is_identity_of(&self, session: &SessionKey, now: Option<IdentityBinding>) -> bool {
         let held = self.bindings.lock();
@@ -2631,6 +2637,26 @@ mod unbound_viewer_tests {
             assert_eq!(id(&turn), Some(Value::string("u2")));
         }
         assert_eq!(id(&turn), Some(Value::string("u1")), "the inner run's viewer did not replace the outer run's");
+    }
+
+    /// EXEC-QUEUE-14: two visitors of a hosted program step in its one program session, so only who each run is bound as
+    /// tells their messages apart.
+    #[test]
+    fn a_message_of_one_hosted_visitor_does_not_step_as_another() {
+        let (host, guest) = (kernel(), kernel());
+        host.host_turn(Some("s1")).bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
+        host.host_turn(Some("s2")).bind_test_identity(from_json_value(&json!({ "id": "u2" })).unwrap());
+        let sent_by = |session: &str| {
+            let viewer = host.host_turn(Some(session)).host_viewer(Some(session));
+            let turn = guest.program_turn();
+            let _as_viewer = turn.enter_host_viewer(&viewer);
+            turn.envelope()
+        };
+        let of_the_program = guest.program_turn().envelope();
+        assert!(!sent_by("s1").steps_as(&sent_by("s2")));
+        assert!(!sent_by("s1").steps_as(&of_the_program) && !of_the_program.steps_as(&sent_by("s1")));
+        assert!(sent_by("s1").steps_as(&sent_by("s1")), "control: one visitor's second message continues their first");
+        assert!(of_the_program.steps_as(&guest.program_turn().envelope()), "control: the program's own work is one");
     }
 
     #[test]

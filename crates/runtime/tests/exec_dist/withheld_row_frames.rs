@@ -20,15 +20,22 @@ fn send(server: &EmbeddedServer, request: EventRequest) -> EventResponse {
 
 fn send_with(server: &EmbeddedServer, request: EventRequest, host: &dyn Fn(IoRequest) -> IoAnswer) -> EventResponse {
     let mut progress = server.start("Main", request).unwrap();
+    // Its answer once it was queued is the one under its ticket; every other answer is work it left.
+    let (mut own, mut mine) = (None, true);
     loop {
         match progress {
-            ServerProgress::Done(response) => return response,
+            ServerProgress::Done(response) if mine => return response,
+            ServerProgress::Done(_) => {}
             ServerProgress::Await { flight, requests } => {
                 let replies = requests.into_iter().map(|pending| IoReply { id: pending.id, answer: host(pending.request) }).collect();
                 progress = server.resume(flight, replies).unwrap();
+                continue;
             }
-            ServerProgress::Queued { ticket } => panic!("a lone request is never queued (ticket {ticket})"),
+            ServerProgress::Queued { ticket } => own = Some(ticket).filter(|_| mine).or(own),
         }
+        let (ticket, next) = server.next().expect("the request still owes its answer");
+        mine = own == Some(ticket);
+        progress = next.unwrap();
     }
 }
 
@@ -694,6 +701,7 @@ fn painted_to_a_member(channel: &str) -> String {
     identity::sign_in_server(&server, "tab", "ann", json!({}));
     let member = from_json_value(&json!({ "id": "m1", "channel": "c1", "member": "ann" })).unwrap();
     cache.write("ChannelMember", "m1", &member).unwrap();
+    // The kernel holds the rows: a judgement that asks this host for one panics.
     paint(&told(&server, mount_request("Holder")))
 }
 

@@ -187,11 +187,11 @@ pub(crate) struct HereRunner {
     published: Mutex<Option<Vec<LiveBroadcastItem>>>,
     /// Told the token of a turn parked on host asks that no posted dispatch leads to, and whose run it is.
     unposted: super::handle_slot::HandleSlot<dyn Fn(u64, RunScope) + Send + Sync>,
-    /// Told a live push judgement waiting on host asks; unset, such a push fails its stream.
-    judging: super::handle_slot::HandleSlot<LiveParked>,
+    /// Told a judgement of leaving rows parked on host asks, and the asks.
+    judging: super::handle_slot::HandleSlot<JudgementParked>,
 }
 
-pub(crate) type LiveParked = dyn Fn(crate::resumable::ResolveContinuation, Vec<crate::resumable::PendingRequest>) + Send + Sync;
+pub(crate) type JudgementParked = dyn Fn(crate::resumable::ResolveContinuation, Vec<crate::resumable::PendingRequest>) + Send + Sync;
 
 impl HereRunner {
     pub(crate) fn on(queue: Option<Arc<HereQueue>>) -> Self {
@@ -428,20 +428,20 @@ impl RuntimeKernel {
         }
     }
 
-    pub(crate) fn on_unposted_ask(&self, told: Arc<dyn Fn(u64, RunScope) + Send + Sync>) {
-        if let Some(runner) = self.here_runner.get() {
-            runner.unposted.set(Some(told));
-        }
-    }
-
-    pub(crate) fn on_live_parked(&self, told: Arc<LiveParked>) {
+    pub(crate) fn on_judgement_parked(&self, told: Arc<JudgementParked>) {
         if let Some(runner) = self.here_runner.get() {
             runner.judging.set(Some(told));
         }
     }
 
-    pub(super) fn live_parked_sink(&self) -> Option<Arc<LiveParked>> {
+    pub(super) fn judging_sink(&self) -> Option<Arc<JudgementParked>> {
         self.here_runner.get().and_then(|runner| runner.judging.get())
+    }
+
+    pub(crate) fn on_unposted_ask(&self, told: Arc<dyn Fn(u64, RunScope) + Send + Sync>) {
+        if let Some(runner) = self.here_runner.get() {
+            runner.unposted.set(Some(told));
+        }
     }
 
     /// The runner of this kernel when the host answers the asks of a unit another owner called.

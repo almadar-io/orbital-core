@@ -128,7 +128,8 @@ impl OwnerMessage {
             OwnerMessage::Continue(turn, _) => turn.continuation.run.op(),
             OwnerMessage::Dispatch(message) => message.thread.context.op(),
             OwnerMessage::Pass(pass) => pass.context.op(),
-            OwnerMessage::Drop { .. } => None,
+            OwnerMessage::Driver(mail) => mail.op(),
+            OwnerMessage::Drop { .. } | OwnerMessage::CallEnded => None,
         }
     }
 
@@ -152,12 +153,16 @@ impl OwnerMessage {
     pub(super) fn chosen_by<'a>(&'a self, program: &'a crate::kernel::program_snapshot::ProgramSnapshot, to: &ProcessId) -> crate::kernel::hop::DeclaredByRef<'a> {
         use super::OwnerClass;
         use crate::kernel::hop::{DeclaredByRef, DeclaredKind};
+        if matches!(self, OwnerMessage::Driver(_)) {
+            return DeclaredByRef { kind: DeclaredKind::StoreDriver, ..Default::default() };
+        }
         let Some(trait_name) = self.named_trait() else {
             let kind = match self {
                 OwnerMessage::Completion(_)
                 | OwnerMessage::Continue(..)
                 | OwnerMessage::EndSession { .. }
                 | OwnerMessage::Pass(_)
+                | OwnerMessage::CallEnded
                 | OwnerMessage::HostRun { .. }
                 | OwnerMessage::Answer { .. }
                 | OwnerMessage::Drop { .. } => DeclaredKind::Mechanics,
@@ -193,6 +198,8 @@ impl OwnerMessage {
             OwnerMessage::EndSession { .. } => "end-session",
             OwnerMessage::Dispatch(_) => "dispatch",
             OwnerMessage::Pass(_) => "pass",
+            OwnerMessage::Driver(_) => "store-driver",
+            OwnerMessage::CallEnded => "call-ended",
             OwnerMessage::HostRun { .. } => "host-run",
             OwnerMessage::Answer { .. } => "answer",
             OwnerMessage::Drop { .. } => "drop",
@@ -232,8 +239,8 @@ impl OwnerMessage {
                     DispatchTarget::Unnamed
                 })
             }
-            OwnerMessage::Pass(pass) => What::Pass { key: pass.call.key().to_string() },
-            OwnerMessage::HostRun { .. } | OwnerMessage::Answer { .. } => What::HostRun,
+            OwnerMessage::Pass(pass) => What::Pass { key: pass.key().to_string() },
+            OwnerMessage::HostRun { .. } | OwnerMessage::Answer { .. } | OwnerMessage::Driver(_) | OwnerMessage::CallEnded => What::HostRun,
             OwnerMessage::Drop { id: dropped, .. } => What::Drop { key: dropped.spelled() },
         };
         super::process::RecordedEntry::of(id.spelled(), what)
@@ -241,7 +248,7 @@ impl OwnerMessage {
 
     /// Whether running this message records an entry: the kernel's own rest of a recorded one does not, a replay makes its own.
     pub(super) fn records(&self) -> bool {
-        !matches!(self, OwnerMessage::Answer { .. } | OwnerMessage::HostRun { kind: MessageKind::Resume, .. } | OwnerMessage::EndSession { if_quiet: true, .. })
+        !matches!(self, OwnerMessage::Answer { .. } | OwnerMessage::Driver(_) | OwnerMessage::CallEnded | OwnerMessage::HostRun { kind: MessageKind::Resume, .. } | OwnerMessage::EndSession { if_quiet: true, .. })
     }
 
     /// Whether this only asks its session to look whether it is quiet: nothing is ended until the session decides so.
@@ -272,7 +279,7 @@ impl OwnerMessage {
             OwnerMessage::Pass(pass) => pass.origin.clone(),
             OwnerMessage::Answer { answer, .. } => answer.origin.clone(),
             OwnerMessage::HostRun { origin, .. } => origin.clone(),
-            OwnerMessage::Tick { due: false, .. } | OwnerMessage::Completion(_) | OwnerMessage::Deliver(_) | OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. } => Origin::root(),
+            OwnerMessage::Tick { due: false, .. } | OwnerMessage::Completion(_) | OwnerMessage::Deliver(_) | OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. } | OwnerMessage::Driver(_) | OwnerMessage::CallEnded => Origin::root(),
         }
     }
 
@@ -282,7 +289,7 @@ impl OwnerMessage {
             OwnerMessage::Dispatch(_) | OwnerMessage::Call(..) | OwnerMessage::Pass(_) | OwnerMessage::Completion(_) | OwnerMessage::Answer { .. } | OwnerMessage::HostRun { .. } => true,
             OwnerMessage::DueTick { waiter, .. } => waiter.is_some(),
             OwnerMessage::Tick { due, .. } => *due,
-            OwnerMessage::Deliver(_) | OwnerMessage::Continue(..) | OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. } => false,
+            OwnerMessage::Deliver(_) | OwnerMessage::Continue(..) | OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. } | OwnerMessage::Driver(_) | OwnerMessage::CallEnded => false,
         }
     }
 
@@ -299,7 +306,7 @@ impl OwnerMessage {
             OwnerMessage::Continue(turn, _) if !turn.completion => turn.continuation.run.session(),
             OwnerMessage::Dispatch(message) => message.thread.context.session(),
             OwnerMessage::Answer { context, .. } => context.session(),
-            OwnerMessage::Continue(..) | OwnerMessage::Completion(_) | OwnerMessage::EndSession { .. } | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::HostRun { .. } | OwnerMessage::Drop { .. } => None,
+            OwnerMessage::Continue(..) | OwnerMessage::Completion(_) | OwnerMessage::EndSession { .. } | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::Driver(_) | OwnerMessage::CallEnded | OwnerMessage::HostRun { .. } | OwnerMessage::Drop { .. } => None,
         }
     }
 }
@@ -471,6 +478,8 @@ pub(super) struct Proc {
     looked: bool,
     /// A store ask's frame: what it holds of its open call, put by the driver pass. It lives until that call ends.
     pub(super) frame: Option<Arc<crate::kernel::store_park::FrameCall>>,
+    /// A store driver's process: the calls it answers and the reads it keeps, written in its own turns.
+    pub(super) driver: Option<Box<crate::kernel::store_park::DriverCalls>>,
 }
 
 /// Every process's mailbox of a pool, each behind its own lock. Lock order: the map lock (briefly, to find, insert or
@@ -494,14 +503,15 @@ pub(super) struct Slot {
 
 impl Proc {
     fn new() -> Self {
-        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), held: 0, hold_waiters: None, parked: Vec::new(), host_parks: Vec::new(), dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0, kept: false, owed: 0, end_wanted: false, quiet_asked: false, looked: false, frame: None }
+        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), held: 0, hold_waiters: None, parked: Vec::new(), host_parks: Vec::new(), dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0, kept: false, owed: 0, end_wanted: false, quiet_asked: false, looked: false, frame: None, driver: None }
     }
 
     /// Empty a kept mailbox that holds and runs nothing, to what a mailbox made anew holds. Its wake count moves on, so a
     /// reader that looked before sees its facts are stale; a runnable still holding its rank cell reads the last rank.
     fn empty(&mut self) {
-        let Proc { queue, ahead, opener_mail, queued, pass_sent_ns, rank, held, hold_waiters, parked, host_parks, dead: _, instances, waits, seq, answering, asking, starting, created, monitors, holds_made, wakes, kept: _, owed: _, end_wanted: _, quiet_asked, looked, frame } = self;
+        let Proc { queue, ahead, opener_mail, queued, pass_sent_ns, rank, held, hold_waiters, parked, host_parks, dead: _, instances, waits, seq, answering, asking, starting, created, monitors, holds_made, wakes, kept: _, owed: _, end_wanted: _, quiet_asked, looked, frame, driver } = self;
         *frame = None;
+        *driver = None;
         *quiet_asked = false;
         *looked = false;
         queue.clear();
@@ -677,7 +687,7 @@ impl Proc {
     }
 
     fn holds_nothing_more(&self) -> bool {
-        !self.created && self.monitors.is_empty() && self.parked.is_empty() && self.host_parks.is_empty()
+        !self.created && self.monitors.is_empty() && self.parked.is_empty() && self.host_parks.is_empty() && self.driver.as_ref().is_none_or(|driver| driver.is_empty())
     }
 
     /// Whether the mailbox is kept by its open store call alone.
@@ -685,8 +695,8 @@ impl Proc {
         self.call_open() && !self.working() && self.holds_nothing_more()
     }
 
-    /// Whether a turn of this process waits parked. A turn whose session ended waits only to end its store calls and is not
-    /// work of the process any more.
+    /// Whether a turn of this process waits parked. A turn whose session ended is not work of the process any
+    /// more.
     pub(super) fn waits_parked(&self) -> bool {
         self.parked.iter().any(|parked| !parked.turn.abandoned)
     }
@@ -913,7 +923,7 @@ pub(super) enum Turned {
 pub(super) struct HeldInstance {
     pub(super) trait_name: String,
     pub(super) row: String,
-    pub(super) waits_on: Option<String>,
+    pub(super) waits_on: Option<crate::kernel::store_park::StoreCall>,
 }
 
 impl OwnerPool {
@@ -922,7 +932,7 @@ impl OwnerPool {
         match process {
             ProcessId::Program => self.program_work.clone(),
             ProcessId::StoreCall(frame) => Origin::root().also(Work::Frame(Arc::clone(frame))),
-            ProcessId::Session(_) | ProcessId::Row(..) => Origin::root(),
+            ProcessId::Session(_) | ProcessId::Row(..) | ProcessId::Driver(_) => Origin::root(),
         }
     }
 
@@ -939,6 +949,7 @@ impl OwnerPool {
             ProcessId::Program => None,
             ProcessId::Session(session) => Some(self.session_scheduler(session)),
             ProcessId::StoreCall(frame) => Some(self.store_call_scheduler(frame)),
+            ProcessId::Driver(name) => Some(self.store_call_scheduler(name)),
             ProcessId::Row(owner, row) => {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 owner.hash(&mut hasher);
@@ -987,12 +998,15 @@ impl OwnerPool {
     pub(super) fn process_of(&self, to: Option<usize>, message: &OwnerMessage) -> ProcessId {
         let row = |trait_name: &str, row: &str| self.row_id(trait_name, row);
         if let OwnerMessage::Pass(pass) = message {
-            return ProcessId::store_call(pass.call.key());
+            return ProcessId::store_call(pass.key());
+        }
+        if let OwnerMessage::Driver(_) | OwnerMessage::CallEnded = message {
+            unreachable!("mail to or from a store driver names its process");
         }
         let Some(index) = to else { return ProcessId::Program };
         let on_session = index < self.sessions;
         match message {
-            OwnerMessage::Pass(_) => ProcessId::Program,
+            OwnerMessage::Pass(_) | OwnerMessage::Driver(_) | OwnerMessage::CallEnded => ProcessId::Program,
             OwnerMessage::EndSession { session, .. } => ProcessId::viewer(session),
             OwnerMessage::Tick { trait_name, rows, context, .. } => match context.session() {
                 Some(session) => ProcessId::viewer(session),
@@ -1205,7 +1219,7 @@ impl OwnerPool {
             } else {
                 let blocked = !proc.answering.is_empty();
                 if let OwnerMessage::Pass(pass) = &message {
-                    proc.frame = pass.call.hosted(self, id);
+                    proc.frame = Some(pass.frame.hosted(self, id));
                 }
                 Ok((self.put_in(proc, message, how, owed.take()), blocked))
             }
@@ -1248,10 +1262,18 @@ impl OwnerPool {
         }
     }
 
-    /// [`Self::mail`] past the bound: an end, or a delivery its instance had already taken and postponed, is never refused.
+    /// [`Self::mail`] past the bound: an end is never refused.
     pub(in crate::kernel) fn send_past_bound(self: &Arc<Self>, to: Option<usize>, message: OwnerMessage) {
         let id = self.process_of(to, &message);
         if let Ok(true) = self.deposit(&id, message, Deposit::PastBound) {
+            self.start(id);
+        }
+    }
+
+    /// A delivery its instance had postponed and now takes, ahead of all the mail that came after it.
+    pub(in crate::kernel) fn send_released(self: &Arc<Self>, to: Option<usize>, message: OwnerMessage) {
+        let id = self.process_of(to, &message);
+        if let Ok(true) = self.deposit(&id, message, Deposit::Next) {
             self.start(id);
         }
     }

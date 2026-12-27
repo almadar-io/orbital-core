@@ -269,7 +269,7 @@ mod tests {
         let mut port = own_dispatch(serde_json::json!(["program/dispatch", "Desk.Target.HIT", {}, { "emit": { "success": "DONE", "failure": "REFUSED" } }]));
         let (events, next) = go_and_wake(&mut port);
         assert_eq!(next, None);
-        assert_eq!(events, ["NOTE_SAVED"]);
+        assert_eq!(events, ["NOTE_SAVED", "NOTE_SAVED"], "the asker's own and every other connection's");
     }
 
     #[test]
