@@ -1776,6 +1776,14 @@ impl crate::kernel::Turn<'_> {
                     .collect(),
                 None => carried.to_vec(),
             };
+            // A host that holds the circuit state takes none of a request's say on where a trait stands, but for a trait a
+            // route page places in the browser, whose state is the browser's (EXEC-DIST-17).
+            let holds_state = self.kernel().settings.stateful.load(std::sync::atomic::Ordering::SeqCst);
+            let (own, traits): (Vec<TraitFrom>, Vec<TraitFrom>) =
+                traits.into_iter().partition(|carried| holds_state && !self.kernel().browser_placed(&carried.r#trait));
+            for carried in &own {
+                tracing::debug!(target: "almadar:trace:access", trait_name = carried.r#trait.as_str(), event = %request.event, reason = "host-owned-trait", "carried state not applied");
+            }
             self.seed_leg(
                 &traits,
                 request.entity_by_trait.as_ref(),

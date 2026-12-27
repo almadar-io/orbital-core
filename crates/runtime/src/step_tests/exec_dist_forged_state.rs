@@ -1,0 +1,95 @@
+// EXEC-DIST-17: the state of a trait the host owns is the host's, whatever a request says of it. The host takes a
+// carried state only for a trait a route page places in the browser.
+
+use orbital_core_base::json_value::from_json_value;
+use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_runtime::effects::response::{EventRequest, TraitFrom};
+use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
+use serde_json::{json, Value as Json};
+
+/// `Order` ships only once approved. `run` is its `dispatch`, `shared` its entity's, `placed` whether a route page
+/// places it.
+#[derive(Clone, Copy)]
+struct Shape {
+    run: Option<&'static str>,
+    shared: bool,
+    placed: bool,
+}
+
+const SERVER: Shape = Shape { run: None, shared: false, placed: true };
+const SHARED: Shape = Shape { run: None, shared: true, placed: true };
+const UNPLACED_CLIENT: Shape = Shape { run: Some("client"), shared: false, placed: false };
+const BROWSER: Shape = Shape { run: Some("client"), shared: false, placed: true };
+
+fn program(shape: Shape) -> Json {
+    let mut order = json!({ "name": "Order", "linkedEntity": "Item",
+        "emits": [{ "event": "SHIPPED" }, { "event": "QUOTED" }],
+        "stateMachine": { "states": [{ "name": "draft", "isInitial": true }, { "name": "approved" }, { "name": "shipped" }],
+            "transitions": [
+                { "from": "draft", "to": "draft", "event": "INIT", "effects": [["render-ui", "main", { "type": "button", "label": "Ship", "action": "SHIP" }]] },
+                { "from": "draft", "to": "draft", "event": "SHIP", "effects": [] },
+                { "from": "draft", "to": "draft", "event": "QUOTE", "effects": [["emit", "QUOTED", {}]] },
+                { "from": "approved", "to": "shipped", "event": "SHIP", "effects": [["emit", "SHIPPED", {}]] }
+            ] } });
+    if let Some(run) = shape.run {
+        order["dispatch"] = json!(run);
+    }
+    let pages = if shape.placed { json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Order" }] }]) } else { json!([]) };
+    json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
+        "entity": { "name": "Item", "persistence": "runtime", "shared": shape.shared, "read_policy": true,
+                    "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [order],
+        "pages": pages }] })
+}
+
+fn schema(value: Json) -> OrbitalSchema {
+    from_json_value(&value).unwrap()
+}
+
+/// A `SHIP` leg that says `Order` stands in `approved`.
+fn from_approved() -> EventRequest {
+    EventRequest {
+        event: "SHIP".into(),
+        target_trait: Some("Order".into()),
+        traits: Some(vec![TraitFrom { r#trait: "Order".into(), from: "approved".into(), event: Some("SHIP".into()) }]),
+        ..Default::default()
+    }
+}
+
+/// Whether a host that holds the circuit state shipped the order for [`from_approved`].
+fn shipped(shape: Shape) -> bool {
+    let server = EmbeddedServer::new(schema(program(shape))).unwrap();
+    server.set_stateful(true);
+    crate::support::mount_session(&server, "Main", "c1");
+    let request = EventRequest { client_id: Some("c1".into()), ..from_approved() };
+    // A trait no route page places is reached by the program alone; every other request comes through the client door.
+    let answered = if shape.placed { server.start_client("Main", request) } else { server.start("Main", request) };
+    match answered {
+        Ok(ServerProgress::Done(answer)) => {
+            assert!(answer.rejections.as_ref().is_none_or(Vec::is_empty) && answer.error.is_none(), "the request is taken: {answer:?}");
+            answer.emitted_events.iter().any(|emitted| emitted.event == "SHIPPED")
+        }
+        Ok(other) => panic!("no host ask: {other:?}"),
+        Err(refused) => panic!("the request is taken: {refused}"),
+    }
+}
+
+#[test]
+fn a_request_cannot_state_where_a_server_run_trait_stands() {
+    assert!(!shipped(SERVER), "the request moved the server's own state");
+}
+
+#[test]
+fn a_request_cannot_state_where_a_shared_entitys_trait_stands() {
+    assert!(!shipped(SHARED), "the request moved the server's own state");
+}
+
+#[test]
+fn a_request_cannot_state_where_a_client_trait_no_route_page_places_stands() {
+    assert!(!shipped(UNPLACED_CLIENT), "the request moved the server's own state");
+}
+
+#[test]
+fn control_a_browser_placed_traits_step_is_replayed_from_the_state_the_browser_names() {
+    assert!(shipped(BROWSER));
+}
