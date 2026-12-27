@@ -798,6 +798,8 @@ struct LegSeed<'a> {
     seed_row: &'a Value,
     outcomes: &'a [(String, ProcessEventResult)],
     response: EventResponse,
+    /// The host pushed the event here: no listener the host owns is told of it by this client.
+    pub(super) pushed: bool,
 }
 
 /// A trait instance's state + entity frame at a point in time: read by [`RuntimeKernel::snapshot_trait`], handed back to

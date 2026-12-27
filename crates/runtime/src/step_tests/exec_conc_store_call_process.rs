@@ -74,6 +74,9 @@ fn program() -> OrbitalSchema {
                   { "from": "idle", "to": "idle", "event": "LOOK", "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
                   { "from": "idle", "to": "idle", "event": "PEEK", "effects": [["fetch", "Card", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
                   { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["emit", "LOOKED", { "outcome": "seen" }]] },
+                  { "from": "idle", "to": "idle", "event": "TWO_READS", "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "FIRST_READ", "failure": "UNSEEN" } }]] },
+                  { "from": "idle", "to": "idle", "event": "FIRST_READ", "effects": [["fetch", "Dated", { "id": "d1", "emit": { "success": "SEEN", "failure": "DATED" } }]] },
+                  { "from": "idle", "to": "idle", "event": "DATED", "effects": [["emit", "LOOKED", { "outcome": ["str/concat", "asked at ", "@now", ", ", "@payload.error"] }]] },
                   { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["emit", "LOOKED", { "outcome": ["str/concat", "unseen: ", "@payload.error"] }]] },
                   { "from": "idle", "to": "idle", "event": "QUICK", "effects": [["fetch", "Note", { "id": "q1", "emit": { "success": "QSEEN", "failure": "QUNSEEN" } }]] },
                   { "from": "idle", "to": "idle", "event": "SLOW", "effects": [["fetch", "Slowpoke", { "id": "s1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
@@ -155,6 +158,19 @@ fn program() -> OrbitalSchema {
                       { "from": "ready", "to": "ready", "event": "KEPT",
                         "effects": [["emit", "ROW_FOUND", { "key": "@entity.asked", "row": { "id": "l1" } }]] }] } }],
           "pages": [{ "name": "Handshake", "path": "", "protocol": "boot", "traits": [{ "ref": "HandshakeDriver" }] }] },
+        { "name": "Dates",
+          "entity": { "name": "Dated", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "store": "Clocked",
+              "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Clocked",
+          "entity": { "name": "ClockedMirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "ClockedDriver", "linkedEntity": "ClockedMirror",
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                  "events": [{ "key": "ROW_READ", "name": "ROW_READ" }],
+                  "transitions": [
+                      { "from": "ready", "to": "ready", "event": "ROW_READ",
+                        "effects": [["emit", "STORE_FAILED", { "key": "@payload.key", "message": ["str/concat", "read at ", "@now"] }]] }] } }],
+          "pages": [{ "name": "Clocked", "path": "", "protocol": "boot", "traits": [{ "ref": "ClockedDriver" }] }] },
         { "name": "Quick",
           "entity": { "name": "QuickMirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
           "traits": [{ "name": "QuickDriver", "linkedEntity": "QuickMirror",
@@ -623,4 +639,20 @@ fn a_driver_goes_on_after_its_host_work_while_the_programs_mount_is_pending() {
 #[test]
 fn control_a_driver_goes_on_after_its_host_work_once_the_mount_is_done() {
     assert_eq!(handshake_while_awaiting(&[]), Ok(Some("seen".to_string())));
+}
+
+/// EXEC-STORE-4, EXEC-SEED-1: a driver's work for an ask is a run of the store's own process, so it reads the clock when it
+/// starts. The asker's one instant is the asker's: a driver that timed its waits by it would give up on a store it had
+/// only just asked, once the request before it had waited long enough.
+#[test]
+fn a_driver_reads_the_clock_as_it_is_when_it_is_asked() {
+    let at = Arc::new(std::sync::atomic::AtomicU32::new(1_000));
+    let read = Arc::clone(&at);
+    let clock: orbital_core_runtime::config::DispatchClock = Arc::new(move || f64::from(read.load(std::sync::atomic::Ordering::SeqCst)));
+    let served = served_as(orbital_core_runtime::config::KernelConfig { clock: Some(clock), ..Default::default() });
+    let asker = desk_on_a_thread(&served, "tab-a", "TWO_READS");
+    let first = deferred_for(&served, &frame(0));
+    at.store(9_000, std::sync::atomic::Ordering::SeqCst);
+    complete_on_a_thread(&served, first).join().unwrap();
+    assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some(format!("asked at 1970-01-01T00:00:01.000Z, read at {PROOF_AT}"))));
 }

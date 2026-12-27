@@ -5111,3 +5111,84 @@ mod settled_2;
 mod settled_3;
 mod settled_4;
 mod settled_5;
+
+/// A page whose `Header` runs in the browser and only passes `OPENED` on, no arm of its own, and whose server-run `Panel`
+/// hears it as `SHOW`; `Note`, a browser trait, hears it too.
+fn passing_on_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Header", "linkedEntity": "Item", "dispatch": "client",
+                "emits": [{ "event": "OPENED", "scope": "external", "payloadSchema": [{ "name": "channel", "type": "string" }] }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] }
+            }, {
+                "name": "Panel", "linkedEntity": "Item",
+                "listens": [{ "event": "OPENED", "triggers": "SHOW", "source": { "kind": "trait", "trait": "Header" } }],
+                "stateMachine": {
+                    "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }],
+                    "transitions": [{ "from": "closed", "to": "open", "event": "SHOW", "effects": [["call-service", "svc", "read", {}]] }]
+                }
+            }, {
+                "name": "Note", "linkedEntity": "Item", "dispatch": "client",
+                "listens": [{ "event": "OPENED", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Header" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "told" }], "transitions": [{ "from": "idle", "to": "told", "event": "HEARD" }] }
+            }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Header" }, { "ref": "Panel" }, { "ref": "Note" }] }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// What `press` on that page posts for `Panel`, each as its event and payload, and the state `Note` ends in.
+fn posted_to_the_panel(press: ClientIn) -> (Vec<(String, serde_json::Value)>, String) {
+    posted_in(passing_on_schema(), press)
+}
+
+fn posted_in(program: OrbitalSchema, press: ClientIn) -> (Vec<(String, serde_json::Value)>, String) {
+    let port = ClientPort::new(program, "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    taken(&port);
+    port.post(press);
+    port.run(0);
+    let posted = taken(&port)
+        .into_iter()
+        .filter_map(|out| if let ClientOut::Post { leg, .. } = out { Some(leg) } else { None })
+        .filter(|leg| leg.target_trait.as_deref() == Some("Panel"))
+        .map(|leg| (leg.event.clone(), serde_json::json!({ "channel": serde_json::to_value(&leg.payload).unwrap()["channel"] })))
+        .collect();
+    (posted, port.kernel().snapshot_trait("Note", None).state)
+}
+
+fn opened() -> Value {
+    from_json_value(&serde_json::json!({ "channel": "c1" })).unwrap()
+}
+
+/// EXEC-DIST-8: a press whose trait only passes the event on reaches a listener the server runs, as one a step emitted does.
+#[test]
+fn a_press_its_trait_only_passes_on_reaches_a_server_run_listener() {
+    let press = ClientIn::Dispatch { trait_name: "Header".into(), entity_id: None, event: "OPENED".into(), payload: Some(opened()) };
+    assert_eq!(posted_to_the_panel(press), (vec![("SHOW".to_string(), serde_json::json!({ "channel": "c1" }))], "told".to_string()));
+}
+
+#[test]
+fn an_event_raised_on_the_page_reaches_a_server_run_listener() {
+    let source = BusEventSource { r#trait: Some("Header".into()), ..Default::default() };
+    let press = ClientIn::Emit { event: "OPENED".into(), payload: Some(opened()), source: Some(source) };
+    assert_eq!(posted_to_the_panel(press), (vec![("SHOW".to_string(), serde_json::json!({ "channel": "c1" }))], "told".to_string()));
+}
+
+/// Control: a press whose own arm a guard refuses is no event of its trait: nobody is told.
+#[test]
+fn control_a_press_its_traits_guard_refuses_reaches_no_server_run_listener() {
+    let mut program = serde_json::to_value(passing_on_schema()).unwrap();
+    program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap().push(serde_json::json!({
+        "from": "idle", "to": "idle", "event": "OPENED", "guard": ["=", "@payload.channel", "another"]
+    }));
+    let press = || ClientIn::Dispatch { trait_name: "Header".into(), entity_id: None, event: "OPENED".into(), payload: Some(opened()) };
+    assert_eq!(posted_in(from_json_value(&program).unwrap(), press()).0, []);
+    program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][1]["guard"] = serde_json::json!(["=", "@payload.channel", "c1"]);
+    assert_eq!(posted_in(from_json_value(&program).unwrap(), press()).0.len(), 1, "one its arm takes is handed on once");
+}

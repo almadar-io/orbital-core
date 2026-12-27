@@ -540,6 +540,36 @@ impl crate::kernel::Turn<'_> {
         })
     }
 
+    /// Whether a posted message a browser-run emitter sent steps `trait_name`: the `when` of the listen that heard it, which
+    /// the browser leaves to the owner of the listener's state (EXEC-QUEUE-3, EXEC-DIST-17). A listener the browser runs was
+    /// judged there; a request no listen names is no delivery.
+    fn posted_listen_admits(&self, trait_name: &str, row: &str, event: &str, delivery: &Value, view: &crate::kernel::DispatchView) -> Result<bool, Fault> {
+        if self.kernel().effect_executor.environment().is_client() || self.kernel().browser_placed(trait_name) {
+            return Ok(true);
+        }
+        let Some(record) = DeliveryRecord::from_value(delivery) else { return Ok(true) };
+        let Some(emitter) = record.source.r#trait.as_deref() else { return Ok(true) };
+        if self.kernel().trait_dispatch_mode(emitter) != Some(DispatchMode::HybridClientOnly) {
+            return Ok(true);
+        }
+        let mut heard = self.kernel().program().listeners.matching(&record.event, &record.source);
+        heard.retain(|l| l.trait_name == trait_name && l.triggers == event);
+        if heard.iter().any(|l| l.guard.is_none()) || heard.is_empty() {
+            return Ok(true);
+        }
+        let viewer = self.arm_user_value(None, None)?;
+        let Some(from) = self.current_state_of(trait_name, Some(row)) else { return Ok(false) };
+        let sent = record.payload.unwrap_or(Value::Null);
+        let _steps = self.enter_unit_steps(trait_name, event, row);
+        for guard in heard.iter().filter_map(|l| l.guard.as_deref()) {
+            let at = crate::kernel::ListenGuard { guard, trait_name, row, source_payload: &sent, from: &from, now: self.stamp_now(), user: &viewer, view };
+            if self.listen_guard_passes(at)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn step_seed(
         &self,
         seed: &mut SeedRun,
@@ -640,6 +670,11 @@ impl crate::kernel::Turn<'_> {
                     }
                     let remembered = keyed_rows::memory_scope(scope, eid, self.kernel().is_keyed_row(scope, eid));
                     let view = memory.view(&remembered, seed_delivery);
+                    if *idx == 0 && tick.is_none() && contained.is_none() && !self.posted_listen_admits(scope, eid, event_name, seed_delivery, &view)? {
+                        debug!(trait_name = %scope, event = %event_name, "request:listen-guard-blocked");
+                        *idx = seed_scopes.len();
+                        return Ok(Flow::More);
+                    }
                     self.note_step(scope, memory.delivered(), own.iter().chain(fanned.iter()));
                     if contained.is_some_and(|step| step.guards_only) {
                         *self.scratch().guards_only.write() = true;

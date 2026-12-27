@@ -24,6 +24,8 @@ pub(crate) struct ClientDispatchBegun {
     client_id: Option<String>,
     mode: DispatchMode,
     seed_row: Value,
+    /// The host pushed this event here: it is not raised on this page, and the host's listeners are the host's to tell.
+    pushed: bool,
 }
 
 impl crate::kernel::Turn<'_> {
@@ -677,7 +679,20 @@ impl crate::kernel::Turn<'_> {
         payload: Value,
         client_id: Option<&str>,
     ) -> Result<ClientDispatch, KernelError> {
-        self.contain_dispatch(move || self.dispatch_with_server_leg_uncontained(orbital, trait_name, entity_id, event, payload, client_id))
+        self.contain_dispatch(move || self.dispatch_with_server_leg_uncontained(orbital, trait_name, entity_id, event, payload, client_id, false))
+    }
+
+    /// [`Self::dispatch_with_server_leg`] of an event the host pushed to this client.
+    pub(crate) fn dispatch_pushed_with_server_leg(
+        &self,
+        orbital: &str,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event: &str,
+        payload: Value,
+        client_id: Option<&str>,
+    ) -> Result<ClientDispatch, KernelError> {
+        self.contain_dispatch(move || self.dispatch_with_server_leg_uncontained(orbital, trait_name, entity_id, event, payload, client_id, true))
     }
 
     fn dispatch_with_server_leg_uncontained(
@@ -688,6 +703,7 @@ impl crate::kernel::Turn<'_> {
         event: &str,
         payload: Value,
         client_id: Option<&str>,
+        pushed: bool,
     ) -> Result<ClientDispatch, KernelError> {
         let (orbital, trait_name, event) = (orbital.to_string(), trait_name.to_string(), event.to_string());
         let (entity_id, client_id) = (entity_id.map(str::to_string), client_id.map(str::to_string));
@@ -700,6 +716,7 @@ impl crate::kernel::Turn<'_> {
             ClientCascade::Native => self.run_client_dispatch(&begun)?,
         };
         let mut begun = begun;
+        begun.pushed = pushed;
         let (trait_name, event) = (std::mem::take(&mut begun.trait_name), std::mem::take(&mut begun.event));
         self.host_entry()?.value_event(trait_name, event, move |kernel, trait_name, event| {
             (begun.trait_name, begun.event) = (trait_name, event);
@@ -760,6 +777,7 @@ impl crate::kernel::Turn<'_> {
             client_id: client_id.map(str::to_string),
             mode,
             seed_row,
+            pushed: false,
         })
     }
 
@@ -783,6 +801,7 @@ impl crate::kernel::Turn<'_> {
             seed_row: &begun.seed_row,
             outcomes,
             response,
+            pushed: begun.pushed,
         });
         dispatched
     }
@@ -817,6 +836,7 @@ impl crate::kernel::Turn<'_> {
             seed_row: &Value::Null,
             outcomes,
             response,
+            pushed: false,
         })
     }
 
@@ -847,6 +867,7 @@ impl crate::kernel::Turn<'_> {
             seed_row,
             outcomes,
             response,
+            pushed,
         } = seed;
         let (_, delegating_traits) = self.kernel().drain_server_leg_collector();
         let mut response = response;
@@ -886,7 +907,16 @@ impl crate::kernel::Turn<'_> {
         // The steps posted to the server: its replay delivers what they emitted, so no leg of ours does (EXEC-DIST-2).
         let mut replayed: HashSet<usize> = HashSet::new();
         if client {
-            let seed_owes = tick.is_none() && (!hybrid || delegating_traits.contains(trait_name) || outcomes.iter().any(|(t, r)| t == trait_name && self.kernel().step_owes_host(t, r)));
+            // EXEC-DIST-8: the event itself reaches its listeners, whether or not its trait has an arm for it. One its trait's
+            // guard refused is not handed on, and one its arm raises again is handed on as that emit.
+            let handed_on = outcomes.iter().find(|(t, _)| t == trait_name).is_none_or(|(_, r)| match r.executed {
+                true => !r.effect_results.iter().any(|ran| matches!(&ran.effect, Effect::Emit { event: again, .. } if again == event) && !ran.is_failed()),
+                false => r.guards.is_empty(),
+            });
+            let raised = (tick.is_none() && hybrid && !pushed && handed_on && !orbital_core_base::events::is_bus_excluded_event(event))
+                .then(|| self.kernel().emit_source_on(trait_name, raw_entity_id.unwrap_or(RUNTIME_SINGLETON)));
+            let raised_off_client = raised.as_ref().is_some_and(|source| self.kernel().heard_off_client(event, source));
+            let seed_owes = tick.is_none() && (!hybrid || raised_off_client || delegating_traits.contains(trait_name) || outcomes.iter().any(|(t, r)| t == trait_name && self.kernel().step_owes_host(t, r)));
             if seed_owes {
                 let replayed_from = if seed_row.is_null() && self.kernel().reads_shared_frame(trait_name) {
                     outcomes
@@ -944,6 +974,18 @@ impl crate::kernel::Turn<'_> {
                     delivery: delivery.map(|delivery| delivery.compacted(payload.as_ref())),
                     ..Default::default()
                 });
+            }
+            // The event's own listeners go before those of each emit (EXEC-QUEUE-2). A posted seed is the host's to hand on.
+            if let Some(source) = raised.filter(|_| !(seed_owes && replays(trait_name))) {
+                let mut unheard = Vec::new();
+                self.unheard_of(trait_name, (event, &payload), &source, outcomes, &mut unheard);
+                for unheard in unheard {
+                    let mut leg = self.unheard_leg(trait_name, unheard, raw_entity_id, client_id);
+                    let mapped = leg.payload.take().unwrap_or(Value::Null);
+                    leg.payload = with_awaiting(&leg.event, mapped);
+                    owner_legs += 1;
+                    server_legs.push(leg);
+                }
             }
             for (_, (t, r)) in outcomes.iter().enumerate().filter(|(at, _)| !replayed.contains(at)) {
                 for unheard in self.unheard_deliveries(t, r, outcomes) {
@@ -1061,29 +1103,42 @@ impl crate::kernel::Turn<'_> {
             let Effect::Emit { event, payload } = &effect.effect else {
                 continue;
             };
-            let of_this_emit = unheard.len();
-            for listener in self.kernel().local_only(self.kernel().program().listeners.matching(event, &source)) {
-                let stepped = outcomes.iter().any(|(name, ran)| {
-                    *name == listener.trait_name
-                        && ran.executed
-                        && ran.event.as_deref() == Some(listener.triggers.as_str())
-                        && delivery_emitter(ran).as_deref() == Some(trait_name)
-                });
-                // Several listens of one input are one leg: the host delivers it by each of them. A second emit is a second message.
-                let repeated = unheard[of_this_emit..].iter().any(|seen| {
-                    seen.listener.trait_name == listener.trait_name && seen.listener.triggers == listener.triggers
-                });
-                if self.kernel().host_owns(&listener.trait_name) && !stepped && !repeated {
-                    unheard.push(UnheardDelivery {
-                        listener,
-                        event: event.clone(),
-                        payload: payload.clone(),
-                        source: source.clone(),
-                    });
-                }
-            }
+            self.unheard_of(trait_name, (event, payload), &source, outcomes, &mut unheard);
         }
         unheard
+    }
+
+    /// The deliveries of one event of `trait_name`, `(event, payload)` from `source`, to the listeners the host owns and
+    /// the browser did not step.
+    fn unheard_of(
+        &self,
+        trait_name: &str,
+        (event, payload): (&str, &Value),
+        source: &BusEventSource,
+        outcomes: &[(String, ProcessEventResult)],
+        unheard: &mut Vec<UnheardDelivery>,
+    ) {
+        let of_this_emit = unheard.len();
+        for listener in self.kernel().local_only(self.kernel().program().listeners.matching(event, source)) {
+            let stepped = outcomes.iter().any(|(name, ran)| {
+                *name == listener.trait_name
+                    && ran.executed
+                    && ran.event.as_deref() == Some(listener.triggers.as_str())
+                    && delivery_emitter(ran).as_deref() == Some(trait_name)
+            });
+            // Several listens of one input are one leg: the host delivers it by each of them. A second emit is a second message.
+            let repeated = unheard[of_this_emit..].iter().any(|seen| {
+                seen.listener.trait_name == listener.trait_name && seen.listener.triggers == listener.triggers
+            });
+            if self.kernel().host_owns(&listener.trait_name) && !stepped && !repeated {
+                unheard.push(UnheardDelivery {
+                    listener,
+                    event: event.to_string(),
+                    payload: payload.clone(),
+                    source: source.clone(),
+                });
+            }
+        }
     }
 
     /// The leg that hands `unheard`, emitted by `emitter`, to the host: its mapped payload, and the browser's copy of
