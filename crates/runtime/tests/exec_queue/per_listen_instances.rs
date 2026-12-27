@@ -1626,7 +1626,7 @@ fn run_against_a_pausing_host(init: bool) -> Result<Vec<(String, Json)>, String>
     let k = RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        crate::support::config(),
+        crate::support::threads_config(),
     );
     k.register_schema(serde_json::from_value(host_keyed_program(init)).unwrap()).unwrap();
     let host_rows = InMemoryEntityCache::new();

@@ -1505,7 +1505,7 @@ mod run_identity_tests {
                 "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] }] }))
             .unwrap();
             let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-            let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
+            let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::threads_config());
             kernel.register_schema(schema).unwrap();
             let handles = Arc::new(crate::os_host::OsHandles::default());
             let native = Arc::new(crate::native_host::NativeHost::new(
@@ -1839,7 +1839,7 @@ mod run_identity_tests {
         fn delete(&self, _: &str, _: &str) -> Result<(), String> {
             Err("store down".to_string())
         }
-        fn clear(&self) {}
+        fn clear(&self) -> Result<(), String> { Ok(()) }
         fn count(&self) -> Result<usize, String> {
             Err("store down".to_string())
         }
@@ -1932,7 +1932,7 @@ mod run_identity_tests {
         fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
             self.inner.delete(entity_type, id)
         }
-        fn clear(&self) {
+        fn clear(&self) -> Result<(), String> {
             self.inner.clear()
         }
         fn count(&self) -> Result<usize, String> {
@@ -2789,7 +2789,7 @@ mod refusal_log_tests {
         fn delete(&self, _: &str, _: &str) -> Result<(), String> {
             Err("store down".to_string())
         }
-        fn clear(&self) {}
+        fn clear(&self) -> Result<(), String> { Ok(()) }
         fn count(&self) -> Result<usize, String> {
             Err("store down".to_string())
         }

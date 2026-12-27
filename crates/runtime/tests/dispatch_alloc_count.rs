@@ -233,17 +233,17 @@ fn outcome_shape(outcomes: &[(String, orbital_core_runtime::process_result::Proc
 /// One workload's second dispatch through the public door, measured on a kernel that answers its own asks and on a
 /// hosted one, each fresh and warmed by a first dispatch; prints both and asserts only that they did the same. Answers
 /// the asks the hosted dispatch made.
-fn engine_pair(workload: &str, kernel: impl Fn() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>), trait_name: &str, event: &str, body: serde_json::Value) -> usize {
+fn engine_pair(workload: &str, kernel: impl Fn(orbital_core_runtime::config::HostScheduler) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>), trait_name: &str, event: &str, body: serde_json::Value) -> usize {
     use orbital_core_runtime::resumable::{BlockingHost, IoRequest};
     let payload = || from_json_value::<Value>(&body).unwrap();
-    let (straight_kernel, _) = kernel();
+    let (straight_kernel, _) = kernel(crate::support::SCHEDULER);
     let turn = straight_kernel.program_turn();
     support::door::run(&turn, trait_name, None, event, payload()).unwrap();
     let p = payload();
     let turn = straight_kernel.program_turn();
     let (allocs, bytes, straight) = count_bytes(|| support::door::run(&turn, trait_name, None, event, p).unwrap());
     println!("ENGINE_PAIR_OWN_ANSWERS {workload} allocs={allocs} bytes={bytes}");
-    let (resumable_kernel, store) = kernel();
+    let (resumable_kernel, store) = kernel(crate::support::THREADS);
     let asks = Arc::new(AtomicUsize::new(0));
     let asked = Arc::clone(&asks);
     let _sink = support::hosted(&resumable_kernel, support::answers(move |_, request: &IoRequest| {
@@ -264,9 +264,9 @@ fn engine_pair(workload: &str, kernel: impl Fn() -> (Arc<RuntimeKernel>, Arc<dyn
 }
 
 /// The fetch workload of [`fetch_dispatch_allocation_count_is_pinned`]: `PINNED_FETCH`'s kernel, seeded alike.
-fn fetch_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
+fn fetch_kernel(scheduler: orbital_core_runtime::config::HostScheduler) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, crate::support::config());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, orbital_core_runtime::config::KernelConfig::new(scheduler));
     k.register_schema(fetch_schema()).unwrap();
     for i in 0..50 {
         let row = from_json_value::<Value>(&json!({
@@ -300,7 +300,7 @@ const STRAIGHT_THROUGH_FETCH_BYTES: usize = 25_022;
 #[test]
 fn the_resumable_engine_costs_no_more_than_straight_through_did() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let (kernel, _store) = fetch_kernel();
+    let (kernel, _store) = fetch_kernel(crate::support::SCHEDULER);
     let turn = kernel.program_turn();
     support::door::run(&turn, "Tickets", None, "LIST", Value::Null).unwrap();
     let turn = kernel.program_turn();
@@ -312,9 +312,9 @@ fn the_resumable_engine_costs_no_more_than_straight_through_did() {
 
 /// The cascade workload of [`a_long_cascade_retains_linear_memory_per_step`] (a self-emitting counter), its rows in the
 /// kernel's own memory so it makes no ask.
-fn cascade_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
+fn cascade_kernel(scheduler: orbital_core_runtime::config::HostScheduler) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let cache = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone(), { let mut c = KernelConfig::new(crate::support::SCHEDULER); c.runtime_rows_in_kernel = true; c });
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone(), { let mut c = KernelConfig::new(scheduler); c.runtime_rows_in_kernel = true; c });
     k.register_schema(counter_schema()).unwrap();
     (k, cache)
 }
@@ -424,7 +424,7 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
         let k = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(HostAnswered) as Arc<dyn EntitySource>,
-            crate::support::config(),
+            crate::support::threads_config(),
         );
         k.register_schema(replay_schema()).unwrap();
         let listed = Mutex::new(Some(rows_answer(REPLAY_ROWS)));

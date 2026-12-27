@@ -2573,8 +2573,8 @@ mod session_end_tests {
             self.seen.lock().unwrap().push(ended);
             self.inner.delete(entity_type, id)
         }
-        fn clear(&self) {
-            self.inner.clear();
+        fn clear(&self) -> Result<(), String> {
+            self.inner.clear()
         }
         fn count(&self) -> Result<usize, String> {
             self.inner.count()
@@ -2633,8 +2633,8 @@ mod session_end_tests {
             assert!(self.panicked.swap(true, std::sync::atomic::Ordering::SeqCst), "the first delete panics");
             self.inner.delete(entity_type, id)
         }
-        fn clear(&self) {
-            self.inner.clear();
+        fn clear(&self) -> Result<(), String> {
+            self.inner.clear()
         }
         fn count(&self) -> Result<usize, String> {
             self.inner.count()

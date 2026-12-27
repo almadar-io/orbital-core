@@ -19,6 +19,26 @@ pub mod served;
 /// The scheduler every runtime test states: the calling thread, which the test drives.
 pub const SCHEDULER: HostScheduler = HostScheduler::CallingThread;
 
+/// A test kernel whose turns run on the scheduler threads.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub const THREADS: HostScheduler = HostScheduler::Threads;
+
+/// A test kernel's config on [`THREADS`].
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub fn threads_config() -> KernelConfig {
+    KernelConfig::new(THREADS)
+}
+
+/// A test kernel's config on the calling thread or on the scheduler threads.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub fn config_on(calling_thread: bool) -> KernelConfig {
+    if calling_thread {
+        config()
+    } else {
+        threads_config()
+    }
+}
+
 /// A test kernel's config on [`SCHEDULER`].
 pub fn config() -> KernelConfig {
     KernelConfig::new(SCHEDULER)

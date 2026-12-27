@@ -23,7 +23,7 @@ pub fn form_outcomes(
     let evaluator = Evaluator::new();
     let entity = entity_of(values);
     let ctx = context_of(entity.clone());
-    let mut outcomes = FormOutcomesWire::default();
+    let mut outcomes = FormOutcomesWire { data: submit_data(rules, values), ..FormOutcomesWire::default() };
 
     if let Some(changed) = &values.changed {
         for calculation in &rules.hidden_calculations {
@@ -111,6 +111,20 @@ pub fn form_outcomes(
     }
 
     Ok(outcomes)
+}
+
+/// Declared defaults, under the bound row, under the values held now. A held `null` is an emptied field.
+fn submit_data(rules: &FormRulesWire, values: &FormValuesWire) -> ValueMap {
+    let mut data = ValueMap::default();
+    for field in &rules.fields {
+        if let Some(value) = &field.default_value {
+            data.insert(field.name.clone().into(), value.clone());
+        }
+    }
+    for (key, value) in values.initial_values.iter().chain(values.form_values.iter()) {
+        data.insert(key.clone(), value.clone());
+    }
+    data
 }
 
 /// `@entity`: the form's bags, with the host's entity fields spread over them.
@@ -243,6 +257,35 @@ mod tests {
 
     fn outcomes(rules: Json, values: Json) -> Json {
         serde_json::to_value(run(rules, values).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_submit_carries_defaults_under_the_bound_row_under_the_held_values() {
+        let rules = json!({ "fields": [
+            { "name": "status", "defaultValue": "todo" },
+            { "name": "owner", "defaultValue": null },
+            { "name": "title", "defaultValue": "untitled" },
+            { "name": "note" },
+        ] });
+        let answered = outcomes(
+            rules,
+            json!({ "initialValues": { "id": "7", "title": "Old", "kept": "k" }, "formValues": { "title": "New" } }),
+        );
+        assert_eq!(answered["data"], json!({ "status": "todo", "owner": null, "id": "7", "title": "New", "kept": "k" }));
+    }
+
+    #[test]
+    fn an_emptied_field_is_submitted_empty_over_the_row_and_the_default() {
+        let answered = outcomes(
+            json!({ "fields": [{ "name": "qty", "defaultValue": 3 }] }),
+            json!({ "initialValues": { "qty": 5 }, "formValues": { "qty": null } }),
+        );
+        assert_eq!(answered["data"], json!({ "qty": null }));
+    }
+
+    #[test]
+    fn control_a_form_with_no_fields_or_values_submits_nothing() {
+        assert_eq!(outcomes(json!({}), json!({}))["data"], json!({}));
     }
 
     fn kind_is_car() -> Json {

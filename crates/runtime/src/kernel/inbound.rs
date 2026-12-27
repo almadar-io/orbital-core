@@ -319,6 +319,28 @@ pub fn post_inbound(kernel: Arc<RuntimeKernel>, turn: crate::kernel::Turn<'_>, d
     deliver_posted(kernel, turn, delivery, post, None, None, done)
 }
 
+/// Deliver `delivery`, which names no tab, for a host that serves one caller at a time and waits on its own thread
+/// (EXEC-INBOUND-1): the delivering dispatch's answer, else the first a later dispatch emits while this kernel owes
+/// work, up to `timeout`. The kernel keeps its clock while it waits.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub fn deliver_inbound_waiting(kernel: &Arc<RuntimeKernel>, delivery: InboundDelivery, timeout: Option<std::time::Duration>) -> InboundAnswer {
+    let InboundDelivery { route, headers, body, credential, session } = delivery;
+    let wait = kernel.await_inbound(&route);
+    let start = inbound_start(Arc::clone(kernel), route.clone(), headers, body, credential, session);
+    let dispatch = super::viewer_dispatch::ViewerDispatch::new(None, Some(wait.lineage()), start);
+    let reply = kernel.program_turn().post_dispatch(dispatch, super::viewer_dispatch::PostTo::Viewer);
+    let landed = kernel.told_to_host(|told| reply.when_ready(told));
+    let outcomes = match landed.map_err(DispatchError::from).and_then(|landed| landed) {
+        Ok(outcomes) => outcomes,
+        Err(error) => return inbound_dispatch_failed(&error),
+    };
+    if RuntimeKernel::inbound_answered(&route, &outcomes) {
+        return RuntimeKernel::inbound_answer(&route, &outcomes);
+    }
+    kernel.keep_clock();
+    wait.answer_once_nothing_is_owed(&outcomes, kernel, timeout)
+}
+
 /// [`post_inbound`]; `sent` names the step that sends it, `ran` sees what the delivering dispatch ran before `done`.
 #[cfg(feature = "std")]
 fn deliver_posted(

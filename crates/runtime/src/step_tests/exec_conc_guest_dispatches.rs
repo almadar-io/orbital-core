@@ -51,7 +51,7 @@ fn guest_program() -> OrbitalSchema {
 /// `program` on a kernel whose host runs its owners.
 fn served(program: OrbitalSchema) -> (Arc<RuntimeKernel>, Arc<KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::threads_config());
     kernel.register_schema(program).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -1790,16 +1790,17 @@ impl GuestHost for RunningHost {
             Err(_) => done(Err("the step was not sent".to_string())),
         }
     }
-    fn begin_plain(&self, _: &[String], _: &str, _: Value, _: Option<&str>, _: Option<orbital_core_runtime::kernel::OpId>) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
+    fn begin_plain(&self, _: &[String], _: &str, _: Value, row: &str, _: Option<orbital_core_runtime::kernel::OpId>) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
+        assert_eq!(row, orbital_core_runtime::process_result::RUNTIME_SINGLETON, "the kernel names the row of an address with none");
         self.legs.lock().unwrap().insert("leg-0".to_string(), Default::default());
         Ok(from_json_value(&json!({ "leg": "leg-0" })).unwrap())
     }
     fn in_leg(&self, _: &str, run: Box<dyn FnOnce() -> Result<(), String> + '_>) -> Result<(), String> {
         run()
     }
-    fn finish_plain(&self, leg: &str) -> Result<(DispatchOutcomes, String, String), String> {
+    fn finish_plain(&self, leg: &str) -> Result<(DispatchOutcomes, Vec<String>, String), String> {
         let outcomes = self.legs.lock().unwrap().remove(leg).ok_or("no such leg")?;
-        Ok((outcomes, "Writer".to_string(), "WRITE".to_string()))
+        Ok((outcomes, vec!["Writer".to_string()], "WRITE".to_string()))
     }
     fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
         Ok(Default::default())
@@ -2152,7 +2153,7 @@ fn a_plain_leg_is_finished_only_by_the_asker_that_began_it() {
 fn a_plain_leg_the_kernel_never_began_is_refused_and_not_consumed() {
     let (opener, _handles, host) = telling_opener_with(None, None, true, false);
     let host = host.expect("a hosted guest");
-    host.begin_plain(&[], "WRITE", Value::Null, None, None).expect("the host opens a leg");
+    host.begin_plain(&[], "WRITE", Value::Null, orbital_core_runtime::process_result::RUNTIME_SINGLETON, None).expect("the host opens a leg");
     let answered = finished_by(&opener, "ana");
     assert!(answered["refused"].to_string().contains("no open plain leg"), "{answered}");
     assert!(host.legs.lock().unwrap().contains_key("leg-0"), "the host's leg was consumed");

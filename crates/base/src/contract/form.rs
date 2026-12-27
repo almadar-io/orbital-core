@@ -27,6 +27,25 @@ pub struct FormRulesWire {
     /// Plain conditions: each is met exactly when it is truthy, a literal `false` included.
     #[cfg_attr(feature = "ts-export", ts(optional = nullable, type = "{ [key in string]: JsonValue }"))]
     pub conditions: BTreeMap<String, SExpression>,
+    /// The declared fields, a section's included: what a submit carries beside the values held.
+    #[cfg_attr(feature = "ts-export", ts(optional = nullable))]
+    pub fields: Vec<FormFieldRuleWire>,
+}
+
+/// The part of a declared field a submit reads.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS), ts(optional_fields))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormFieldRuleWire {
+    pub name: String,
+    /// A declared `null` is a default; only an absent key is none.
+    #[serde(default, deserialize_with = "declared", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional, type = "JsonValue"))]
+    pub default_value: Option<Value>,
+}
+
+fn declared<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 /// The part of a form section a rule reads; its other keys are ignored.
@@ -83,6 +102,9 @@ pub struct FormValuesWire {
     pub relations_loading: BTreeMap<String, bool>,
     /// The field this change wrote; absent for a paint.
     pub changed: Option<String>,
+    /// The row the form was bound to, keys it shows no field for included.
+    #[cfg_attr(feature = "ts-export", ts(optional = nullable, type = "JsonObject"))]
+    pub initial_values: ValueMap,
 }
 
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS), ts(optional_fields))]
@@ -109,6 +131,9 @@ pub struct FormOutcomesWire {
     pub violations: Vec<FormViolationOutcomeWire>,
     /// Keys of `conditions` that are not met, sorted.
     pub unmet: Vec<String>,
+    /// What a submit of these values carries.
+    #[cfg_attr(feature = "ts-export", ts(type = "JsonObject"))]
+    pub data: ValueMap,
 }
 
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]

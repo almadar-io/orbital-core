@@ -104,6 +104,55 @@ fn admit(held: &Confirmed, delta: &FrameDelta) -> Admit {
     }
 }
 
+/// The version of one session's record a painter of this kernel's frames holds.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Painted {
+    #[serde(default)]
+    pub session: Option<String>,
+    pub version: u64,
+    #[serde(default)]
+    pub epoch: Option<FrameEpoch>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaintAdmission {
+    Applied,
+    Stale,
+    /// The delta starts past what is painted: the painter asks for `framesSince` its version.
+    Gap,
+}
+
+impl PaintAdmission {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Stale => "stale",
+            Self::Gap => "gap",
+        }
+    }
+}
+
+/// What a painter at `painted` does with `delta` of its own kernel's frames (EXEC-DIST-7): [`fold`]'s range rule, except
+/// that a painter holds nothing behind a gap, takes another session only as a snapshot, and never takes a snapshot
+/// older than what it painted. Only the first op of `delta` is read.
+pub fn paint_admits(painted: &Painted, delta: &FrameDelta) -> PaintAdmission {
+    let Some(session) = delta.session.as_deref() else { return PaintAdmission::Applied };
+    if painted.session.as_deref().is_some_and(|held| held != session) {
+        return if delta.is_snapshot() { PaintAdmission::Applied } else { PaintAdmission::Gap };
+    }
+    // Versions of two incarnations never compare: only a snapshot of the painted one is stale by its version.
+    let same_epoch = delta.epoch.as_deref().copied().zip(painted.epoch).is_none_or(|(theirs, held)| theirs == held);
+    if painted.session.is_some() && same_epoch && delta.is_snapshot() && delta.to < painted.version {
+        return PaintAdmission::Stale;
+    }
+    match admit(&Confirmed { version: painted.version, epoch: painted.epoch, ..Confirmed::default() }, delta) {
+        Admit::Apply => PaintAdmission::Applied,
+        Admit::Skip => PaintAdmission::Stale,
+        Admit::Hold | Admit::Foreign => PaintAdmission::Gap,
+    }
+}
+
 impl Folded {
     fn receive(&mut self, delta: &FrameDelta, owners: &Owners<'_>) {
         if delta.session.is_none() {

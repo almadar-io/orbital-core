@@ -36,3 +36,40 @@ mod exec_store;
 mod exec_tick;
 #[path = "../host_effects.rs"]
 mod host_effects;
+
+#[test]
+fn the_kernel_answers_what_a_painter_does_with_each_frame_delta() {
+    use orbital_core_runtime::effects::{FrameDelta, FrameOp};
+    use orbital_core_runtime::kernel::client_fold::{paint_admits, PaintAdmission, Painted};
+    let delta = |session: &str, from, to, snapshot: bool| FrameDelta {
+        session: Some(session.to_string()),
+        from,
+        to,
+        ops: if snapshot { vec![FrameOp::Clear] } else { vec![FrameOp::Del { frame: "F".into() }] },
+        ..Default::default()
+    };
+    let at = |version| Painted { session: Some("$program".to_string()), version, epoch: None };
+    for (painted, delta, answer) in [
+        (Painted::default(), delta("$program", 0, 1, false), PaintAdmission::Applied),
+        (at(2), delta("$program", 1, 2, false), PaintAdmission::Stale),
+        (at(2), delta("$program", 0, 1, true), PaintAdmission::Stale),
+        (at(2), delta("$program", 1, 3, false), PaintAdmission::Applied),
+        (at(1), delta("$program", 3, 4, false), PaintAdmission::Gap),
+        (at(1), delta("$program", 0, 4, true), PaintAdmission::Applied),
+        (at(5), delta("other", 5, 6, false), PaintAdmission::Gap),
+        (at(5), delta("other", 0, 1, true), PaintAdmission::Applied),
+    ] {
+        assert_eq!(paint_admits(&painted, &delta), answer, "{painted:?} {delta:?}");
+    }
+    let epoch = |life| orbital_core_runtime::effects::frame_delta::FrameEpoch { boot: 1, life };
+    let painted = Painted { epoch: Some(epoch(1)), ..at(5) };
+    for (life, snapshot, answer) in [
+        (2, true, PaintAdmission::Applied),
+        (2, false, PaintAdmission::Gap),
+        (0, true, PaintAdmission::Stale),
+        (1, true, PaintAdmission::Stale),
+    ] {
+        let delta = FrameDelta { epoch: Some(Box::new(epoch(life))), ..delta("$program", 0, 1, snapshot) };
+        assert_eq!(paint_admits(&painted, &delta), answer, "{painted:?} {delta:?}");
+    }
+}

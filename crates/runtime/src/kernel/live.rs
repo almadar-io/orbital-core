@@ -786,17 +786,18 @@ impl RuntimeKernel {
     /// Open a live stream of `client`, resumed after the frame `since` names (the last the client applied). The client's
     /// window is made by its first stream or by the first frame addressed to it, and kept beside the session records, so frames published while it has no stream
     /// open are sent on the next one; the session's end drops it, and a stream does not overtake an end already asked
-    /// for, as a mount does not (EXEC-DIST-9). `None` for a reserved session id, or when an asked end could not run.
-    pub fn open_live_stream(&self, client: &str, since: Option<&str>) -> Option<LiveStream> {
-        let key = dispatch_scope::table_key(Some(client))?;
+    /// for, as a mount does not (EXEC-DIST-9). Refused for a reserved session id, or when an asked end could not run.
+    pub fn open_live_stream(&self, client: &str, since: Option<&str>) -> Result<LiveStream, String> {
+        let refused = || format!("{client}: not a session id, or its asked end has not run");
+        let key = dispatch_scope::table_key(Some(client)).ok_or_else(refused)?;
         if self.session_lives.end_asked(client) && !self.program_turn().await_session_end(client) {
-            return None;
+            return Err(refused());
         }
         let session = self.open_session_stream(client);
         let (now, window) = self.live_window_now();
         let kept = if self.session_ended(client) { None } else { self.records.take_ended_live(client, now, window) };
         let cursor = self.records.resume_live(&key, kept, &live_boot_id(), LIVE_FRAME_CAPACITY, client, since);
-        Some(LiveStream { client: client.into(), cursor, _session: session })
+        Ok(LiveStream { client: client.into(), cursor, _session: session })
     }
 
     /// Open the live stream of a connection that names no client.
@@ -1704,6 +1705,14 @@ mod tests {
     }
 
     #[test]
+    fn a_reserved_session_id_is_refused_a_live_stream_and_told_why() {
+        let kernel = kernel();
+        let refused = kernel.open_live_stream("$program", None).err();
+        assert_eq!(refused.as_deref(), Some("$program: not a session id, or its asked end has not run"));
+        assert!(kernel.open_live_stream("c1", None).is_ok(), "control: a viewer's id opens");
+    }
+
+    #[test]
     fn g_cross_853_a_frame_made_while_no_stream_is_open_is_sent_when_the_client_reopens() {
         let kernel = kernel();
         let _tab = kernel.open_session_stream("c1");
@@ -2392,7 +2401,7 @@ mod tests {
         fn delete(&self, _: &str, _: &str) -> Result<(), String> {
             Err("store down".to_string())
         }
-        fn clear(&self) {}
+        fn clear(&self) -> Result<(), String> { Ok(()) }
         fn count(&self) -> Result<usize, String> {
             Err("store down".to_string())
         }

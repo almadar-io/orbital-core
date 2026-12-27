@@ -17,7 +17,7 @@ fn kernel() -> std::sync::Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::new(crate::support::SCHEDULER),
+        KernelConfig::new(crate::support::THREADS),
     );
     kernel.register_schema(schema()).unwrap();
     kernel
@@ -87,7 +87,7 @@ fn answered_by_page(effect: serde_json::Value, rows: serde_json::Value) -> Vec<S
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig::new(crate::support::SCHEDULER),
+        KernelConfig::new(crate::support::THREADS),
     );
     kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
     let rows: Vec<Value> = from_json_value(&rows).unwrap();

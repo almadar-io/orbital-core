@@ -707,7 +707,7 @@ impl crate::kernel::Turn<'_> {
                         in_guest(&guest, move |turn| {
                             let viewer = asker.map(|asker| turn.fixed_viewer(&asker));
                             match named.map_or_else(|| turn.traits_handling(&event), Ok) {
-                                Ok(targets) => done(host.begin_plain(&targets, &event, payload, row.as_deref(), asked_op).and_then(|begun| {
+                                Ok(targets) => done(host.begin_plain(&targets, &event, payload, row.as_deref().unwrap_or(crate::process_result::RUNTIME_SINGLETON), asked_op).and_then(|begun| {
                                     let leg = begun.get("leg").and_then(Value::as_str).ok_or_else(|| {
                                         crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: a begun plain leg names no leg")
                                     })?;
@@ -724,11 +724,12 @@ impl crate::kernel::Turn<'_> {
                 let leg = leg_option(options, "finish")?;
                 let viewer = session.plain_legs.admit(leg, self.leg_asker().as_deref()).map_err(failure)?;
                 let Some(viewer) = viewer else { return Err(failure(format!("program/dispatch: no open plain leg {leg}"))) };
-                let (outcomes, seed_trait, event) = host.finish_plain(leg).map_err(failure)?;
+                let (outcomes, targets, event) = host.finish_plain(leg).map_err(failure)?;
+                let Some(seed_trait) = targets.first() else { return Err(failure(format!("program/dispatch: leg {leg} names no trait"))) };
                 session.plain_legs.close(leg);
                 let embedded = session.route.read().embedded.clone();
                 let orbitals = painter_orbitals(&session.kernel, &outcomes);
-                guest_answer(&session.kernel, &orbitals, &embedded, Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: &event, ran_as: RanAs::Session { entered: viewer.as_ref(), held: None, session: None } }, AnswerContext::default())
+                guest_answer(&session.kernel, &orbitals, &embedded, Stepped { outcomes: &outcomes, seed_trait, event: &event, ran_as: RanAs::Session { entered: viewer.as_ref(), held: None, session: None } }, AnswerContext::default())
             }
             Some("abandon") => abandon_leg(host.as_ref(), options),
             other => Err(failure(format!("program/dispatch: a plain leg's lolo is \"begin\", \"finish\" or \"abandon\", not {other:?}"))),

@@ -1,6 +1,5 @@
 // The server role stamps each emitted event with its emitter's identity (orbital, the ids the schema
 // carries, the emit contract's id), so a client matches `listens` sources the way the JS host's stamp lets it.
-// JS twin: `stampEmitSource` (`almadar-runtime/src/events/emit-stamp.ts`).
 
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};

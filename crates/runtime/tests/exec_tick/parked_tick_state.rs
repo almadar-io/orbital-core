@@ -106,7 +106,7 @@ struct Served {
 
 fn served() -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let config = crate::support::config();
+    let config = crate::support::threads_config();
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());

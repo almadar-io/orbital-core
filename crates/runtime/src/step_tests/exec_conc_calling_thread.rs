@@ -108,7 +108,7 @@ fn probing_kernel_answering(calling_thread: bool, on_probe: impl Fn() + Send + S
     use orbital_core_runtime::os_host::completion::KernelCompletionSink;
     use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config_on(calling_thread));
     kernel.register_schema(probing_program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -131,7 +131,7 @@ fn probing_kernel_answering(calling_thread: bool, on_probe: impl Fn() + Send + S
     };
     let done = Arc::new(|_: &CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
     let sink = KernelCompletionSink::new(kernel.clone(), answer, done);
-    let sink = Arc::new(if calling_thread { sink.on_calling_thread() } else { sink });
+    let sink = Arc::new(sink);
     handles.completions.set_sink(sink.clone());
     std::mem::forget(sink);
     std::mem::forget(handles);

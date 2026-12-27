@@ -898,6 +898,7 @@ mod form_outcomes_wire_tests {
         .unwrap();
         assert_eq!(out["unmet"], json!(["it"]));
         assert_eq!(out["hiddenFields"], json!(["plate"]));
+        assert_eq!(out["data"], json!({ "kind": "bike" }));
         assert!(form_outcomes_json("not json", "{}").unwrap_err().contains("rules"));
     }
 }

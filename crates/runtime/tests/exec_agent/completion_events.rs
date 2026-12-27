@@ -592,7 +592,7 @@ mod agent_ports {
     ) -> (Option<String>, bool, String, Json) {
         use orbital_core_runtime::resumable::{BlockingHost, IoRequest};
         let fixture: Json = from_json_str(VECTORS).unwrap();
-        let mut config = KernelConfig::new(crate::support::SCHEDULER);
+        let mut config = KernelConfig::new(crate::support::THREADS);
         config.substrate_handler = Some(Arc::new(orbital_core_runtime::resumable::HostAnswered)
             as Arc<dyn SubstrateHandler>);
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
@@ -631,7 +631,7 @@ mod agent_ports {
     fn substrate_ask_of(effect: Json) -> Option<(String, Vec<Value>)> {
         use orbital_core_runtime::resumable::{BlockingHost, IoAnswer, IoRequest};
         let fixture: Json = from_json_str(VECTORS).unwrap();
-        let mut config = KernelConfig::new(crate::support::SCHEDULER);
+        let mut config = KernelConfig::new(crate::support::THREADS);
         config.substrate_handler = Some(Arc::new(orbital_core_runtime::resumable::HostAnswered)
             as Arc<dyn SubstrateHandler>);
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
@@ -1237,7 +1237,7 @@ impl EntitySource for DownStore {
     fn delete(&self, _: &str, _: &str) -> Result<(), String> {
         Err(self.0.to_string())
     }
-    fn clear(&self) {}
+    fn clear(&self) -> Result<(), String> { Ok(()) }
     fn count(&self) -> Result<usize, String> {
         Ok(0)
     }
@@ -1353,7 +1353,7 @@ mod inbound_wait_over_a_keyed_dispatch {
     /// The hook delivered while its handler's keyed `program/dispatch` runs on a host thread: `dispatching` is whether
     /// that thread runs `Hook.LATER` (which answers) before it settles the ask.
     fn delivered(dispatching: bool) -> orbital_core_base::inbound::InboundAnswer {
-        let mut config = KernelConfig::new(crate::support::SCHEDULER);
+        let mut config = KernelConfig::new(crate::support::THREADS);
         config.substrate_handler = Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn SubstrateHandler>);
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -1415,7 +1415,7 @@ mod inbound_wait_over_a_keyed_dispatch {
     #[test]
     fn an_inbound_whose_handler_asks_a_plain_keyed_self_dispatch_is_answered_by_the_kernel() {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::new(crate::support::SCHEDULER));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::new(crate::support::THREADS));
         let plain = json!(["program/dispatch", "Hooks.Hook.LATER", {}, { "key": "up-1", "emit": { "success": "DONE" } }]);
         kernel.register_schema(program(plain)).expect("registered");
         let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());

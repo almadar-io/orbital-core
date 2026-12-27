@@ -112,8 +112,8 @@ pub trait EntitySource: Send + Sync {
     /// Delete an entity.
     fn delete(&self, entity_type: &str, id: &str) -> Result<(), String>;
 
-    /// Clear all stored entities.
-    fn clear(&self);
+    /// Clear all stored entities; a store that cannot says why, and rows may remain.
+    fn clear(&self) -> Result<(), String>;
 
     /// Count stored entities across all types; a store that cannot count says why.
     fn count(&self) -> Result<usize, String>;
@@ -768,12 +768,13 @@ impl EntitySource for InMemoryEntityCache {
         Ok(())
     }
 
-    fn clear(&self) {
+    fn clear(&self) -> Result<(), String> {
         let mut data = self.data.write();
         data.clear();
         for store in self.indexes.write().values_mut() {
             store.clear();
         }
+        Ok(())
     }
 
     fn declare_indexes(&self, entity_type: &str, indexes: &[EntityIndex]) {

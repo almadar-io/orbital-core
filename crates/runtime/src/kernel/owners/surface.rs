@@ -189,6 +189,16 @@ impl RuntimeKernel {
         *self.self_ref.write() = Some(Arc::downgrade(self));
     }
 
+    /// The lane this kernel was made to be driven on (EXEC-CONC-2), which whatever serves it drains; `None` when it was
+    /// made for scheduler threads.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn here_lane(self: &Arc<Self>) -> Option<Arc<super::scheduler::driven::DrivenLane>> {
+        if self.config().scheduler == crate::config::HostScheduler::CallingThread {
+            self.serve_here();
+        }
+        self.here_runner.get().and_then(|runner| runner.shared_queue())
+    }
+
     /// Give a kernel no host drives its Program mailbox, run on the calling-thread scheduler (EXEC-CONC-2): from now on a
     /// host's dispatch is a message to its process, bounded at [`UNITS_PER_TURN`] units a turn, and the caller drains until
     /// the reply lands. A kernel a host already serves keeps that host.

@@ -744,10 +744,8 @@ pub struct KernelCompletionSink {
     /// This sink, once a host installed it: what a completion handed to an owner's mailbox runs on.
     me: std::sync::OnceLock<std::sync::Weak<KernelCompletionSink>>,
     in_flight: Mutex<HashMap<String, InFlight>>,
-    /// The owners' mailboxes run on the thread that sends to them, in the canonical order, not on scheduler threads.
-    calling_thread: bool,
-    /// The run queue those mailboxes are drained from when they run on the calling thread.
-    here: crate::kernel::scheduler::driven::DrivenLane,
+    /// The lane the kernel was made to be driven on (EXEC-CONC-2); `None` when it was made for scheduler threads.
+    here: Option<Arc<crate::kernel::scheduler::driven::DrivenLane>>,
     live: Option<Box<LivePublisher>>,
 }
 
@@ -1167,6 +1165,15 @@ impl KernelCompletionSink {
         done: Arc<CompletionDone>,
     ) -> Self {
         kernel.serve_runtime_rows();
+        let here = kernel.here_lane();
+        // Work the host reported pending ended: a session it kept from being quiet may be now (EXEC-DIST-9).
+        let freeing = Arc::downgrade(&kernel);
+        let done: Arc<CompletionDone> = Arc::new(move |site, event, payload, client_id, result| {
+            done(site, event, payload, client_id, result);
+            if let Some(kernel) = freeing.upgrade() {
+                kernel.free_quiet_sessions();
+            }
+        });
         Self {
             kernel: Arc::downgrade(&kernel),
             answer,
@@ -1178,8 +1185,7 @@ impl KernelCompletionSink {
             runs: Default::default(),
             me: std::sync::OnceLock::new(),
             in_flight: Mutex::new(HashMap::new()),
-            calling_thread: false,
-            here: Default::default(),
+            here,
             live: None,
         }
     }
@@ -1187,12 +1193,6 @@ impl KernelCompletionSink {
     /// Send the kernel's live items with `publish`.
     pub fn publishing_live(mut self, publish: impl Fn(Vec<crate::effects::LiveBroadcastItem>) + Send + Sync + 'static) -> Self {
         self.live = Some(Box::new(publish));
-        self
-    }
-
-    /// Have the owners' mailboxes run on the calling thread (EXEC-CONC-2), as a host with no scheduler threads runs them.
-    pub fn on_calling_thread(mut self) -> Self {
-        self.calling_thread = true;
         self
     }
 
@@ -1552,7 +1552,7 @@ impl KernelCompletionSink {
 
 impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
     fn lane(&self) -> Option<&crate::kernel::scheduler::driven::DrivenLane> {
-        self.calling_thread.then_some(&self.here)
+        self.here.as_deref()
     }
 
     /// A message's cascade or a store driver's pass is the program's own work: its keyed asks are booked as a completion's
@@ -2028,7 +2028,7 @@ mod tests {
                 { "name": "Front", "path": "/", "traits": [{ "ref": "RowsPage" }] }] }] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), crate::support::config());
+        let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), crate::support::threads_config());
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(crate::os_host::OsHandles::default());
         let native = Arc::new(crate::native_host::NativeHost::new(
@@ -2706,7 +2706,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
-            KernelConfig::new(crate::support::SCHEDULER),
+            KernelConfig::new(crate::support::THREADS),
         );
         kernel.register_schema(schema).expect("register");
         let answer: Arc<dyn CompletionAnswerer> = answers(|_: &_, request| match request {
@@ -2745,6 +2745,44 @@ mod tests {
         );
     }
 
+    /// The thread that ran a completion of a kernel made for the calling thread or for scheduler threads.
+    fn completion_ran_on(calling_thread: bool) -> std::thread::ThreadId {
+        let kernel = RuntimeKernel::new(
+            orbital_core_base::effect_types::RuntimeEnvironment::Server,
+            Arc::new(crate::entity_source::InMemoryEntityCache::new()),
+            crate::support::config_on(calling_thread),
+        );
+        let answer: Arc<dyn CompletionAnswerer> = answers(|_: &_, _: &IoRequest| IoAnswer::Service(Err("no host".to_string())));
+        let (told, ran) = std::sync::mpsc::channel();
+        let told = Mutex::new(told);
+        let done: Arc<CompletionDone> = Arc::new(move |_, _, _, _, _| {
+            let _ = told.lock().send(std::thread::current().id());
+        });
+        let sink = attach(KernelCompletionSink::new(kernel.clone(), answer, done));
+        book(&sink, "k", &site(Some("KEPT"), None), None);
+        sink.complete(&site(Some("KEPT"), None), "k", Ok(exited(0.0)));
+        // The run reads its row first, answered from a worker: a host drives its lane until the completion has run.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            kernel.settle_host_work();
+            match ran.recv_timeout(std::time::Duration::from_millis(5)) {
+                Ok(thread) => return thread,
+                Err(error) => assert!(std::time::Instant::now() < until, "the completion ran: {error}"),
+            }
+        }
+    }
+
+    // EXEC-CONC-2: the kernel's construction states the scheduler; its sink drains that and chooses none.
+    #[test]
+    fn a_sinks_completion_runs_on_the_calling_thread_its_kernel_was_made_for() {
+        assert_eq!(completion_ran_on(true), std::thread::current().id());
+    }
+
+    #[test]
+    fn control_a_sinks_completion_runs_on_a_scheduler_thread_for_a_kernel_made_for_them() {
+        assert_ne!(completion_ran_on(false), std::thread::current().id());
+    }
+
     /// A sink serving owners, as every host attaches it: its completions are mailbox messages.
     fn attach(sink: KernelCompletionSink) -> Arc<KernelCompletionSink> {
         let sink = Arc::new(sink);
@@ -2759,7 +2797,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
-            KernelConfig::new(crate::support::SCHEDULER),
+            KernelConfig::new(crate::support::THREADS),
         );
         let answer: Arc<dyn CompletionAnswerer> = answers(|_: &_, request: &IoRequest| match request {
             IoRequest::Clock => IoAnswer::Clock(Ok(0)),
@@ -2771,6 +2809,21 @@ mod tests {
             let _ = told.lock().send(event.to_string());
         });
         (attach(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, ran)
+    }
+
+    #[test]
+    fn a_finished_completion_frees_the_sessions_whose_expiry_passed() {
+        let (sink, kernel, ran) = lone_sink();
+        kernel.set_unconnected_session_expiry(Some(std::time::Duration::from_millis(20)));
+        drop(kernel.program_turn().admit_request(Some("ana"), true, false).expect("a mount sets the session up"));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!kernel.session_ended("ana"), "control: nothing frees it until work ends");
+        let at = site(Some("OK"), None);
+        book(&sink, "k", &at, None);
+        sink.complete(&at, "k", Ok(exited(0.0)));
+        ran.recv_timeout(std::time::Duration::from_secs(5)).expect("the completion ran");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(kernel.session_ended("ana"));
     }
 
     #[test]
@@ -2863,7 +2916,7 @@ mod tests {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
-            KernelConfig::new(crate::support::SCHEDULER),
+            KernelConfig::new(crate::support::THREADS),
         );
         let answer: Arc<dyn CompletionAnswerer> = answers(|_: &_, _| IoAnswer::Service(Err("no host".to_string())));
         let (told, asked) = std::sync::mpsc::channel();
@@ -2981,7 +3034,7 @@ mod tests {
         use orbital_core_base::effect_types::RuntimeEnvironment;
         use crate::entity_source::{EntitySource, InMemoryEntityCache};
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::new(crate::support::SCHEDULER));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::new(crate::support::THREADS));
         kernel.register_schema(server_row_program(on_boot)).expect("registered");
         let handles = Arc::new(crate::os_host::OsHandles::default());
         let native = Arc::new(crate::native_host::NativeHost::new(
@@ -3076,7 +3129,7 @@ mod tests {
         use orbital_core_base::effect_types::RuntimeEnvironment;
         let config = KernelConfig {
             service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
-            ..KernelConfig::new(crate::support::SCHEDULER)
+            ..KernelConfig::new(crate::support::THREADS)
         };
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -3258,7 +3311,7 @@ mod tests {
         use orbital_core_base::effect_types::RuntimeEnvironment;
         let config = KernelConfig {
             service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
-            ..KernelConfig::new(crate::support::SCHEDULER)
+            ..KernelConfig::new(crate::support::THREADS)
         };
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -3318,7 +3371,7 @@ mod tests {
     fn session_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, std::sync::mpsc::Receiver<Ran>) {
         use crate::config::KernelConfig;
         use orbital_core_base::effect_types::RuntimeEnvironment;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), KernelConfig::new(crate::support::THREADS));
         let answer: Arc<dyn CompletionAnswerer> = answers(|_: &_, _| IoAnswer::Service(Err("no host".to_string())));
         let (told, ran) = std::sync::mpsc::channel();
         let told = Mutex::new(told);
@@ -3554,7 +3607,7 @@ mod tests {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let config = crate::config::KernelConfig {
             substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
-            ..crate::support::config()
+            ..crate::support::threads_config()
         };
         let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store, config);
         kernel.register_schema(schema).unwrap();
@@ -4059,7 +4112,7 @@ mod tests {
             let kernel = RuntimeKernel::new(
                 RuntimeEnvironment::Server,
                 Arc::new(crate::entity_source::InMemoryEntityCache::new()),
-                KernelConfig::new(crate::support::SCHEDULER),
+                KernelConfig::new(crate::support::THREADS),
             );
             let schema: orbital_core_base::schema::types::OrbitalSchema = from_json_value(&(serde_json::json!({
                 "name": "Routed", "typeContractVersion": 1, "orbitals": [{
@@ -4271,7 +4324,7 @@ mod tests {
         let cache = Arc::new(InMemoryEntityCache::new());
         let config = KernelConfig {
             service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
-            ..KernelConfig::new(crate::support::SCHEDULER)
+            ..KernelConfig::new(crate::support::THREADS)
         };
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, config);
         kernel
@@ -4373,7 +4426,7 @@ mod tests {
     fn marking_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, std::sync::mpsc::Receiver<Option<String>>, AskedKey) {
         use orbital_core_base::effect_types::RuntimeEnvironment;
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::threads_config());
         kernel.register_schema(marking_program()).expect("registered");
         let asked = AskedKey::default();
         let recorded = asked.clone();
@@ -4488,7 +4541,7 @@ mod tests {
         use orbital_core_base::effect_types::RuntimeEnvironment;
         let config = KernelConfig {
             service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
-            ..KernelConfig::new(crate::support::SCHEDULER)
+            ..KernelConfig::new(crate::support::THREADS)
         };
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -4610,7 +4663,7 @@ mod tests {
         .expect("a program");
         use crate::config::KernelConfig;
         use orbital_core_base::effect_types::RuntimeEnvironment;
-        let config = KernelConfig { service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..KernelConfig::new(crate::support::SCHEDULER) };
+        let config = KernelConfig { service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..KernelConfig::new(crate::support::THREADS) };
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(program).expect("registered");
@@ -4678,7 +4731,7 @@ mod tests {
                 "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }]
         }))
         .expect("a program");
-        let config = KernelConfig { service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..KernelConfig::new(crate::support::SCHEDULER) };
+        let config = KernelConfig { service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..KernelConfig::new(crate::support::THREADS) };
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(program).expect("registered");
@@ -4760,7 +4813,7 @@ mod tests {
                 "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Front" }, { "ref": "Rpc" }] }] }]
         }))
         .expect("a program");
-        let config = KernelConfig { service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..KernelConfig::new(crate::support::SCHEDULER) };
+        let config = KernelConfig { service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..KernelConfig::new(crate::support::THREADS) };
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(program).expect("registered");

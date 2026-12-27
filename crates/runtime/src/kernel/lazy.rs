@@ -1383,8 +1383,8 @@ mod tests {
         fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
             self.inner.delete(entity_type, id)
         }
-        fn clear(&self) {
-            self.inner.clear();
+        fn clear(&self) -> Result<(), String> {
+            self.inner.clear()
         }
         fn count(&self) -> Result<usize, String> {
             self.inner.count()

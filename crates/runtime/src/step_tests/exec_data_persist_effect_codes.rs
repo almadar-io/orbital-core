@@ -181,7 +181,7 @@ fn store_run_program(program: OrbitalSchema, bound: bool, event: &str, id: &str)
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        crate::support::config(),
+        crate::support::threads_config(),
     );
     kernel.register_schema(program).unwrap();
     let host_rows = Arc::new(InMemoryEntityCache::new());
@@ -237,7 +237,7 @@ fn a_dispatch_writes_the_seed_before_its_first_step_and_a_later_one_finds_it_lan
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        crate::support::config(),
+        crate::support::threads_config(),
     );
     kernel.register_schema(store_program_seeded(true, true)).unwrap();
     let payload = || -> Value { from_json_value(&(serde_json::json!({ "id": "t1" }))).unwrap() };
@@ -278,7 +278,7 @@ fn resolve_t1_in(program: OrbitalSchema, bound: bool) -> Result<orbital_core_run
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        crate::support::config(),
+        crate::support::threads_config(),
     );
     kernel.register_schema(program).unwrap();
     let reference = from_json_value(&(serde_json::json!({ "entityType": "Ticket", "ids": ["t1"], "total": 1, "query": {} }))).unwrap();
@@ -412,7 +412,7 @@ fn look_in_session(boot: bool) -> Vec<serde_json::Value> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        crate::support::config(),
+        crate::support::threads_config(),
     );
     kernel.register_schema(two_step_driver_program(boot)).unwrap();
     assert_eq!(kernel.program_wide("RowsDriver"), boot);
@@ -485,7 +485,7 @@ fn instances_after_looks(program: OrbitalSchema, looks: usize) -> (Vec<usize>, V
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        crate::support::config(),
+        crate::support::threads_config(),
     );
     kernel.register_schema(program).unwrap();
     let host_rows = Arc::new(InMemoryEntityCache::new());
@@ -534,7 +534,7 @@ fn an_answered_store_asks_helper_still_closing_is_dropped_once_its_close_lands()
     transitions.push(serde_json::json!({ "from": "idle", "to": "idle", "event": "CLOSED", "effects": [] }));
     let config = orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
-        ..crate::support::config()
+        ..crate::support::threads_config()
     };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
     kernel.register_schema(from_json_value(&program).unwrap()).unwrap();
@@ -657,7 +657,7 @@ fn run_events(program: OrbitalSchema, events: &[&str]) -> (Vec<Vec<serde_json::V
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        crate::support::config(),
+        crate::support::threads_config(),
     );
     kernel.register_schema(program).unwrap();
     let host_rows = Arc::new(InMemoryEntityCache::new());
@@ -891,7 +891,7 @@ fn file_reading_driver_program() -> OrbitalSchema {
 // the I/O pool answers the ask; the scheduler thread running the frame never waits on raw I/O itself.
 #[test]
 fn a_store_calls_host_asks_are_answered_on_the_io_pool_never_on_its_scheduler_thread() {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::threads_config());
     kernel.register_schema(file_reading_driver_program()).unwrap();
     let host_rows = Arc::new(InMemoryEntityCache::new());
     let answered_on = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -949,7 +949,7 @@ impl EntitySource for PanicOnMirror {
     fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
         self.inner.delete(entity_type, id)
     }
-    fn clear(&self) {
+    fn clear(&self) -> Result<(), String> {
         self.inner.clear()
     }
     fn count(&self) -> Result<usize, String> {
@@ -968,7 +968,7 @@ fn a_resolve_whose_host_source_read_panics_leaves_the_kernel_serving_the_next_re
     use orbital_core_runtime::resumable::{IoReply, ResolveProgress};
     let bound = std::time::Duration::from_secs(10);
     let source = Arc::new(PanicOnMirror { inner: InMemoryEntityCache::new(), armed: std::sync::atomic::AtomicBool::new(true) });
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::threads_config());
     kernel.register_schema(store_program(true)).unwrap();
     let _sink = crate::support::hosted(&kernel, {
         let source = Arc::clone(&source);
@@ -1118,7 +1118,7 @@ fn ensured_after_a_later_program(indexed: bool) -> Vec<serde_json::Value> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        crate::support::config(),
+        crate::support::threads_config(),
     );
     kernel.register_schema(indexed_store_program(Some("runtime"), false)).unwrap();
     kernel.register_schema(later_program(indexed)).unwrap();
@@ -1167,7 +1167,7 @@ fn a_program_loaded_in_the_middle_of_a_run_has_its_paths_ensured_in_that_run() {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        crate::support::config(),
+        crate::support::threads_config(),
     );
     kernel.set_lazy_source(Arc::new(LaterFile));
     let mut importer = indexed_store_json(Some("runtime"), false);

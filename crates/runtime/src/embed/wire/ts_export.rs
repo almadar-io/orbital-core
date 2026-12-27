@@ -127,6 +127,7 @@ fn collect_all(cfg: &Config) -> Collect<'_> {
     collect.visit::<MountWire>();
     collect.visit::<crate::kernel::page_circuit::PageCircuit>();
     collect.visit::<crate::kernel::contract_query::TraitSurface>();
+    collect.visit::<crate::kernel::contract_query::BusRoute>();
     collect.visit::<crate::kernel::contract_query::ProgramSurface>();
     collect.visit::<crate::embed::wire::TraitConfigWire>();
     collect.visit::<crate::kernel::SessionViewerWire>();
@@ -207,6 +208,7 @@ fn failure_tables_ts() -> String {
     for (name, refusal) in [("EVENT_PROCESSING_ERROR", Refusal::EVENT_PROCESSING_ERROR), ("SESSION_ENDED", Refusal::SESSION_ENDED)] {
         out.push_str(&format!("export const {name}: Refusal = {{ code: {:?}, status: {} }};\n\n", refusal.code, refusal.status));
     }
+    out.push_str(&format!("export const CROSS_TRAIT_CASCADE_CAP = {};\n\n", crate::kernel::CROSS_TRAIT_CASCADE_CAP));
     out
 }
 
@@ -1131,6 +1133,7 @@ const GUARDED: &[&str] = &[
     "ClientOut",
     "PageCircuit",
     "TraitSurface",
+    "BusRoute",
     "ProgramSurface",
     "TraitConfigWire",
     "SessionViewerWire",

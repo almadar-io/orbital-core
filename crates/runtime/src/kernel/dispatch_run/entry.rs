@@ -2186,7 +2186,7 @@ mod dispatch_peak_tests {
     use serde_json::json;
 
     /// `Desk` in a viewer's page fetches the store-bound `Ticket` t1; the `Rows` driver answers `ROW_READ` in its own step.
-    fn kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
+    fn kernel(config: crate::config::KernelConfig) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
         let schema = from_json_value(&json!({ "name": "peaks", "typeContractVersion": 1, "orbitals": [
             { "name": "Tickets",
               "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
@@ -2211,13 +2211,13 @@ mod dispatch_peak_tests {
         ] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(schema).unwrap();
         (kernel, store)
     }
 
     fn served() -> (Arc<RuntimeKernel>, Arc<crate::os_host::completion::KernelCompletionSink>, Arc<dyn crate::os_host::completion::CompletionAnswerer>) {
-        let (kernel, store) = kernel();
+        let (kernel, store) = kernel(crate::support::threads_config());
         let handles = Arc::new(crate::os_host::OsHandles::default());
         let native = Arc::new(crate::native_host::NativeHost::new(
             store,
@@ -2266,7 +2266,7 @@ mod dispatch_peak_tests {
     // Control: with no owners served the driver's pass runs nested on the asking kernel, and closes its window there.
     #[test]
     fn control_a_store_ask_on_an_unserved_kernel_leaves_no_peak_window_open() {
-        let (kernel, _store) = kernel();
+        let (kernel, _store) = kernel(crate::support::config());
         let turn = kernel.host_turn(Some("tab-a"));
         turn.dispatch("Desk", None, "LOOK", Value::Null).unwrap();
         assert_eq!(turn.get_state("Desk", None).map(|state| state.current_state).as_deref(), Some("seen"));

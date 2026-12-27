@@ -288,6 +288,10 @@ impl orbital_core_runtime::effects::ServiceHandler for Gate {
 }
 
 fn held_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
+    held_kernel_on(crate::support::config())
+}
+
+fn held_kernel_on(scheduled: orbital_core_runtime::config::KernelConfig) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "lane",
         "typeContractVersion": 1, "orbitals": [{
@@ -339,7 +343,7 @@ fn held_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     .unwrap();
     let config = orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
-        ..crate::support::config()
+        ..scheduled
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -378,7 +382,7 @@ fn parked_between_transition_and_listener(kernel: &RuntimeKernel, who: &str) -> 
 fn a_second_raw_host_start_into_a_held_process_is_refused_busy_and_loses_no_update() {
     use orbital_core_runtime::kernel::KernelError;
     use orbital_core_runtime::resumable::{DispatchError, IoAnswer};
-    let (kernel, store) = held_kernel();
+    let (kernel, store) = held_kernel_on(crate::support::threads_config());
     let _sink = completion_sink(&kernel, &store, &Gate::new());
     let first = parked_between_transition_and_listener(&kernel, "a");
     let overlapping = kernel.program_turn().start_dispatch("Counter", None, "ADD", from_json_value(&serde_json::json!({ "who": "b" })).unwrap(), None, None);
@@ -395,7 +399,7 @@ fn a_completion_arriving_mid_dispatch_waits_in_the_mailbox_and_reads_what_the_di
     use orbital_core_runtime::os_host::completion::OsCompletionSink;
     use orbital_core_runtime::resumable::IoAnswer;
     let gate = Gate::new();
-    let (kernel, store) = held_kernel();
+    let (kernel, store) = held_kernel_on(crate::support::threads_config());
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     let first = parked_between_transition_and_listener(&kernel, "a");
     booked(&sink, "k1", &counter_site());
@@ -622,7 +626,7 @@ fn a_keyed_asks_completion_runs_as_its_own_dispatch_after_the_asking_dispatch_co
     use orbital_core_runtime::os_host::completion::OsCompletionSink;
     use orbital_core_runtime::resumable::IoAnswer;
     let gate = Gate::new();
-    let (kernel, store) = held_kernel();
+    let (kernel, store) = held_kernel_on(crate::support::threads_config());
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     // A completion exists only once its key is deferred: the host registers the key before it answers (DispatchScope),
     // so it arrives with the keyed ask outstanding, never while the asker is still on an earlier row ask.
@@ -703,7 +707,7 @@ fn asking_kernel(keyed: bool) -> Asking {
     .unwrap();
     let config = orbital_core_runtime::config::KernelConfig {
         substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>),
-        ..crate::support::config()
+        ..crate::support::threads_config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -823,7 +827,7 @@ fn asking_service_kernel() -> (Asking, std::sync::mpsc::Receiver<()>, std::sync:
     .unwrap();
     let config = orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
-        ..crate::support::config()
+        ..crate::support::threads_config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -947,7 +951,7 @@ fn live_kernel_over(
     .unwrap();
     let config = orbital_core_runtime::config::KernelConfig {
         substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>),
-        ..crate::support::config()
+        ..crate::support::threads_config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -1155,7 +1159,7 @@ fn reading_kernel() -> Reading {
     .unwrap();
     let config = orbital_core_runtime::config::KernelConfig {
         substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>),
-        ..crate::support::config()
+        ..crate::support::threads_config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
@@ -1294,7 +1298,7 @@ fn tally_n(kernel: &RuntimeKernel) -> serde_json::Value {
 fn a_sink_parking_completions_holds_each_for_a_lolo_kernel_and_runs_nothing() {
     use orbital_core_runtime::os_host::completion::OsCompletionSink;
     let gate = Gate::new();
-    let (kernel, store) = held_kernel();
+    let (kernel, store) = held_kernel_on(crate::support::threads_config());
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     sink.park_completions();
     booked(&sink, "k9", &bump_site());
@@ -1311,7 +1315,7 @@ fn a_sink_parking_completions_holds_each_for_a_lolo_kernel_and_runs_nothing() {
 fn control_a_sink_not_parking_runs_the_completion_natively() {
     use orbital_core_runtime::os_host::completion::OsCompletionSink;
     let gate = Gate::new();
-    let (kernel, store) = held_kernel();
+    let (kernel, store) = held_kernel_on(crate::support::threads_config());
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     booked(&sink, "k9", &bump_site());
     sink.complete(&bump_site(), "k9", Ok(Value::Null));
@@ -1323,7 +1327,7 @@ fn control_a_sink_not_parking_runs_the_completion_natively() {
 fn a_parked_completion_finished_by_its_runner_is_told_as_a_dispatched_one() {
     use orbital_core_runtime::os_host::completion::OsCompletionSink;
     let gate = Gate::new();
-    let (kernel, store) = held_kernel();
+    let (kernel, store) = held_kernel_on(crate::support::threads_config());
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     sink.park_completions();
     booked(&sink, "k9", &bump_site());

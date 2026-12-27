@@ -409,7 +409,7 @@ impl EntitySource for CountingReads {
     fn delete(&self, t: &str, id: &str) -> Result<(), String> {
         self.rows.delete(t, id)
     }
-    fn clear(&self) {
+    fn clear(&self) -> Result<(), String> {
         self.rows.clear()
     }
     fn count(&self) -> Result<usize, String> {

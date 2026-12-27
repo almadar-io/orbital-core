@@ -803,8 +803,9 @@ pub struct SampleMisfit {
 }
 
 /// `store/sample`'s result: one cell `{ entity, field, value }` per requested field of each sampled row (a field the row lacks a
-/// null value), and `misfits`, `{ entity, id, field, reason }` for each field of a sampled row the declaration does not fit.
-pub fn store_sample_result(sample: &StoreSample, rows: &[Value], misfits: &[SampleMisfit]) -> Value {
+/// null value), `misfits`, `{ entity, id, field, reason }` for each field of a sampled row the declaration does not fit, `sampled`, how
+/// many rows were read, and `hidden`, how many the entity's `@read` withheld.
+pub fn store_sample_result(sample: &StoreSample, rows: &[Value], hidden: usize, misfits: &[SampleMisfit]) -> Value {
     let mut cells = Vec::new();
     for row in rows {
         for field in &sample.fields {
@@ -819,7 +820,12 @@ pub fn store_sample_result(sample: &StoreSample, rows: &[Value], misfits: &[Samp
         .iter()
         .map(|misfit| object([("entity", text(&sample.entity)), ("id", text(&misfit.id)), ("field", text(&misfit.field)), ("reason", text(&misfit.reason))]))
         .collect();
-    object([("cells", Value::array(cells)), ("misfits", Value::array(misfits))])
+    object([
+        ("cells", Value::array(cells)),
+        ("misfits", Value::array(misfits)),
+        ("sampled", Value::Number(rows.len() as f64)),
+        ("hidden", Value::Number(hidden as f64)),
+    ])
 }
 
 /// `persist/read-named`'s result: the entity, how many rows, and the rows.
@@ -1165,15 +1171,15 @@ mod tests {
         assert_eq!(sample, StoreSample { entity: "Task".into(), fields: vec!["due".into(), "gone".into()], limit: 2 });
         let rows = [value(serde_json::json!({ "id": "t1", "due": 7 }))];
         let misfit = SampleMisfit { id: "t1".into(), field: "due".into(), reason: "Task.due is a number".into() };
-        let answer = norm(crate::json_value::value_to_json(&store_sample_result(&sample, &rows, &[misfit])));
+        let answer = norm(crate::json_value::value_to_json(&store_sample_result(&sample, &rows, 1, &[misfit])));
         assert_eq!(
             answer,
             serde_json::json!({ "cells": [
                 { "entity": "Task", "field": "due", "value": 7 },
                 { "entity": "Task", "field": "gone", "value": null }
-            ], "misfits": [{ "entity": "Task", "id": "t1", "field": "due", "reason": "Task.due is a number" }] })
+            ], "misfits": [{ "entity": "Task", "id": "t1", "field": "due", "reason": "Task.due is a number" }], "sampled": 1, "hidden": 1 })
         );
-        let clean = norm(crate::json_value::value_to_json(&store_sample_result(&sample, &rows, &[])));
+        let clean = norm(crate::json_value::value_to_json(&store_sample_result(&sample, &rows, 0, &[])));
         assert_eq!(clean["misfits"], serde_json::json!([]), "control: a row that fits names no misfit");
     }
 

@@ -459,7 +459,7 @@ impl EntitySource for FailingCreates {
     fn delete(&self, t: &str, id: &str) -> Result<(), String> {
         self.0.delete(t, id)
     }
-    fn clear(&self) {
+    fn clear(&self) -> Result<(), String> {
         self.0.clear()
     }
     fn count(&self) -> Result<usize, String> {
@@ -475,6 +475,10 @@ impl EntitySource for FailingCreates {
 
 /// A kernel and the store its rows live in. `resumable` kernels hand service and substrate calls to the host.
 fn build(setup: &Setup, resumable: bool) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
+    build_on(setup, resumable, crate::support::SCHEDULER)
+}
+
+fn build_on(setup: &Setup, resumable: bool, scheduler: orbital_core_runtime::config::HostScheduler) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let store: Arc<dyn EntitySource> = if setup.fail_creates {
         Arc::new(FailingCreates(InMemoryEntityCache::new()))
     } else {
@@ -485,7 +489,7 @@ fn build(setup: &Setup, resumable: bool) -> (Arc<RuntimeKernel>, Arc<dyn EntityS
         let id = row.as_object().unwrap()["id"].as_str().unwrap().to_string();
         store.write(entity, &id, &row).unwrap();
     }
-    let mut config = KernelConfig::new(crate::support::SCHEDULER);
+    let mut config = KernelConfig::new(scheduler);
     if setup.service.is_some() {
         config.service_handler = Some(if resumable {
             Arc::new(HostAnswered) as Arc<dyn ServiceHandler>
@@ -672,7 +676,7 @@ struct Flight {
 
 impl Flight {
     fn new(setup: &Setup) -> Self {
-        let (kernel, store) = build(setup, true);
+        let (kernel, store) = build_on(setup, true, crate::support::THREADS);
         let log = Arc::new(Mutex::new(Vec::new()));
         let wrong = Arc::new(Mutex::new((no_wrong_answers as WrongAnswer, 0)));
         let _sink = crate::support::hosted(
@@ -1700,7 +1704,7 @@ impl Flown {
 
 /// Run the one step to its end, answering every await at once; a batch of calls is answered in `order`.
 fn fly_ordered(setup: &Setup, order: &[usize]) -> Flown {
-    let (kernel, store) = build(setup, true);
+    let (kernel, store) = build_on(setup, true, crate::support::THREADS);
     let answer = host_answers(setup, &store);
     let batches = Arc::new(Mutex::new(Vec::new()));
     let _sink = crate::support::hosted(

@@ -239,12 +239,12 @@ pub trait GuestHost: Send + Sync {
     /// "begin", plain: true }`) opened as a leg for a `.lolo` kernel to run: `{ leg, run, states }`, the run being
     /// `{ kind: "discover", traits, event, payload, entityId }`, each target its own seed in the guest's program session.
     /// The leg's steps run as work of the opener's operation `op`.
-    fn begin_plain(&self, targets: &[String], event: &str, payload: Value, row: Option<&str>, op: Option<super::OpId>) -> Result<Value, crate::effects::executor::SubstrateFailure> {
+    fn begin_plain(&self, targets: &[String], event: &str, payload: Value, row: &str, op: Option<super::OpId>) -> Result<Value, crate::effects::executor::SubstrateFailure> {
         let _ = (targets, event, payload, row, op);
         Err(crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host opens no .lolo leg"))
     }
-    /// A plain leg's outcomes, its first target and its event, for the guest's answer; the leg closes.
-    fn finish_plain(&self, leg: &str) -> Result<(DispatchOutcomes, String, String), String> {
+    /// A plain leg's outcomes, its targets and its event, for the guest's answer; the leg closes.
+    fn finish_plain(&self, leg: &str) -> Result<(DispatchOutcomes, Vec<String>, String), String> {
         let _ = leg;
         Err("this guest's host opens no .lolo leg".to_string())
     }
@@ -284,7 +284,7 @@ pub trait GuestHost: Send + Sync {
     fn tick_pass(&self) -> Result<DispatchOutcomes, String>;
     /// The guest kernel's own clock found `due` (trait, tick) ticks due: each goes to the guest kernel's mailbox as a
     /// message of its own (P-058 L4), and what it moves goes to the guest's own streams, or to its outbox when its opener
-    /// paints it. A host overrides this only to hold ticks a `.lolo` kernel runs instead.
+    /// paints it. The kernel holds instead the ticks a `.lolo` kernel runs ([`RuntimeKernel::send_due_tick`]).
     fn due(&self, due: DueTicks) {
         let kernel = self.kernel();
         for TickRef { trait_name, tick } in due {

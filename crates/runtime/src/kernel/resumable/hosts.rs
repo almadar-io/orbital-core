@@ -26,7 +26,9 @@ impl EntitySource for HostAnswered {
     fn delete(&self, _: &str, _: &str) -> Result<(), String> {
         Err(HOST_ANSWERED.to_string())
     }
-    fn clear(&self) {}
+    fn clear(&self) -> Result<(), String> {
+        Err(HOST_ANSWERED.to_string())
+    }
     fn count(&self) -> Result<usize, String> {
         Ok(0)
     }

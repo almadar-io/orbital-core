@@ -170,6 +170,7 @@ impl RuntimeKernel {
             return Err(failed(message.to_string()));
         }
         let mut rows = self.effect_executor.sample_rows(&sample.entity, sample.limit, reader).map_err(failed)?;
+        let read = rows.len();
         if let ReadScope::Scoped(policy) = &scope {
             self.step_held_read_ctx(reader, &[policy.value()], reader)
                 .and_then(|bound| apply_read_access(&mut rows, Some(policy), None, &bound, &sample.entity))
@@ -184,7 +185,7 @@ impl RuntimeKernel {
                     .map(move |(field, reason)| SampleMisfit { id: id.clone(), field, reason })
             })
             .collect();
-        Ok(store_sample_result(&sample, &rows, &misfits))
+        Ok(store_sample_result(&sample, &rows, read - rows.len(), &misfits))
     }
 
     fn run_read_named(&self, args: &[Value], ctx: &BindingContext) -> Result<Value, AgentPortFailure> {

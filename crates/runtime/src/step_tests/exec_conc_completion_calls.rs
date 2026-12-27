@@ -128,7 +128,7 @@ struct Host {
 
 fn host(serves: bool) -> Host {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config_on(!serves));
     kernel.register_schema(program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -167,7 +167,7 @@ fn host(serves: bool) -> Host {
     };
     let sink = KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done);
     // The twin is a one-kernel host: its owners run on the calling thread in the canonical order (EXEC-CONC-2).
-    let sink = Arc::new(if serves { sink } else { sink.on_calling_thread() });
+    let sink = Arc::new(sink);
     handles.completions.set_sink(sink.clone());
     Host { kernel, sink, answer, asked, ran, routed, boomed, _handles: handles }
 }

@@ -9,7 +9,7 @@ use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::row_set::RowPredicate;
 use orbital_core_base::ir::types::field_shape;
 use orbital_core_base::schema::types::{
-    EntityDefinition, EntityRef, FieldDefinition, FieldType, OrbitalSchema, Persistence, FRAMEWORK_STAMPED_FIELDS,
+    EntityDefinition, FieldDefinition, FieldType, OrbitalSchema, Persistence, FRAMEWORK_STAMPED_FIELDS,
 };
 use orbital_core_base::type_compat::{field_declarations_disagree, sub};
 
@@ -74,14 +74,7 @@ fn program_entities(value: &Value, which: &str) -> Result<Option<Vec<EntityDefin
             return Ok(None);
         }
     };
-    Ok(Some(program
-        .orbitals
-        .into_iter()
-        .filter_map(|orbital| match orbital.entity {
-            EntityRef::Inline(entity) => Some(entity),
-            _ => None,
-        })
-        .collect()))
+    Ok(Some(orbital_core_base::policy::inline_entity_defs(&program).into_iter().cloned().collect()))
 }
 
 fn field_named<'a>(entity: &'a EntityDefinition, name: &str) -> Option<&'a FieldDefinition> {

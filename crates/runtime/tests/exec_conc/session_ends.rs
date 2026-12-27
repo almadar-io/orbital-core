@@ -469,7 +469,7 @@ mod in_flight {
                 ran.lock().unwrap().push(event.to_string());
             })
         };
-        let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done).on_calling_thread());
+        let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));
         handles.completions.set_sink(sink.clone());
         kernel.set_session_pending(Arc::new(OsSessionPending::new(Arc::clone(&handles.completions), Arc::clone(&sink))));
         let served = Served { kernel, completions, gates, ran, _sink: sink, _handles: handles };

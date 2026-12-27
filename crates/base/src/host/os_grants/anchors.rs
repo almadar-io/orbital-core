@@ -166,6 +166,15 @@ pub(super) fn usable_home(value: Option<std::ffi::OsString>) -> Option<PathBuf> 
 
 #[cfg(feature = "std")]
 impl OsAnchors {
+    /// The directory `program/open { cwd }` names (EXEC-CONC-7): a `~` form under this host's home, every other path as
+    /// written. A host with no home refuses a `~` form.
+    pub fn guest_cwd(&self, dir: &str) -> Result<String, String> {
+        let Some((Anchor::Home, rest)) = anchor_of(dir) else { return Ok(dir.to_string()) };
+        let home = self.home.as_ref().ok_or_else(|| format!("`{dir}` is under a home directory this host does not have"))?;
+        let path = if rest.is_empty() { home.clone() } else { home.join(rest) };
+        path.into_os_string().into_string().map_err(|path| format!("`{dir}` resolves to {path:?}, which is not UTF-8"))
+    }
+
     /// The process's own: `HOME` (`USERPROFILE` on Windows), its working directory, the directory of its executable
     /// and its environment, read once.
     pub fn of_process() -> Self {

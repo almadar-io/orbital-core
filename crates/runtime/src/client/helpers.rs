@@ -393,8 +393,7 @@ fn inline_entity_rows(entity: &Value) -> Option<Vec<Value>> {
 
 /// HashMap-backed variant of [`get_entity_rows`] for backends whose render view
 /// holds the entity cache as a plain map (the Dioxus backend's `DioxusView`).
-/// Identical precedence: inline `entity` row or array → cache lookup by type name →
-/// explicit `rows`/`items`/`data`.
+/// Identical precedence: inline `entity` row or array → cache lookup by type name.
 pub fn get_entity_rows_from(props: &Value, entities: &HashMap<String, Vec<Arc<Value>>>) -> Vec<Value> {
     if let Some(obj) = props.as_object() {
         if let Some(rows) = obj.get("entity").and_then(inline_entity_rows) {
@@ -411,7 +410,7 @@ pub fn get_entity_rows_from(props: &Value, entities: &HashMap<String, Vec<Arc<Va
             _ => {}
         }
     }
-    get_explicit_rows(props)
+    Vec::new()
 }
 
 /// Resolve the row collection for a data pattern (`data-grid`/`table-view`/`entity-*`).
@@ -420,7 +419,7 @@ pub fn get_entity_rows_from(props: &Value, entities: &HashMap<String, Vec<Arc<Va
 /// `BindingContext::resolve_value`), so it arrives as: (a) an inline array — the loaded
 /// collection (`@payload.data`, `@entity.items`, …) → use it directly; or (b) a type-name
 /// string → read the fetch cache by type. A single resolved row is one collection item.
-/// Falls back to explicit `rows`/`items`/`data`.
+/// The patterns declare no other row prop.
 /// One owner for "where do a table's rows come from", instead of inlining it per renderer.
 pub fn get_entity_rows(props: &Value, ctx: &RenderContext<'_>) -> Vec<Value> {
     if let Some(obj) = props.as_object() {
@@ -438,7 +437,7 @@ pub fn get_entity_rows(props: &Value, ctx: &RenderContext<'_>) -> Vec<Value> {
             _ => {}
         }
     }
-    get_explicit_rows(props)
+    Vec::new()
 }
 
 /// Resolve a dotted/bracket path (`a.b`, `items[0].id`) against a [`Value`],
@@ -1588,6 +1587,16 @@ mod tests {
         let row = json_value(r#"{"id":"todo-1","title":"Write tests"}"#);
         let props = json_value(r#"{"entity":{"id":"todo-1","title":"Write tests"}}"#);
         assert_eq!(get_entity_rows_from(&props, &HashMap::new()), vec![row]);
+    }
+
+    #[test]
+    fn a_data_pattern_reads_no_row_prop_it_does_not_declare() {
+        for key in ["rows", "items", "data"] {
+            let props = json_value(&format!(r#"{{"{key}":[{{"id":"a"}}]}}"#));
+            assert!(get_entity_rows_from(&props, &HashMap::new()).is_empty(), "{key}");
+        }
+        let declared = json_value(r#"{"entity":[{"id":"a"}]}"#);
+        assert_eq!(get_entity_rows_from(&declared, &HashMap::new()).len(), 1, "control");
     }
 
     fn viewer(user: &Value) -> RowActionBindings {

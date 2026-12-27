@@ -2849,7 +2849,7 @@ fn a_program_session_steps_answer_is_heard_in_its_own_run_with_the_asker_as_user
 fn a_program_session_step_keeps_its_asker_and_its_standing_across_a_host_answered_read() {
     use crate::os_host::completion::{CompletionAnswerer, KernelCompletionSink, OsCompletionSink};
     use crate::resumable::BlockingHost;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::THREADS));
     kernel.register_schema(program_claimer(checking_schema())).unwrap();
     let host_rows = Arc::new(InMemoryEntityCache::new());
     host_rows.write("teams", "t-own", &from_json_value(&(serde_json::json!({ "id": "t-own", "ownerId": "u1" }))).unwrap()).unwrap();

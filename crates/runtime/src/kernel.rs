@@ -248,7 +248,7 @@ pub(crate) mod call;
 pub mod resolve_run;
 pub(crate) use dispatch_run::Fault;
 
-/// Circuit breaker for one dispatch's cross-trait worklist; twin of the JS `CROSS_TRAIT_CASCADE_CAP`.
+/// Circuit breaker for one dispatch's cross-trait worklist. A host reads it from the generated kernel wire.
 pub const CROSS_TRAIT_CASCADE_CAP: usize = 2000;
 
 /// The hard bound on one dispatch's deliveries in total, across every settle pass (EXEC-QUEUE-4, EXEC-CONC-2).

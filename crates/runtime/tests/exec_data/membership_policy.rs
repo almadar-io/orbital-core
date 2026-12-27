@@ -96,7 +96,7 @@ impl EntitySource for Failing {
     fn delete(&self, _: &str, _: &str) -> Result<(), String> {
         Err("store down".into())
     }
-    fn clear(&self) {}
+    fn clear(&self) -> Result<(), String> { Ok(()) }
     fn count(&self) -> Result<usize, String> {
         Ok(0)
     }

@@ -610,7 +610,7 @@ impl Counted {
         let kernel = orbital_core_runtime::kernel::RuntimeKernel::new(
             orbital_core_base::effect_types::RuntimeEnvironment::Server,
             std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
-            crate::support::config(),
+            crate::support::threads_config(),
         );
         kernel.register_schema(schema).unwrap();
         let rows = std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new());
@@ -1150,13 +1150,13 @@ fn sweep_schema() -> OrbitalSchema {
     .unwrap()
 }
 
-fn sweep_kernel() -> (std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel>, std::sync::Arc<orbital_core_runtime::entity_source::InMemoryEntityCache>) {
+fn sweep_kernel(config: orbital_core_runtime::config::KernelConfig) -> (std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel>, std::sync::Arc<orbital_core_runtime::entity_source::InMemoryEntityCache>) {
     use orbital_core_runtime::entity_source::EntitySource;
     let rows = std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new());
     let kernel = orbital_core_runtime::kernel::RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         rows.clone() as std::sync::Arc<dyn EntitySource>,
-        crate::support::config(),
+        config,
     );
     kernel.register_schema(sweep_schema()).unwrap();
     rows.create("Budget", &from_json_value(&json!({ "id": "b1", "holder": "someone", "markedAt": "" })).unwrap()).unwrap();
@@ -1170,7 +1170,7 @@ fn marked(rows: &orbital_core_runtime::entity_source::InMemoryEntityCache) -> Va
 
 #[test]
 fn a_program_session_ticks_fetch_follow_up_stamps_a_server_field_on_a_row_only_its_holder_may_update() {
-    let (kernel, rows) = sweep_kernel();
+    let (kernel, rows) = sweep_kernel(crate::support::config());
     let progress = kernel.program_turn().start_dispatch_tick("Sweep", None, "scan").unwrap();
     orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
         orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)
@@ -1181,7 +1181,7 @@ fn a_program_session_ticks_fetch_follow_up_stamps_a_server_field_on_a_row_only_i
 
 #[test]
 fn control_a_viewers_step_cannot_stamp_the_server_field() {
-    let (kernel, rows) = sweep_kernel();
+    let (kernel, rows) = sweep_kernel(crate::support::threads_config());
     let _sink = crate::support::hosted(&kernel, {
         let rows = std::sync::Arc::clone(&rows);
         std::sync::Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)))
@@ -1191,7 +1191,7 @@ fn control_a_viewers_step_cannot_stamp_the_server_field() {
 }
 
 /// A row the store kept before its `@derived` field existed: the kernel recomputes the field on the stamp's write.
-fn derived_sweep_kernel() -> (std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel>, std::sync::Arc<orbital_core_runtime::entity_source::InMemoryEntityCache>) {
+fn derived_sweep_kernel(config: orbital_core_runtime::config::KernelConfig) -> (std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel>, std::sync::Arc<orbital_core_runtime::entity_source::InMemoryEntityCache>) {
     use orbital_core_runtime::entity_source::EntitySource;
     let mut schema = serde_json::to_value(sweep_schema()).unwrap();
     schema["orbitals"][0]["entity"]["fields"].as_array_mut().unwrap().extend([
@@ -1202,7 +1202,7 @@ fn derived_sweep_kernel() -> (std::sync::Arc<orbital_core_runtime::kernel::Runti
     let kernel = orbital_core_runtime::kernel::RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         rows.clone() as std::sync::Arc<dyn EntitySource>,
-        crate::support::config(),
+        config,
     );
     kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
     rows.create("Budget", &from_json_value(&json!({ "id": "b1", "holder": "someone", "markedAt": "", "used": 9 })).unwrap()).unwrap();
@@ -1211,7 +1211,7 @@ fn derived_sweep_kernel() -> (std::sync::Arc<orbital_core_runtime::kernel::Runti
 
 #[test]
 fn a_program_steps_server_stamp_is_admitted_when_the_kernel_recomputes_a_stale_derived_field() {
-    let (kernel, rows) = derived_sweep_kernel();
+    let (kernel, rows) = derived_sweep_kernel(crate::support::config());
     let progress = kernel.program_turn().start_dispatch_tick("Sweep", None, "scan").unwrap();
     orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
         orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)
@@ -1222,7 +1222,7 @@ fn a_program_steps_server_stamp_is_admitted_when_the_kernel_recomputes_a_stale_d
 
 #[test]
 fn control_a_viewers_server_stamp_stays_refused_when_a_derived_field_is_recomputed() {
-    let (kernel, rows) = derived_sweep_kernel();
+    let (kernel, rows) = derived_sweep_kernel(crate::support::threads_config());
     let _sink = crate::support::hosted(&kernel, {
         let rows = std::sync::Arc::clone(&rows);
         std::sync::Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)))
@@ -1510,7 +1510,7 @@ impl Hosted {
             // A `call-service` parks the step on the host; with no handler it fails the step instead.
             orbital_core_runtime::config::KernelConfig {
                 service_handler: Some(std::sync::Arc::new(orbital_core_runtime::resumable::HostAnswered) as std::sync::Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
-                ..crate::support::config()
+                ..crate::support::threads_config()
             },
         );
         kernel.register_schema(schema).unwrap();
@@ -2056,7 +2056,7 @@ mod a_read_still_in_flight_from_before_the_rows_write_landed {
 
     fn served() -> Served {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), crate::support::config());
+        let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), crate::support::threads_config());
         kernel.register_schema(program()).unwrap();
         let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
         let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(

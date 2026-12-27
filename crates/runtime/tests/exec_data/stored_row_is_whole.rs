@@ -45,7 +45,7 @@ fn schema() -> OrbitalSchema {
 /// The fetch's effect result and the rows its success emit delivered, for one stored row.
 fn list_one(row: serde_json::Value) -> (Option<String>, Option<Value>) {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, crate::support::config());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, crate::support::threads_config());
     kernel.register_schema(schema()).unwrap();
     let _sink = crate::support::hosted(&kernel, Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| match request {
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(vec![Arc::new(v(row.clone()))])),

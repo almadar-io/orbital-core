@@ -139,8 +139,8 @@ impl MemoryStoreApi {
     pub fn bind_collection(&self, entity_type: &str, collection: &str) {
         self.source.bind_collection(entity_type, collection);
     }
-    pub fn clear(&self) {
-        self.source.clear();
+    pub fn clear(&self) -> Result<(), String> {
+        self.source.clear()
     }
     pub fn snapshot(&self) -> Result<String, String> {
         let rows: Result<BTreeMap<_, _>, String> = self
@@ -295,7 +295,7 @@ mod tests {
         assert!(store.write_batch(r#"{"ops":[]}"#).is_err());
         assert_eq!(decoded(store.snapshot()), json!({}));
         store.create("Note", "{}").unwrap();
-        store.clear();
+        store.clear().unwrap();
         assert_eq!(decoded(store.snapshot()), json!({}));
         assert_eq!(decoded(store.create("Note", "{}"))["id"], "notes-2");
         assert_eq!(

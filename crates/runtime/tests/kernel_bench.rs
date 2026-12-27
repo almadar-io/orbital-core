@@ -108,7 +108,11 @@ fn store_program() -> OrbitalSchema {
 }
 
 fn kernel_over(source: Arc<dyn EntitySource>, schema: OrbitalSchema) -> Arc<RuntimeKernel> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source, crate::support::config());
+    kernel_on(source, schema, crate::support::config())
+}
+
+fn kernel_on(source: Arc<dyn EntitySource>, schema: OrbitalSchema, config: orbital_core_runtime::config::KernelConfig) -> Arc<RuntimeKernel> {
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source, config);
     kernel.register_schema(schema).unwrap();
     kernel
 }
@@ -189,7 +193,7 @@ fn session_step() {
 #[ignore = "G-ORBITAL-CORE-259: benchmark, run by name"]
 fn store_step() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let kernel = kernel_over(Arc::new(HostAnswered) as Arc<dyn EntitySource>, store_program());
+    let kernel = kernel_on(Arc::new(HostAnswered) as Arc<dyn EntitySource>, store_program(), crate::support::threads_config());
     let _sink = support::hosted(&kernel, support::answers(|_, request: &IoRequest| match request {
         IoRequest::CreateRow { data, .. } => IoAnswer::Row(Ok(data.clone())),
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
@@ -207,7 +211,7 @@ fn store_step() {
 /// The keyed program on a kernel whose host runs its owners, as the native server's is: each `Line` row is a scheduler's.
 fn served_keyed_kernel() -> Arc<RuntimeKernel> {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = kernel_over(store.clone(), keyed_program());
+    let kernel = kernel_on(store.clone(), keyed_program(), crate::support::threads_config());
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
         store,

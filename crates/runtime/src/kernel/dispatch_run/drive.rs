@@ -1154,7 +1154,7 @@ mod run_entry_tests {
     /// A kernel a native host serves, as a shipped host does: its owners run on scheduler threads, not its caller's.
     fn kernel() -> (Arc<crate::kernel::RuntimeKernel>, Arc<crate::os_host::OsHandles>) {
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
-        let kernel = crate::kernel::RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), crate::support::config());
+        let kernel = crate::kernel::RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), crate::support::threads_config());
         let handles = Arc::new(crate::os_host::OsHandles::default());
         let native = Arc::new(crate::native_host::NativeHost::new(
             store,

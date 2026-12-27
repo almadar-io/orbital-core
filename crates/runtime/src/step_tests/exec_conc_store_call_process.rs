@@ -195,7 +195,7 @@ struct Served {
 /// The program on a kernel whose host runs its owners: every keyed, routed `os/*` ask defers and is recorded with its
 /// call site, and every completion's dispatch is reported by its event.
 fn served() -> Served {
-    served_as(crate::support::config())
+    served_as(crate::support::threads_config())
 }
 
 fn served_as(config: orbital_core_runtime::config::KernelConfig) -> Served {
@@ -614,7 +614,7 @@ fn handshake_while_awaiting(awaiting: &[&str]) -> Looked {
     let now = Arc::new(std::sync::atomic::AtomicU32::new(1_000));
     let read = Arc::clone(&now);
     let clock: orbital_core_runtime::config::DispatchClock = Arc::new(move || f64::from(read.load(std::sync::atomic::Ordering::SeqCst)));
-    let served = served_as(orbital_core_runtime::config::KernelConfig { clock: Some(clock), ..crate::support::config() });
+    let served = served_as(orbital_core_runtime::config::KernelConfig { clock: Some(clock), ..crate::support::threads_config() });
     let boot = payload(json!({ "_awaitingInit": awaiting }));
     crate::support::door::run(&served.kernel.host_turn(None), "Desk", None, "QSEEN", boot).expect("the program's mount was posted");
     let asker = desk_on_a_thread(&served, "tab-a", "SIGN_IN");
@@ -649,7 +649,7 @@ fn a_driver_reads_the_clock_as_it_is_when_it_is_asked() {
     let at = Arc::new(std::sync::atomic::AtomicU32::new(1_000));
     let read = Arc::clone(&at);
     let clock: orbital_core_runtime::config::DispatchClock = Arc::new(move || f64::from(read.load(std::sync::atomic::Ordering::SeqCst)));
-    let served = served_as(orbital_core_runtime::config::KernelConfig { clock: Some(clock), ..crate::support::config() });
+    let served = served_as(orbital_core_runtime::config::KernelConfig { clock: Some(clock), ..crate::support::threads_config() });
     let asker = desk_on_a_thread(&served, "tab-a", "TWO_READS");
     let first = deferred_for(&served, &frame(0));
     at.store(9_000, std::sync::atomic::Ordering::SeqCst);

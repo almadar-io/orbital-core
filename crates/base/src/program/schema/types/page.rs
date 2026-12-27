@@ -269,6 +269,14 @@ pub enum PageIndexing {
     Noindex,
 }
 
+impl PageIndexing {
+    /// Whether a page's document tells search engines to leave it out: it declares `noindex`, or it refuses the
+    /// anonymous viewer.
+    pub fn excludes(access: Option<PageAccess>, indexing: Option<Self>) -> bool {
+        PageAccess::requires_viewer(access) || indexing == Some(Self::Noindex)
+    }
+}
+
 /// A page metadata value: a literal, or `(i18n/t "key")` resolved against the
 /// route's locale. Nothing else may bind (no entity/config/viewer frame).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

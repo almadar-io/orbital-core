@@ -50,7 +50,8 @@
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     #[test]
     fn a_guest_of_an_opener_with_no_shareable_queue_is_refused_not_queued() {
-        let (opener, guest) = (kernel(), kernel());
+        // The opener is served by another kernel's sink, whose lane is not the opener's own queue.
+        let (opener, guest, other) = (kernel(), kernel(), kernel());
         let native = Arc::new(crate::native_host::NativeHost::new(
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
@@ -59,11 +60,10 @@
         ));
         let sink = Arc::new(
             crate::os_host::completion::KernelCompletionSink::new(
-                Arc::clone(&opener),
+                Arc::clone(&other),
                 native,
                 Arc::new(|_: &crate::resumable::CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>| {}),
-            )
-            .on_calling_thread(),
+            ),
         );
         let served: Arc<dyn OwnerRunner> = sink.clone();
         opener.serve_owners(Arc::downgrade(&served));

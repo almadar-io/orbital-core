@@ -450,7 +450,7 @@ impl Waiting {
     /// `calling_thread`: no scheduler thread serves the kernel's owners (EXEC-CONC-2).
     fn new(calling_thread: bool, max_age_ms: Option<u64>) -> Waiting {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config_on(calling_thread));
         kernel.register_schema(waiting_program(max_age_ms)).unwrap();
         let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
         let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -476,7 +476,7 @@ impl Waiting {
         };
         let done = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
         let sink = KernelCompletionSink::new(kernel.clone(), answer, done);
-        let sink = Arc::new(if calling_thread { sink.on_calling_thread() } else { sink });
+        let sink = Arc::new(sink);
         handles.completions.set_sink(sink.clone());
         Waiting { kernel, sink, asked, crash, _handles: handles }
     }

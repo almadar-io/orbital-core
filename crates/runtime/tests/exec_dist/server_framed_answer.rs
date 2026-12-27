@@ -189,3 +189,37 @@ fn control_a_different_answer_frames_different_bytes() {
     other.emitted_events.retain(|e| e.event == "NOTE");
     assert_ne!(server.kernel().framed_answer(other).unwrap().1, server.kernel().framed_answer(response).unwrap().1);
 }
+
+#[test]
+fn the_kernel_shapes_an_answer_as_asked() {
+    use orbital_core_base::value::Value;
+    let server = server();
+    let response = go(&server);
+    let Value::Object(framed) = server.kernel().shaped_answer(response.clone(), None, true).unwrap() else { panic!("a record") };
+    assert!(framed.contains_key("framed") && !framed.contains_key("emittedEvents"), "framed: {framed:?}");
+    let Value::Object(streamed) = server.kernel().shaped_answer(response.clone(), Some(Vec::new()), false).unwrap() else { panic!("a record") };
+    assert!(streamed.contains_key("items") && streamed.contains_key("success"), "streamed: {streamed:?}");
+    let Value::Object(plain) = server.kernel().shaped_answer(response, None, false).unwrap() else { panic!("a record") };
+    assert!(!plain.contains_key("items") && !plain.contains_key("framed"), "control: {plain:?}");
+}
+
+#[test]
+fn the_kernel_reads_what_a_host_is_asked() {
+    use orbital_core_base::value::{Value, ValueMap};
+    use orbital_core_runtime::kernel::request::{live_ask_options, RequestAsk, RowSetAsk};
+    assert!(live_ask_options(&[Value::from("c1")]).is_err(), "options that are no record are refused");
+    assert!(live_ask_options(&[]).unwrap().is_empty(), "control: none stated");
+
+    let options = |framed: Value| ValueMap::from_iter([("orbital".into(), Value::from("Main")), ("event".into(), Value::from("GO")), ("framed".into(), framed)]);
+    assert!(RequestAsk::read(&Value::Null, &options(Value::from("yes"))).is_err());
+    let asked = RequestAsk::read(&Value::Null, &options(Value::Bool(true))).expect("control: a boolean flag");
+    assert!(asked.framed && asked.orbital == "Main");
+
+    let extra = Value::object(ValueMap::from_iter([("limit".into(), Value::from("1"))]));
+    assert!(RowSetAsk::read(&[Value::Null, extra]).is_err(), "only clientId is an option");
+    let named = Value::object(ValueMap::from_iter([("clientId".into(), Value::from("tab"))]));
+    let args = [Value::Null, named];
+    let ask = RowSetAsk::read(&args).expect("control: a client id");
+    assert_eq!(ask.client.as_deref(), Some("tab"));
+    assert!(ask.reference().is_err(), "a null is no reference");
+}

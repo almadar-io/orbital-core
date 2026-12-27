@@ -16,6 +16,10 @@ fn as_value(json: &serde_json::Value) -> Value {
 }
 
 fn kernel() -> Arc<RuntimeKernel> {
+    kernel_reading(json!(["!=", "@user.id", ""]))
+}
+
+fn kernel_reading(note_read: serde_json::Value) -> Arc<RuntimeKernel> {
     let sample = |event: &str, request: serde_json::Value| {
         json!({ "from": "idle", "to": "idle", "event": event, "effects": [
             ["store/sample", request, { "emit": { "success": "SAMPLED", "failure": "REFUSED" } }]
@@ -26,7 +30,7 @@ fn kernel() -> Arc<RuntimeKernel> {
         "typeContractVersion": 1,
         "orbitals": [
             { "name": "Notes",
-              "entity": { "name": "Note", "persistence": "persistent", "read_policy": ["!=", "@user.id", ""],
+              "entity": { "name": "Note", "persistence": "persistent", "read_policy": note_read,
                   "fields": [{ "name": "id", "type": "string" }, { "name": "due", "type": "string" }, { "name": "rank", "type": "number" }] },
               "traits": [{ "name": "NoteList", "linkedEntity": "Note",
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] },
@@ -64,6 +68,24 @@ fn after(session: Option<&str>, event: &str) -> serde_json::Value {
     };
     crate::support::door::run(&turn, "Sampler", None, event, Value::Null).unwrap();
     serde_json::to_value(&turn.snapshot_trait("Sampler", None).entity).unwrap()
+}
+
+#[test]
+fn rows_the_read_policy_hides_are_counted_beside_the_rows_read() {
+    let kernel = kernel_reading(json!(["=", "@entity.due", "later"]));
+    let turn = kernel.program_turn();
+    crate::support::door::run(&turn, "Sampler", None, "SAMPLE", Value::Null).unwrap();
+    let state = serde_json::to_value(&turn.snapshot_trait("Sampler", None).entity).unwrap();
+    assert_eq!(state["got"]["sampled"], 1.0, "{state}");
+    assert_eq!(state["got"]["hidden"], 2.0, "the misfitting row n2 is hidden, and the answer says so: {state}");
+    assert_eq!(state["got"]["misfits"], json!([]), "{state}");
+}
+
+#[test]
+fn control_a_policy_that_admits_every_row_hides_none() {
+    let state = after(None, "SAMPLE");
+    assert_eq!(state["got"]["sampled"], 3.0, "{state}");
+    assert_eq!(state["got"]["hidden"], 0.0, "{state}");
 }
 
 #[test]

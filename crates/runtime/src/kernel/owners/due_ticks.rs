@@ -49,6 +49,8 @@ pub enum DueTickSent {
     GivenUp,
     /// The asking turn is part of what the tick's open firing waits on: nothing is sent (EXEC-CONC-14).
     SelfWait,
+    /// A `.lolo` driver runs this host's ticks: the tick is held for it and not sent.
+    Held,
 }
 
 /// The due ticks sent to the program's mailbox (P-058 L4), each from its send until its dispatch ends, and the firings
@@ -553,6 +555,9 @@ impl RuntimeKernel {
 
     fn send_due_tick_asked(&self, trait_name: &str, tick: &str, waiter: Option<Box<DueWaiter>>, asked_by_host: Option<u64>, how: Deposit, join: Option<u64>) -> DueTickSent {
         let pool = self.owner_pool();
+        if self.hold_due_tick_for_driver(trait_name, tick) {
+            return DueTickSent::Held;
+        }
         let key = (trait_name.to_string(), tick.to_string());
         if pool.due_ticks.is_given_up(&Restarted::Tick(key.0.clone(), key.1.clone())) {
             return DueTickSent::GivenUp;

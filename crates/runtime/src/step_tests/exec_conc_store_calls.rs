@@ -78,7 +78,7 @@ struct Served {
 }
 
 fn served() -> Served {
-    serving(crate::support::config())
+    serving(crate::support::threads_config())
 }
 
 /// `call-service` reaches the host only on a kernel configured with a service handler: without one the executor fails
@@ -86,7 +86,7 @@ fn served() -> Served {
 fn served_answering_calls() -> Served {
     serving(orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
-        ..crate::support::config()
+        ..crate::support::threads_config()
     })
 }
 
@@ -630,7 +630,7 @@ fn served_on_a_clock() -> (Served, Arc<std::sync::atomic::AtomicU64>) {
     let now = Arc::new(std::sync::atomic::AtomicU64::new(1_000));
     let read = Arc::clone(&now);
     let clock: orbital_core_runtime::config::DispatchClock = Arc::new(move || read.load(std::sync::atomic::Ordering::SeqCst) as f64);
-    let served = serving(orbital_core_runtime::config::KernelConfig { clock: Some(clock), ..crate::support::config() });
+    let served = serving(orbital_core_runtime::config::KernelConfig { clock: Some(clock), ..crate::support::threads_config() });
     served.kernel.set_session_pending(Arc::new(orbital_core_runtime::os_host::completion::OsSessionPending::new(
         Arc::clone(&served._handles.completions),
         Arc::clone(&served.sink),

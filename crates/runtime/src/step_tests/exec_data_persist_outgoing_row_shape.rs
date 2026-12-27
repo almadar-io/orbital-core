@@ -59,7 +59,11 @@ fn schema() -> OrbitalSchema {
 }
 
 fn kernel(cache: &Arc<InMemoryEntityCache>) -> std::sync::Arc<RuntimeKernel> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, crate::support::config());
+    kernel_on(cache, crate::support::config())
+}
+
+fn kernel_on(cache: &Arc<InMemoryEntityCache>, config: orbital_core_runtime::config::KernelConfig) -> std::sync::Arc<RuntimeKernel> {
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, config);
     kernel.register_schema(schema()).unwrap();
     kernel
 }
@@ -101,7 +105,7 @@ fn a_create_whose_non_nullable_field_is_null_is_refused_before_the_store_is_aske
 #[test]
 fn control_the_same_row_already_stored_fails_the_read_with_the_same_message() {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = kernel(&cache);
+    let kernel = kernel_on(&cache, crate::support::threads_config());
     let _sink = crate::support::hosted(&kernel, Arc::new(crate::support::Answers(|_: &_, request: &IoRequest| match request {
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(vec![Arc::new(v(misfit_row()))])),
         IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("listed".into()),
@@ -240,7 +244,7 @@ fn shapeless_kernel(cache: &Arc<InMemoryEntityCache>) -> std::sync::Arc<RuntimeK
     }))
     .unwrap();
     // Report: Enforce refuses this shapeless program at load; the subject is the run-time path it reaches under Report.
-    let config = orbital_core_runtime::config::KernelConfig { load_check: orbital_core_runtime::config::LoadCheck::Report, ..crate::support::config() };
+    let config = orbital_core_runtime::config::KernelConfig { load_check: orbital_core_runtime::config::LoadCheck::Report, ..crate::support::threads_config() };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, config);
     kernel.register_schema(schema).unwrap();
     kernel

@@ -118,6 +118,16 @@ pub enum ContractQuery {
         #[serde(rename = "trait")]
         trait_name: String,
     },
+    /// Where the `UI:` key a host's event bus raised goes, on a page that holds `traits` (EXEC-ENDPOINT-3b).
+    BusRoute {
+        key: String,
+        #[serde(default)]
+        source: Option<BusEventSource>,
+        /// The guest trait whose paint raised the key.
+        #[serde(default)]
+        painter: Option<String>,
+        traits: Vec<String>,
+    },
     /// Every registered trait's surface (transitions without their guards: `TraitSurface` answers those) and the entities
     /// whose rows live in the browser.
     ProgramSurface,
@@ -147,6 +157,68 @@ pub enum ContractQuery {
         #[serde(default)]
         client: Option<bool>,
     },
+}
+
+/// What a host does with a key its bus raised: dispatch one trait, hand the kernel the bare emit, or nothing.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum BusRoute {
+    Dispatch {
+        #[serde(rename = "trait")]
+        trait_name: String,
+        event: String,
+    },
+    Deliver { event: String },
+    Unheard,
+}
+
+/// The `listens` of `def`, a trait of `orbital_name`, with each source's orbital resolved.
+fn surface_listens(def: &TraitDefinition, orbital_name: &str) -> Vec<SurfaceListen> {
+    def.listens
+        .iter()
+        .flat_map(|listens| listens.iter())
+        .map(|listen| SurfaceListen {
+            event: listen.event.to_string(),
+            source: match &listen.source {
+                None | Some(orbital_core_base::schema::ListenSource::Any) => None,
+                Some(orbital_core_base::schema::ListenSource::Trait { trait_name, .. }) => {
+                    Some(SurfaceListenSource {
+                        orbital: orbital_name.to_string(),
+                        trait_name: trait_name.clone(),
+                    })
+                }
+                Some(orbital_core_base::schema::ListenSource::Orbital {
+                    orbital,
+                    trait_name,
+                    ..
+                }) => Some(SurfaceListenSource {
+                    orbital: orbital.clone(),
+                    trait_name: trait_name.clone(),
+                }),
+            },
+        })
+        .collect()
+}
+
+/// Whether `def` has a transition on `event` that a host may raise: a lifecycle event is not one.
+fn takes_event(def: &TraitDefinition, event: &str) -> bool {
+    crate::effects::response::LifecycleEvent::parse(event).is_none()
+        && def.state_machine.transitions.iter().any(|t| t.event == event)
+}
+
+fn paints_guest_views(def: &TraitDefinition) -> Result<bool, orbital_core_base::serde_walk::WalkError> {
+    for effect in def.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten()) {
+        if holds_guest_view(effect)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The event of the qualified key tail `<orbital>.<trait>.<event>` when it names this trait.
+fn event_of_key<'a>(tail: &'a str, orbital: &str, trait_name: &str) -> Option<&'a str> {
+    tail.strip_prefix(orbital)?.strip_prefix('.')?.strip_prefix(trait_name)?.strip_prefix('.')
 }
 
 /// The emitter a listen hears, its orbital resolved: the declared one, else the listening trait's own.
@@ -271,6 +343,8 @@ pub struct PageSurface {
     pub access: Option<PageAccess>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub indexing: Option<PageIndexing>,
+    /// [`PageIndexing::excludes`]: what a host writes as the robots directive.
+    pub noindex: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<PageHead>,
 }
@@ -421,6 +495,9 @@ impl RuntimeKernel {
             }
             ContractQuery::EntityOwner { entity } => json(&self.entity_owner_orbital(&entity)),
             ContractQuery::TraitSurface { trait_name } => json(&self.trait_surface(&trait_name)?),
+            ContractQuery::BusRoute { key, source, painter, traits } => {
+                json(&self.bus_route(&key, source.as_ref(), painter.as_deref(), &traits)?)
+            }
             ContractQuery::ProgramSurface => json(&self.program_surface()?),
             ContractQuery::RegisteredPrograms => {
                 json(&self.registered_programs().iter().map(|program| program.name.as_str()).collect::<Vec<_>>())
@@ -470,6 +547,53 @@ impl RuntimeKernel {
         let scoped = crate::embed::eval_wire::scope_rows(rows.to_vec(), policy, None, Default::default(), &ctx, entity)?;
         let scoped = orbital_core_base::js_readable::to_js_readable_json(&scoped)?;
         from_json_str(&scoped).map_err(|e| format!("parse scoped rows: {e}"))
+    }
+
+    /// [`ContractQuery::BusRoute`]. An echo this kernel dispatched is already delivered. A guest's emit reaches only the
+    /// trait in whose scope it was raised that paints guest views, as `<Painter>.<EVENT>`. A qualified key dispatches the
+    /// trait it names when that trait takes the event or a page trait listens to it; a bare name is an emit.
+    pub fn bus_route(&self, key: &str, source: Option<&BusEventSource>, painter: Option<&str>, traits: &[String]) -> Result<BusRoute, String> {
+        let Some(tail) = key.strip_prefix("UI:") else {
+            return Ok(BusRoute::Unheard);
+        };
+        let program = self.program();
+        let echo = source.is_some_and(|s| {
+            s.dispatched == Some(true) && s.r#trait.as_deref().is_some_and(|t| program.trait_definitions.contains_key(t))
+        });
+        if echo {
+            return Ok(BusRoute::Unheard);
+        }
+        let mut bare = false;
+        for name in traits {
+            let def = program.trait_definitions.get(name).ok_or_else(|| format!("unknown trait: {name}"))?;
+            let orbital = program
+                .trait_homes
+                .get(name)
+                .and_then(|(schema, index)| program.schemas.get(schema)?.orbitals.get(*index))
+                .ok_or_else(|| format!("no orbital declares trait {name}"))?;
+            let own = event_of_key(tail, &orbital.name, name);
+            if let Some(painter) = painter {
+                if let Some(event) = own {
+                    if paints_guest_views(def).map_err(|e| format!("effects of {name}: {e}"))? {
+                        return Ok(BusRoute::Dispatch { trait_name: name.clone(), event: format!("{painter}.{event}") });
+                    }
+                }
+                continue;
+            }
+            if let Some(event) = own.filter(|event| takes_event(def, event)) {
+                return Ok(BusRoute::Dispatch { trait_name: name.clone(), event: event.to_string() });
+            }
+            bare |= takes_event(def, tail);
+            for listen in surface_listens(def, &orbital.name) {
+                if let Some(from) = &listen.source {
+                    if event_of_key(tail, &from.orbital, &from.trait_name) == Some(listen.event.as_str()) {
+                        return Ok(BusRoute::Dispatch { trait_name: from.trait_name.clone(), event: listen.event.clone() });
+                    }
+                }
+                bare |= listen.event == tail;
+            }
+        }
+        Ok(if bare { BusRoute::Deliver { event: tail.to_string() } } else { BusRoute::Unheard })
     }
 
     /// The surface of the registered trait `trait_name`; an unknown or ambiguous trait is an error.
@@ -542,38 +666,8 @@ impl RuntimeKernel {
                 });
             }
         }
-        let mut paints_guest_views = false;
-        for effect in machine.transitions.iter().flat_map(|t| t.effects.iter().flatten()) {
-            if holds_guest_view(effect).map_err(|e| format!("effects of {trait_name}: {e}"))? {
-                paints_guest_views = true;
-                break;
-            }
-        }
-        let listens = def
-            .listens
-            .iter()
-            .flat_map(|listens| listens.iter())
-            .map(|listen| SurfaceListen {
-                event: listen.event.to_string(),
-                source: match &listen.source {
-                    None | Some(orbital_core_base::schema::ListenSource::Any) => None,
-                    Some(orbital_core_base::schema::ListenSource::Trait { trait_name, .. }) => {
-                        Some(SurfaceListenSource {
-                            orbital: orbital_name.to_string(),
-                            trait_name: trait_name.clone(),
-                        })
-                    }
-                    Some(orbital_core_base::schema::ListenSource::Orbital {
-                        orbital,
-                        trait_name,
-                        ..
-                    }) => Some(SurfaceListenSource {
-                        orbital: orbital.clone(),
-                        trait_name: trait_name.clone(),
-                    }),
-                },
-            })
-            .collect();
+        let paints_guest_views = paints_guest_views(def).map_err(|e| format!("effects of {trait_name}: {e}"))?;
+        let listens = surface_listens(def, orbital_name);
         let emits = def
             .emits
             .iter()
@@ -646,6 +740,7 @@ impl RuntimeKernel {
                     description: page.description.clone(),
                     access: page.access,
                     indexing: page.indexing,
+                    noindex: PageIndexing::excludes(page.access, page.indexing),
                     head: page.head.clone(),
                 });
             }
@@ -895,6 +990,32 @@ mod tests {
             false,
             "control: the words in a paint's text are not a guest-view node"
         );
+        let guest = |key: &str| ask(&kernel, json!({ "kind": "busRoute", "key": key, "painter": "Painter", "traits": ["Host", "Plain"] }));
+        assert_eq!(guest("UI:Stage.Host.ASK"), json!({ "kind": "dispatch", "trait": "Host", "event": "Painter.ASK" }));
+        assert_eq!(guest("UI:Stage.Plain.ASK"), json!({ "kind": "unheard" }));
+        assert_eq!(guest("UI:ASK"), json!({ "kind": "unheard" }));
+    }
+
+    /// EXEC-ENDPOINT-3b.
+    #[test]
+    fn a_bus_key_is_routed_by_what_the_page_traits_declare() {
+        let k = surface_kernel();
+        let route = |key: &str, source: serde_json::Value| ask(&k, json!({ "kind": "busRoute", "key": key, "source": source, "traits": ["Gate"] }));
+        let click = |key: &str| route(key, serde_json::Value::Null);
+        assert_eq!(click("UI:Door.Gate.OPEN"), json!({ "kind": "dispatch", "trait": "Gate", "event": "OPEN" }));
+        assert_eq!(click("UI:Door.Bell.PING"), json!({ "kind": "dispatch", "trait": "Bell", "event": "PING" }));
+        assert_eq!(click("UI:OPEN"), json!({ "kind": "deliver", "event": "OPEN" }));
+        assert_eq!(click("UI:PING"), json!({ "kind": "deliver", "event": "PING" }));
+        for unheard in ["UI:Door.Gate.INIT", "UI:INIT", "UI:UNRELATED", "UI:Door.Other.OPEN", "SERVER:OPEN"] {
+            assert_eq!(click(unheard), json!({ "kind": "unheard" }), "{unheard}");
+        }
+        assert_eq!(route("UI:OPEN", json!({ "trait": "Gate", "dispatched": true })), json!({ "kind": "unheard" }));
+        assert_eq!(route("UI:OPEN", json!({ "trait": "Elsewhere", "dispatched": true })), json!({ "kind": "deliver", "event": "OPEN" }));
+        assert_eq!(
+            ask(&k, json!({ "kind": "busRoute", "key": "UI:Door.Gate.OPEN", "painter": "Guest", "traits": ["Gate"] })),
+            json!({ "kind": "unheard" }),
+            "control: a guest's emit reaches no trait that paints no guest view"
+        );
     }
 
     #[test]
@@ -1128,8 +1249,8 @@ mod tests {
         .unwrap();
         kernel.set_lazy_source(Arc::new(crate::HostReadLazy));
         kernel.register_schema(site).unwrap();
-        let detail = json!({ "name": "Detail", "path": "/items/:id", "title": ["i18n/t", "items.detail"], "description": "One item" });
-        let home = json!({ "name": "Home", "path": "/", "access": "authenticated", "indexing": "noindex",
+        let detail = json!({ "name": "Detail", "path": "/items/:id", "title": ["i18n/t", "items.detail"], "description": "One item", "noindex": false });
+        let home = json!({ "name": "Home", "path": "/", "access": "authenticated", "indexing": "noindex", "noindex": true,
             "head": { "title": "Home", "alternates": [{ "locale": "en", "path": "/" }], "image": "https://example.org/a.png" } });
         assert_eq!(ask(&kernel, json!({ "kind": "programSurface" }))["pages"], json!([detail, home]), "a lazy page is not listed before it loads");
         let programs = || ask(&kernel, json!({ "kind": "registeredPrograms" }));
@@ -1152,7 +1273,7 @@ mod tests {
         assert_eq!(programs(), json!(["About", "App", "Site"]), "a loaded lazy page that binds no trait still names its program");
         assert_eq!(
             ask(&kernel, json!({ "kind": "programSurface" }))["pages"],
-            json!([{ "name": "AboutPage", "path": "/about" }, detail, home]),
+            json!([{ "name": "AboutPage", "path": "/about", "noindex": false }, detail, home]),
             "in program-name order, whatever order they registered in"
         );
     }

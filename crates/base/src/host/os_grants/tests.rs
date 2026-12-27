@@ -19,6 +19,15 @@ fn allows(grants: &OsGrants, path: &str, mode: FsMode) -> bool {
 }
 
 #[test]
+fn a_guests_home_cwd_is_resolved_or_refused() {
+    let homed = OsAnchors { home: Some("/h".into()), ..OsAnchors::default() };
+    assert_eq!(homed.guest_cwd("~/x").as_deref(), Ok("/h/x"));
+    assert_eq!(homed.guest_cwd("~").as_deref(), Ok("/h"));
+    assert!(OsAnchors::default().guest_cwd("~/x").is_err(), "no home: refused, never a directory named ~");
+    assert_eq!(OsAnchors::default().guest_cwd("/w").as_deref(), Ok("/w"), "control: a path that needs no home");
+}
+
+#[test]
 fn empty_grants_deny_everything() {
     let g = OsGrants::default();
     assert!(g.is_empty());

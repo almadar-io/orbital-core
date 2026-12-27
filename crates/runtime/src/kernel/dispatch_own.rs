@@ -182,7 +182,7 @@ mod tests {
 
     fn serve(program: &serde_json::Value, calling_thread: bool) -> Served {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config_on(calling_thread));
         kernel.register_schema(from_json_value(program).expect("the program reads")).expect("the program registers");
         let asked = Arc::new(Mutex::new(Vec::new()));
         let handles = Arc::new(crate::os_host::OsHandles::default());
@@ -199,7 +199,7 @@ mod tests {
         let live = Arc::new(Mutex::new(Vec::new()));
         let published = Arc::clone(&live);
         let sink = KernelCompletionSink::new(Arc::clone(&kernel), answerer, Arc::new(done)).publishing_live(move |items| published.lock().push(items));
-        let sink = Arc::new(if calling_thread { sink.on_calling_thread() } else { sink });
+        let sink = Arc::new(sink);
         handles.completions.set_sink(sink.clone());
         let schedule = Schedule::new();
         schedule.run_free();

@@ -28,7 +28,7 @@
         fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
             self.0.delete(entity_type, id)
         }
-        fn clear(&self) {
+        fn clear(&self) -> Result<(), String> {
             self.0.clear()
         }
         fn count(&self) -> Result<usize, String> {
@@ -88,7 +88,7 @@
         fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
             self.0.delete(entity_type, id)
         }
-        fn clear(&self) {
+        fn clear(&self) -> Result<(), String> {
             self.0.clear()
         }
         fn count(&self) -> Result<usize, String> {

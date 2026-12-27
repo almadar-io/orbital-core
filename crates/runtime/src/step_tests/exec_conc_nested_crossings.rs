@@ -49,17 +49,17 @@ fn program() -> OrbitalSchema {
     .unwrap()
 }
 
-fn config() -> orbital_core_runtime::config::KernelConfig {
+fn config(calling_thread: bool) -> orbital_core_runtime::config::KernelConfig {
     orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
-        ..crate::support::config()
+        ..crate::support::config_on(calling_thread)
     }
 }
 
 /// The program on a kernel whose host serves its owners, and the host's answerer.
 fn served() -> (Arc<RuntimeKernel>, Arc<dyn CompletionAnswerer>, Arc<KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config(false));
     kernel.register_schema(program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -195,7 +195,7 @@ struct Asking {
 
 fn asking(calling_thread: bool) -> Asking {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config(calling_thread));
     kernel.register_schema(nested_program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -221,7 +221,7 @@ fn asking(calling_thread: bool) -> Asking {
         Arc::clone(&answer),
         Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {}),
     );
-    let sink = Arc::new(if calling_thread { sink.on_calling_thread() } else { sink });
+    let sink = Arc::new(sink);
     handles.completions.set_sink(sink.clone());
     if !calling_thread {
         let _ = kernel.start_owners();

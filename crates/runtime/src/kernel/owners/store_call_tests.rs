@@ -68,6 +68,7 @@
     /// [`served_configured`] over a store the test holds.
     fn served_over(store: Arc<dyn EntitySource>, calling_thread: bool, program: serde_json::Value, config: crate::config::KernelConfig) -> Arc<RuntimeKernel> {
         let schema = from_json_value(&program).unwrap();
+        let config = crate::config::KernelConfig { scheduler: crate::support::config_on(calling_thread).scheduler, ..config };
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(crate::os_host::OsHandles::default());
@@ -82,7 +83,7 @@
             native,
             Arc::new(|_: &crate::resumable::CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>| {}),
         );
-        let sink = Arc::new(if calling_thread { sink.on_calling_thread() } else { sink });
+        let sink = Arc::new(sink);
         handles.completions.set_sink(sink.clone());
         std::mem::forget(sink);
         std::mem::forget(handles);
@@ -2140,7 +2141,7 @@
     fn deferring(program: serde_json::Value) -> Deferring {
         let schema = from_json_value(&program).unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::threads_config());
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(crate::os_host::OsHandles::default());
         let native = Arc::new(crate::native_host::NativeHost::new(

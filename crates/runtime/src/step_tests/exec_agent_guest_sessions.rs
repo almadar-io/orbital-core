@@ -2492,6 +2492,31 @@ mod host_ticks_unwatched_guests {
         kernel
     }
 
+    struct CwdHosting(Arc<CountingHost>, Arc<std::sync::Mutex<Vec<Option<String>>>>);
+
+    impl GuestHosting for CwdHosting {
+        fn open(&self, _: GuestIntegrations, cwd: Option<&str>, _: &[(String, Option<String>)], _: bool) -> Arc<dyn GuestHost> {
+            self.1.lock().unwrap().push(cwd.map(str::to_string));
+            Arc::clone(&self.0) as Arc<dyn GuestHost>
+        }
+    }
+
+    #[test]
+    fn a_hosted_guests_home_cwd_reaches_its_host_resolved_or_the_open_is_refused() {
+        for (home, asked) in [(Some("/h"), vec![Some("/h/x".to_string())]), (None, Vec::new())] {
+            let kernel = opener(json!([{ "from": "idle", "to": "idle", "event": "GO", "effects": [
+                ["program/open", "@payload.program", { "split": true, "integrations": "live", "cwd": "~/x" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+            ] }]));
+            let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::new(crate::support::SCHEDULER));
+            let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let host = Arc::new(CountingHost { kernel: guest_kernel, counts: Arc::default() });
+            kernel.set_guest_hosting(Arc::new(CwdHosting(host, Arc::clone(&opened))));
+            kernel.set_os_anchors(orbital_core_base::os_grants::OsAnchors { home: home.map(Into::into), ..Default::default() });
+            crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", from_json_value(&json!({ "program": ticking_guest() })).unwrap()).unwrap();
+            assert_eq!(*opened.lock().unwrap(), asked, "home {home:?}");
+        }
+    }
+
     #[test]
     fn an_unwatched_split_guest_is_ticked_by_its_kernels_own_clock() {
         let counts = Arc::new(Counts::default());
@@ -7127,7 +7152,7 @@ mod navigate_into_a_calling_back_guest {
         use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelCompletionSink};
         use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes};
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::threads_config());
         kernel.register_schema(program).unwrap();
         let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
         let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -7369,7 +7394,7 @@ fn control_a_guest_opened_with_grants_is_answered_by_those_grants() {
             serde_json::Value::Null,
         );
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn orbital_core_runtime::entity_source::EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::new(crate::support::SCHEDULER));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::new(crate::support::THREADS));
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
         let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(

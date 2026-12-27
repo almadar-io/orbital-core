@@ -369,7 +369,7 @@ fn host_requests_with(
     let host_kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(HostAnswered),
-        KernelConfig::new(crate::support::SCHEDULER),
+        KernelConfig::new(crate::support::THREADS),
     );
     host_kernel
         .register_schema(schema(extra_fetch, "persistent"))
@@ -529,7 +529,7 @@ fn unordered_queries(declares_created_at: bool) -> Vec<(Option<orbital_core_runt
         }]
     }))
     .unwrap();
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(HostAnswered), KernelConfig::new(crate::support::SCHEDULER));
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(HostAnswered), KernelConfig::new(crate::support::THREADS));
     k.register_schema(schema).unwrap();
     let mut capabilities = QueryCapabilities::full();
     capabilities.orderable_fields = orbital_core_runtime::row_query::RowOrderableFields::Listed { fields: vec!["id".to_string()] };

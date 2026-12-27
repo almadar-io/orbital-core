@@ -1066,8 +1066,8 @@ impl RuntimeKernel {
         self.session_lives.expiry_moved();
     }
 
-    /// Free every quiet session whose streams have dropped or whose unconnected expiry passed: a host calls it when
-    /// work it reported pending ends, and on each tick pass.
+    /// Free every quiet session whose streams have dropped or whose unconnected expiry passed: the completion sink calls
+    /// it when a completion ends, and a tick pass calls it.
     pub fn free_quiet_sessions(&self) {
         let _call = self.host_drain();
         self.session_lives.free_quiet();

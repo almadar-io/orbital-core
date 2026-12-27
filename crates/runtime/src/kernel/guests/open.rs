@@ -830,6 +830,13 @@ impl crate::kernel::Turn<'_> {
         };
         let hosting = if local { None } else { self.kernel().guest_hosting() };
         check_guest_hosting(hosting.is_some(), asked_budget.is_some(), serve, split)?;
+        #[cfg(feature = "std")]
+        let cwd = match cwd {
+            Some(dir) if hosting.is_some() => Some(self.kernel().os_anchors().guest_cwd(&dir).map_err(|why| {
+                guest_refusal(orbital_core_base::os::OsErrorKind::NotFound, format!("program/open: {why}"))
+            })?),
+            other => other,
+        };
         let opener_egress = self.kernel().egress();
         let cost_meter = self.kernel().cost_meter();
         let guest_seq = Arc::clone(&self.kernel().guest_seq);

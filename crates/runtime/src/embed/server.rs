@@ -2185,7 +2185,7 @@ impl EmbeddedServer {
     /// reads it and closes it with.
     pub fn open_live_stream(&self, client: &str, since: Option<&str>) -> Result<u64, String> {
         let _call = self.kernel.host_drain();
-        let stream = self.kernel.open_live_stream(client, since).ok_or_else(|| format!("{client}: not a session id, or its asked end has not run"))?;
+        let stream = self.kernel.open_live_stream(client, since)?;
         let id = self.next_id();
         self.live_streams.lock().insert(id, stream);
         Ok(id)

@@ -2,6 +2,7 @@
 
 use super::RuntimeKernel;
 use crate::effects::response::EventResponse;
+use crate::effects::StreamItem;
 use orbital_core_base::blobs::{frame, BLOB_MARKER};
 use orbital_core_base::json_value::{js_json_bytes_with_repeats, value_json_string_with_defs};
 use orbital_core_base::value::{Value, ValueMap};
@@ -48,5 +49,33 @@ impl RuntimeKernel {
         drop(definitions);
         let body = frame(&js_json_bytes_with_repeats(&head), &blobs)?;
         Ok((head, body))
+    }
+
+    /// A judged answer as its asker's options name it: the response, with `items` (ending in the whole response) when
+    /// `stream` holds the items told so far, or `{ framed, rejections? }` when `framed`.
+    pub fn shaped_answer(&self, response: EventResponse, stream: Option<Vec<StreamItem>>, framed: bool) -> Result<Value, String> {
+        use orbital_core_base::value_serialize::to_value;
+        let items = match stream {
+            Some(mut items) => {
+                items.push(StreamItem::complete(response.clone()));
+                Some(to_value(&items).map_err(|e| e.to_string())?)
+            }
+            None => None,
+        };
+        if framed {
+            // The head travels in the body; only `rejections` rides beside it, for a status the dispatch atom answers.
+            let (head, body) = self.framed_answer(response)?;
+            let mut fields = ValueMap::default();
+            fields.insert("framed".to_string().into(), Value::bytes(body));
+            if let Some(rejections) = &head.rejections {
+                fields.insert("rejections".to_string().into(), to_value(rejections).map_err(|e| e.to_string())?);
+            }
+            return Ok(Value::object(fields));
+        }
+        let mut answer = to_value(&response).map_err(|e| e.to_string())?;
+        if let (Some(items), Value::Object(fields)) = (items, &mut answer) {
+            fields.insert("items".to_string().into(), items);
+        }
+        Ok(answer)
     }
 }

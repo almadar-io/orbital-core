@@ -126,9 +126,9 @@ impl EntitySource for IoPort {
         }
     }
 
-    fn clear(&self) {
-        self.source.clear();
-        self.memory.clear();
+    fn clear(&self) -> Result<(), String> {
+        self.source.clear()?;
+        self.memory.clear()
     }
 
     fn count(&self) -> Result<usize, String> {

@@ -3717,6 +3717,24 @@ fn row_fits(stored: serde_json::Value, declared: serde_json::Value) -> serde_jso
 }
 
 #[test]
+fn row_fits_compares_an_auxiliary_entity_as_it_does_the_primary() {
+    let program = |days: &str| {
+        let text = serde_json::json!({ "name": "app", "orbitals": [{
+            "name": "LeaveOrbital",
+            "entity": { "name": "Leave", "persistence": "persistent", "fields": [{ "name": "id", "type": "string", "required": true }] },
+            "auxiliaryEntities": [{ "name": "Balance", "persistence": "persistent",
+                "fields": [{ "name": "id", "type": "string", "required": true }, { "name": "days", "type": days }] }],
+            "traits": []
+        }] });
+        serde_json::Value::String(text.to_string())
+    };
+    let answer = row_fits(program("string"), program("number"));
+    assert_eq!(answer["fits"], false, "{answer}");
+    assert_eq!(answer["changed"][0]["entity"], "Balance", "{answer}");
+    assert_eq!(answer["misfits"][0]["field"], "days", "{answer}");
+}
+
+#[test]
 fn row_fits_answers_null_for_text_that_is_not_a_program() {
     let program = store_entity(serde_json::json!([{ "name": "id", "type": "string", "required": true }]));
     assert_eq!(row_fits(serde_json::json!("not a program"), program.clone()), serde_json::Value::Null);

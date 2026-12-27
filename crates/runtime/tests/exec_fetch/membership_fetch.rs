@@ -100,7 +100,11 @@ fn kernel_over(source: Arc<dyn EntitySource>) -> Arc<RuntimeKernel> {
 }
 
 fn kernel_of(schema: OrbitalSchema, source: Arc<dyn EntitySource>) -> Arc<RuntimeKernel> {
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source, crate::support::config());
+    kernel_on(schema, source, crate::support::config())
+}
+
+fn kernel_on(schema: OrbitalSchema, source: Arc<dyn EntitySource>, config: orbital_core_runtime::config::KernelConfig) -> Arc<RuntimeKernel> {
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source, config);
     kernel.register_schema(schema).unwrap();
     identity::enable(&kernel, &[]);
     for session in ["ann", "bob", "cy"] {
@@ -253,7 +257,7 @@ fn waiting_host_over(schema: OrbitalSchema, pushed_down: bool, memberships_fail:
             host.create(store, &row).unwrap();
         }
     }
-    let kernel = kernel_of(schema, Arc::new(HostAnswered));
+    let kernel = kernel_on(schema, Arc::new(HostAnswered), crate::support::threads_config());
     if pushed_down {
         for entity in ["ChatMessage", "ChannelMember", "Note"] {
             kernel.set_query_capabilities(entity, QueryCapabilities::full());
@@ -549,7 +553,7 @@ fn over_a_row_answer(schema: OrbitalSchema, row_answer: Option<Result<Value, Str
             host.create(store, &row).unwrap();
         }
     }
-    let kernel = kernel_of(schema, Arc::new(HostAnswered));
+    let kernel = kernel_on(schema, Arc::new(HostAnswered), crate::support::threads_config());
     let answering = host.clone();
     let _sink = hosted(&kernel, answers(move |_: &_, request: &IoRequest| match (request, &row_answer) {
         (IoRequest::ReadRow { .. }, Some(row)) => IoAnswer::Row(row.clone()),

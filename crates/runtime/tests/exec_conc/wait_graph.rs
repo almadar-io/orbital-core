@@ -42,7 +42,7 @@ struct Served {
 fn serve(program: Json) -> Served {
     let schema: OrbitalSchema = from_json_value(&program).expect("the program reads");
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::config());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::threads_config());
     kernel.register_schema(schema).expect("the program registers");
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(

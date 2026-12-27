@@ -139,8 +139,8 @@ impl OrbitalClientRuntime {
     }
 
     /// Clear entity cache
-    pub fn clear_cache(&self) {
-        self.kernel.entity_source().clear();
+    pub fn clear_cache(&self) -> Result<(), String> {
+        self.kernel.entity_source().clear()
     }
 
     /// Get runtime statistics
@@ -284,7 +284,7 @@ mod tests {
         let cached = runtime.get_cached_entity("Counter", "test-1");
         assert!(cached.is_some());
 
-        runtime.clear_cache();
+        runtime.clear_cache().expect("an in-memory cache clears");
         let cached = runtime.get_cached_entity("Counter", "test-1");
         assert!(cached.is_none());
     }

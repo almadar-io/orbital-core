@@ -373,6 +373,85 @@ impl RuntimeKernel {
     }
 }
 
+/// An events request as `program/dispatch`'s payload and options name it: the one reading every host uses. A refusal
+/// is the reason, which a host answers as `INVALID_REQUEST`.
+pub struct RequestAsk {
+    pub orbital: String,
+    pub request: EventRequest,
+    pub caller: RequestCaller,
+    pub stream: bool,
+    pub framed: bool,
+}
+
+impl RequestAsk {
+    pub fn read(payload: &orbital_core_base::value::Value, options: &orbital_core_base::value::ValueMap) -> Result<Self, String> {
+        let json = |key: &str| options.get(key).map(orbital_core_base::json_value::value_to_json);
+        let text = |key: &str| json(key).and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string));
+        let flag = |key: &str| -> Result<bool, String> {
+            match json(key) {
+                None | Some(serde_json::Value::Null) => Ok(false),
+                Some(serde_json::Value::Bool(stated)) => Ok(stated),
+                Some(_) => Err(format!("program/dispatch: the {key} option is a boolean")),
+            }
+        };
+        let (wire, stream, framed) = (flag("wire")?, flag("stream")?, flag("framed")?);
+        let request = EventRequest::from_dispatch(orbital_core_base::json_value::value_to_json(payload), json)?;
+        let Some(orbital) = text("orbital") else {
+            return Err("program/dispatch: an event request names its orbital".to_string());
+        };
+        let client = match json("client") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Bool(stated)) => Some(stated),
+            Some(_) => return Err("program/dispatch: the client option is a boolean".to_string()),
+        };
+        let caller = RequestCaller { wire, input: flag("input")?, client };
+        Ok(Self { orbital, request, caller, stream, framed })
+    }
+}
+
+/// The options of a `program/live` ask: none stated, or a record. Anything else is refused, never read as none.
+pub fn live_ask_options(args: &[orbital_core_base::value::Value]) -> Result<orbital_core_base::value::ValueMap, String> {
+    match args.first() {
+        None => Ok(orbital_core_base::value::ValueMap::new()),
+        Some(orbital_core_base::value::Value::Object(options)) => Ok(options.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+        Some(_) => Err("program/live: the options are a record".to_string()),
+    }
+}
+
+/// A `program/resolve-rows` as asked: the reference, not yet read, and the client session it names.
+pub struct RowSetAsk<'a> {
+    reference: &'a orbital_core_base::value::Value,
+    pub client: Option<String>,
+}
+
+/// Why a `program/resolve-rows` ask is refused, with the refusal it is answered with when it has one.
+pub type RowSetRefused = (String, Option<Refusal>);
+
+impl<'a> RowSetAsk<'a> {
+    pub fn read(args: &'a [orbital_core_base::value::Value]) -> Result<Self, RowSetRefused> {
+        use orbital_core_base::value::Value;
+        let (reference, options) = match args {
+            [reference] => (reference, None),
+            [reference, Value::Object(options)] => (reference, Some(options)),
+            _ => return Err(("program/resolve-rows: the host is asked for a row-set reference and optionally `{ clientId }`".to_string(), None)),
+        };
+        let mut client = None;
+        for (name, value) in options.into_iter().flat_map(|options| options.iter()) {
+            match (name.as_str(), value) {
+                ("clientId", Value::String(id)) if !id.is_empty() => client = Some(id.to_string()),
+                _ => return Err(("program/resolve-rows: the only option is `clientId`, a non-empty session id".to_string(), Some(Refusal::INVALID_REQUEST))),
+            }
+        }
+        Ok(Self { reference, client })
+    }
+
+    /// The row-set reference; a host reads it after the client's session is admitted.
+    pub fn reference(&self) -> Result<orbital_core_base::row_set::RowSetRef, RowSetRefused> {
+        orbital_core_base::json_value::from_json_value(&orbital_core_base::json_value::value_to_json(self.reference))
+            .map_err(|e| (format!("program/resolve-rows: not a row-set reference: {e}"), Some(Refusal::INVALID_REQUEST)))
+    }
+}
+
 impl crate::kernel::Turn<'_> {
     /// Admit `request` into its session (EXEC-DIST-19), refused as every host names it.
     pub fn admit_or_refuse(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, RequestFailure> {

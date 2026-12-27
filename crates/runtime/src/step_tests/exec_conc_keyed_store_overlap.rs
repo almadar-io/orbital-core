@@ -170,7 +170,7 @@ fn harness(schema: OrbitalSchema, gate: Arc<Gate>) -> (Arc<RuntimeKernel>, Arc<K
     let config = orbital_core_runtime::config::KernelConfig {
         substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered)
             as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>),
-        ..crate::support::config()
+        ..crate::support::threads_config()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(
@@ -449,7 +449,7 @@ fn driver_answered_in_place(mounted: bool) -> DispatchOutcomes {
         .push(json!({ "from": "ready", "to": "ready", "event": "INIT", "effects": [] }));
     let config = orbital_core_runtime::config::KernelConfig {
         substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>),
-        ..crate::support::config()
+        ..crate::support::threads_config()
     };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
     kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();

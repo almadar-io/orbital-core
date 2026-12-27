@@ -884,7 +884,7 @@ fn run_in_due_order(
                 DueTickSent::Refused => tally.fail(&trait_name, &tick, "refused, the program's mailbox is full"),
                 DueTickSent::GivenUp => tally.fail(&trait_name, &tick, "given up on after crashing too often"),
                 DueTickSent::SelfWait => tally.fail(&trait_name, &tick, "self-wait: the asking turn is part of what this tick's open firing waits on (EXEC-CONC-14)"),
-                DueTickSent::Coalesced | DueTickSent::Sent => {}
+                DueTickSent::Coalesced | DueTickSent::Sent | DueTickSent::Held => {}
             }
             continue;
         };
@@ -983,7 +983,7 @@ mod tests {
                       { "from": "idle", "to": "idle", "event": "TICKED" }] } }],
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Pulse" }, { "ref": "Line" }] }] }] });
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, crate::support::config_on(calling_thread));
         kernel.register_schema(from_json_value(&program).expect("the program reads")).expect("the program registers");
         let substrate = Arc::new(Mutex::new(Vec::new()));
         let asked = Arc::clone(&substrate);
@@ -997,7 +997,7 @@ mod tests {
         let reported = Arc::clone(&heard);
         let done = move |_: &CallSite, event: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| reported.lock().push(event.to_string());
         let sink = KernelCompletionSink::new(Arc::clone(&kernel), answerer, Arc::new(done));
-        let sink = Arc::new(if calling_thread { sink.on_calling_thread() } else { sink });
+        let sink = Arc::new(sink);
         let handles = Arc::new(crate::os_host::OsHandles::default());
         handles.completions.set_sink(sink.clone());
         let schedule = Schedule::new();
@@ -1148,6 +1148,15 @@ mod tests {
         let served = served(1);
         go(&served);
         assert_eq!(*served.substrate.lock(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_sent_tick_a_driver_runs_is_held_once_and_not_run() {
+        let served = served(3_600_000);
+        served.sink.park_completions();
+        assert_eq!(served.kernel.send_due_tick("Pulse", "beat"), crate::kernel::owners::DueTickSent::Held);
+        assert_eq!(served.kernel.send_due_tick("Pulse", "beat"), crate::kernel::owners::DueTickSent::Held);
+        assert_eq!(served.sink.offered_runs().len(), 1, "handed out once while open");
     }
 
     #[test]

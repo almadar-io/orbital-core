@@ -1818,7 +1818,7 @@ impl EntitySource for Plain {
     fn delete(&self, t: &str, id: &str) -> Result<(), String> {
         self.0.delete(t, id)
     }
-    fn clear(&self) {
+    fn clear(&self) -> Result<(), String> {
         self.0.clear()
     }
     fn count(&self) -> Result<usize, String> {
