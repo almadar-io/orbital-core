@@ -1229,6 +1229,21 @@ mod program_step_tests {
         }
     }
 
+    /// EXEC-STORE-4, EXEC-SEED-1: a driver's pass is a run of its own and reads the clock when it starts. A judging read is
+    /// asked from a turn that still holds the instant its request began: a page that took longer than the driver's reply
+    /// wait had every wait of a fresh connection born already over (one user's chat, 2026-12-27).
+    #[test]
+    fn a_store_ask_carries_no_instant_of_the_turn_that_asks() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        *turn.scratch().dispatch_now.write() = Some(5.0);
+        assert_eq!(turn.envelope().now(), Some(5.0), "control: any other message carries the dispatch's one instant");
+        let ask = turn.store_ask_envelope();
+        assert_eq!(ask.now(), None);
+        let pass = turn.message_context_sibling(&ask);
+        assert_eq!(*pass.scratch().dispatch_now.read(), None, "the driver's pass reads the clock");
+    }
+
     #[test]
     fn control_a_turn_with_no_dispatch_gives_every_context_none() {
         let kernel = kernel();
@@ -1398,9 +1413,11 @@ impl crate::kernel::Turn<'_> {
         Arc::new(self.birth_context())
     }
 
-    /// [`Self::envelope`] for work this turn waits on, whose cost is measured while this turn's is (EXEC-COST-1).
-    pub(in crate::kernel) fn measured_envelope(&self) -> Arc<RunContext> {
-        let context = self.birth_context();
+    /// [`Self::envelope`] for a store ask: work this turn waits on, whose cost is measured while this turn's is
+    /// (EXEC-COST-1). It carries no instant: the driver's pass is a run of its own and reads the clock when it starts
+    /// (EXEC-STORE-4, EXEC-SEED-1).
+    pub(in crate::kernel) fn store_ask_envelope(&self) -> Arc<RunContext> {
+        let context = RunContext { now: None, ..self.birth_context() };
         if self.scratch().cost.is_open() {
             context.run_scratch().cost.open();
         }

@@ -814,7 +814,7 @@ impl crate::kernel::Turn<'_> {
     pub(crate) fn ask_driver(&self, ask: StoreAsk, shared: bool, seed: Option<String>) -> crate::resumable::StoreLeg {
         let call = StoreCall::new(&ask.key, self.call_landing(|| ask.key.clone()));
         let kernel = self.kernel();
-        let asked = Asked::new(&ask, call.clone(), self.running_process(), shared, kernel.io.serial_stores_of(&ask.request), self.measured_envelope(), self.origin()).under(kernel.program().registrations);
+        let asked = Asked::new(&ask, call.clone(), self.running_process(), shared, kernel.io.serial_stores_of(&ask.request), self.store_ask_envelope(), self.origin()).under(kernel.program().registrations);
         kernel.owner_pool().tell_driver(ProcessId::driver(&ask.driver), DriverMail::Ask(Box::new(asked)));
         crate::resumable::StoreLeg { ask, call, seed, round: None }
     }
