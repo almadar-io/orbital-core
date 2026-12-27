@@ -1,9 +1,12 @@
-//! The files a piece of work read, each with its state at the read, so a result built from them is reused only while all are unchanged.
+//! The files a piece of work read, each with its state at the read, and the behavior names it looked up, each with the
+//! file it led to, so a result built from them is reused only while all of them still hold.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::path::{Path, PathBuf};
+
+use crate::behavior_packages::{current_listing, DiscoverError, RegistryListing, RegistrySource};
 
 /// The files read by one recording, by path, with the stamp each had when first read (`None`: the path did not exist).
 /// A set a recording produced carries an identity (never stored), so a recording merges and verifies it once, and holds
@@ -12,22 +15,44 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default, Clone)]
 pub struct ReadSet {
     paths: std::sync::Arc<BTreeMap<PathBuf, Option<String>>>,
+    names: std::sync::Arc<BTreeMap<LookedUp, Option<PathBuf>>>,
     includes: Vec<ReadSet>,
     id: u64,
 }
 
+/// A behavior name looked up in one registry folder. The result rests on the file the name led to (or on there being
+/// none), never on the folders: a behavior nobody looked up changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LookedUp {
+    pub(crate) root: PathBuf,
+    pub(crate) extension: String,
+    pub(crate) name: String,
+}
+
+/// A read set as it is stored.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Stored {
+    paths: BTreeMap<PathBuf, Option<String>>,
+    names: Vec<(LookedUp, Option<PathBuf>)>,
+}
+
 impl serde::Serialize for ReadSet {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut all = BTreeMap::new();
-        self.collect(&mut all);
-        all.serialize(serializer)
+        let (mut paths, mut names) = (BTreeMap::new(), BTreeMap::new());
+        self.collect(&mut paths);
+        self.collect_names(&mut names);
+        Stored {
+            paths: paths.into_iter().map(|(path, seen)| (path.clone(), seen.clone())).collect(),
+            names: names.into_iter().map(|(name, found)| (name.clone(), found.clone())).collect(),
+        }
+        .serialize(serializer)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for ReadSet {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let paths = BTreeMap::<PathBuf, Option<String>>::deserialize(deserializer)?;
-        Ok(ReadSet { paths: std::sync::Arc::new(paths), includes: Vec::new(), id: 0 })
+        let Stored { paths, names } = Stored::deserialize(deserializer)?;
+        Ok(ReadSet { paths: std::sync::Arc::new(paths), names: std::sync::Arc::new(names.into_iter().collect()), includes: Vec::new(), id: 0 })
     }
 }
 
@@ -62,7 +87,11 @@ struct EpochState {
     verified: HashSet<u64>,
     stamps: HashMap<PathBuf, Option<String>>,
     hashes: HashMap<PathBuf, Option<String>>,
+    listings: Listings,
 }
+
+/// Each registry folder's listing, by root and extension.
+type Listings = HashMap<(PathBuf, String), std::sync::Arc<RegistryListing>>;
 
 /// What one resolve, validate or request records: the open recordings (nested, innermost last) and the epoch that
 /// caches stats. One value per piece of work, handed down to every reader; two recorders never see each other's reads. A clone is another
@@ -97,6 +126,7 @@ impl Drop for Epoch<'_> {
             e.verified.clear();
             e.stamps.clear();
             e.hashes.clear();
+            e.listings.clear();
         }
     }
 }
@@ -212,6 +242,44 @@ impl ReadRecorder {
         }
     }
 
+    /// The listing of `source`: inside an [`epoch`](Self::epoch) the one it began with, so a library that changes under a
+    /// piece of work is not walked again at each lookup. A lookup in it is recorded ([`RegistryListing::find`]);
+    /// a failure rests on the folders walked until then.
+    pub(crate) fn listing(&self, source: &RegistrySource) -> Result<std::sync::Arc<RegistryListing>, DiscoverError> {
+        let key = (source.root().to_path_buf(), source.extension().to_string());
+        if let Some(held) = self.lock().epoch.listings.get(&key) {
+            return Ok(std::sync::Arc::clone(held));
+        }
+        let listing = current_listing(&key.0, &key.1).map_err(|failed| {
+            self.note_folders(&failed.folders);
+            failed.error
+        })?;
+        let mut state = self.lock();
+        if state.epoch.depth == 0 {
+            return Ok(listing);
+        }
+        Ok(std::sync::Arc::clone(state.epoch.listings.entry(key).or_insert(listing)))
+    }
+
+    /// Counts the lookup of `name`, which led to `found`, as read.
+    pub(crate) fn note_name(&self, name: &LookedUp, found: Option<&PathBuf>) {
+        for o in self.lock().open.iter_mut() {
+            if !o.reads.names.contains_key(name) {
+                std::sync::Arc::make_mut(&mut o.reads.names).insert(name.clone(), found.cloned());
+            }
+        }
+    }
+
+    /// Counts each of `folders` as read, in the state it was listed in.
+    pub(crate) fn note_folders(&self, folders: &[(PathBuf, Option<String>)]) {
+        for o in self.lock().open.iter_mut() {
+            let own = std::sync::Arc::make_mut(&mut o.reads.paths);
+            for (path, seen) in folders {
+                own.entry(path.clone()).or_insert_with(|| seen.clone());
+            }
+        }
+    }
+
     /// `std::fs::read_to_string`, recorded: the path is stamped before the read, so a change in between reads as changed.
     pub fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
         self.note(path);
@@ -229,6 +297,12 @@ impl ReadRecorder {
                 for (path, seen) in all {
                     own.entry(path.clone()).or_insert_with(|| seen.clone());
                 }
+                let mut looked_up = BTreeMap::new();
+                reads.collect_names(&mut looked_up);
+                let own = std::sync::Arc::make_mut(&mut o.reads.names);
+                for (name, found) in looked_up {
+                    own.entry(name.clone()).or_insert_with(|| found.clone());
+                }
             } else if o.merged.insert(reads.id) {
                 o.reads.includes.push(reads.clone());
             }
@@ -243,14 +317,15 @@ impl ReadRecorder {
         let mut state = self.lock();
         let RecorderState { open, epoch } = &mut *state;
         let merged = open.last().map(|o| &o.merged);
-        let EpochState { depth, verified, stamps, hashes } = epoch;
+        let EpochState { depth, verified, stamps, hashes, listings } = epoch;
         let tracking = *depth > 0;
         let mut local = HashMap::new();
-        let mut local_hashes = HashMap::new();
+        let (mut local_hashes, mut local_listings) = (HashMap::new(), HashMap::new());
         let stamps = if tracking { stamps } else { &mut local };
         let hashes = if tracking { hashes } else { &mut local_hashes };
+        let listings = if tracking { listings } else { &mut local_listings };
         let mut visited = HashSet::new();
-        let ok = reads.verify(&mut visited, &|id| merged.is_some_and(|m| m.contains(&id)) || verified.contains(&id), stamps, hashes);
+        let ok = reads.verify(&mut visited, &|id| merged.is_some_and(|m| m.contains(&id)) || verified.contains(&id), stamps, hashes, listings);
         if ok && tracking {
             verified.extend(visited);
         }
@@ -269,6 +344,16 @@ impl ReadSet {
         });
     }
 
+    /// Every name this set holds, its own and its included sets', with the file it first led to.
+    fn collect_names<'a>(&'a self, into: &mut BTreeMap<&'a LookedUp, &'a Option<PathBuf>>) {
+        self.each_set(&mut HashSet::new(), &mut |set| {
+            for (name, found) in set.names.iter() {
+                into.entry(name).or_insert(found);
+            }
+            true
+        });
+    }
+
     /// Visits this set and every set it includes, each once (an included set is shared, so the sets form a graph, not
     /// a tree), until `visit` answers false; answers whether every visit answered true.
     fn each_set<'a>(&'a self, visited: &mut HashSet<u64>, visit: &mut impl FnMut(&'a ReadSet) -> bool) -> bool {
@@ -278,7 +363,7 @@ impl ReadSet {
         visit(self) && self.includes.iter().all(|included| included.each_set(visited, visit))
     }
 
-    fn verify(&self, visited: &mut HashSet<u64>, skip: &dyn Fn(u64) -> bool, stamps: &mut HashMap<PathBuf, Option<String>>, hashes: &mut HashMap<PathBuf, Option<String>>) -> bool {
+    fn verify(&self, visited: &mut HashSet<u64>, skip: &dyn Fn(u64) -> bool, stamps: &mut HashMap<PathBuf, Option<String>>, hashes: &mut HashMap<PathBuf, Option<String>>, listings: &mut Listings) -> bool {
         if self.id != 0 && (skip(self.id) || !visited.insert(self.id)) {
             return true;
         }
@@ -290,7 +375,14 @@ impl ReadSet {
                 state_matches_with(seen, &stamps[path], &mut || hashes.entry(path.clone()).or_insert_with(|| content_hash(path)).clone())
             }
         });
-        own && self.includes.iter().all(|included| included.verify(visited, skip, stamps, hashes))
+        own && self.names.iter().all(|(name, found)| {
+            let key = (name.root.clone(), name.extension.clone());
+            if !listings.contains_key(&key) {
+                let Ok(listing) = current_listing(&key.0, &key.1) else { return false };
+                listings.insert(key.clone(), listing);
+            }
+            listings[&key].leads_to(&name.name) == found.as_ref()
+        }) && self.includes.iter().all(|included| included.verify(visited, skip, stamps, hashes, listings))
     }
 
     /// Whether this set read `path` and it is still in the state it was read in; `false` for a path the set never read.
@@ -385,7 +477,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "one").unwrap();
-        let written = serde_json::json!({ file.to_string_lossy(): stamp(&file) });
+        let written = serde_json::json!({ "paths": { file.to_string_lossy(): stamp(&file) }, "names": [] });
         let old: ReadSet = from_json_value(&written).unwrap();
         assert!(rec.is_current(&old));
         std::fs::write(&file, "one").unwrap();

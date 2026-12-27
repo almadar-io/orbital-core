@@ -1122,3 +1122,87 @@ fn a_memoized_index_still_counts_its_folders_as_read() {
     let reads = recorder.end();
     assert!(reads.paths().any(|p| p.ends_with("ui")), "a cache keyed on these reads sees the folder change");
 }
+
+fn library(name: &str) -> (TestTempDir, RegistrySource) {
+    let dir = TestTempDir::new(name);
+    let root = dir.0.join("lolo");
+    fs::create_dir_all(root.join("ui")).unwrap();
+    fs::create_dir_all(root.join("game")).unwrap();
+    fs::write(root.join("ui/std-a.lolo"), "app std-a []").unwrap();
+    (dir, RegistrySource::Live(root))
+}
+
+/// What a result that looked `name` up rests on.
+fn reads_of_a_lookup(source: &RegistrySource, name: &str) -> crate::read_set::ReadSet {
+    let recorder = crate::read_set::ReadRecorder::new();
+    recorder.begin();
+    registry_file(source, name, &recorder).unwrap();
+    recorder.end()
+}
+
+#[test]
+fn a_looked_up_name_stays_current_when_an_unrelated_behavior_is_added() {
+    let (dir, source) = library("lookup-unrelated");
+    let reads = reads_of_a_lookup(&source, "std-a");
+    fs::write(dir.0.join("lolo/game/new-game.lolo"), "app new-game []").unwrap();
+    fs::write(dir.0.join("lolo/ui/std-b.lolo"), "app std-b []").unwrap();
+    assert!(crate::read_set::ReadRecorder::new().is_current(&reads), "a behavior nobody looked up threw the result away");
+}
+
+#[test]
+fn control_a_looked_up_name_goes_stale_when_its_file_moves_leaves_or_appears() {
+    let (dir, source) = library("lookup-moved");
+    let current = |reads: &crate::read_set::ReadSet| crate::read_set::ReadRecorder::new().is_current(reads);
+    let (found, missed) = (reads_of_a_lookup(&source, "std-a"), reads_of_a_lookup(&source, "std-b"));
+    assert!(current(&found) && current(&missed));
+    fs::write(dir.0.join("lolo/ui/std-b.lolo"), "app std-b []").unwrap();
+    assert!(!current(&missed), "a name that was missing is found now");
+    fs::rename(dir.0.join("lolo/ui/std-a.lolo"), dir.0.join("lolo/game/std-a.lolo")).unwrap();
+    assert!(!current(&found), "the name leads to another file now");
+    fs::remove_file(dir.0.join("lolo/game/std-a.lolo")).unwrap();
+    assert!(!current(&found), "the name leads nowhere now");
+}
+
+#[test]
+fn a_looked_up_name_survives_being_stored_and_read_back() {
+    let (dir, source) = library("lookup-stored");
+    let reads = reads_of_a_lookup(&source, "std-a");
+    let back: crate::read_set::ReadSet = serde_json::from_str(&serde_json::to_string(&reads).unwrap()).unwrap();
+    assert!(crate::read_set::ReadRecorder::new().is_current(&back));
+    fs::remove_file(dir.0.join("lolo/ui/std-a.lolo")).unwrap();
+    assert!(!crate::read_set::ReadRecorder::new().is_current(&back), "control: the stored lookup is checked");
+}
+
+/// Two pieces of work read one library that changes before each lookup: each keeps the listing it began with.
+#[test]
+fn a_library_that_changes_under_a_piece_of_work_is_not_walked_at_every_lookup() {
+    let (dir, source) = library("lookup-epoch");
+    let root = source.root().to_path_buf();
+    let (first, second) = (crate::read_set::ReadRecorder::new(), crate::read_set::ReadRecorder::new());
+    let _first = first.epoch();
+    registry_file(&source, "std-a", &first).unwrap();
+    fs::write(dir.0.join("lolo/ui/std-b.lolo"), "app std-b []").unwrap();
+    let _second = second.epoch();
+    for round in 0..20 {
+        assert!(registry_file(&source, "std-a", &first).unwrap().is_some());
+        assert!(registry_file(&source, "std-b", &first).unwrap().is_none(), "the first work keeps the listing it began with");
+        assert!(registry_file(&source, "std-b", &second).unwrap().is_some(), "work begun after the change sees it");
+        fs::write(dir.0.join(format!("lolo/game/new-{round}.lolo")), "app new []").unwrap();
+    }
+    assert_eq!(walks_of(&root), 2, "one walk for the first listing, one for the changed one");
+}
+
+#[test]
+fn a_failed_listing_rests_on_the_folders_that_made_it_fail() {
+    let (dir, source) = library("lookup-duplicate");
+    let twin = dir.0.join("lolo/game/std-a.lolo");
+    fs::write(&twin, "app std-a []").unwrap();
+    let recorder = crate::read_set::ReadRecorder::new();
+    recorder.begin();
+    assert!(matches!(registry_file(&source, "std-b", &recorder), Err(DiscoverError::DuplicateBehaviorName { .. })));
+    let reads = recorder.end();
+    let current = || crate::read_set::ReadRecorder::new().is_current(&reads);
+    assert!(current(), "control: the two files still claim one name");
+    fs::remove_file(&twin).unwrap();
+    assert!(!current(), "the cause is gone, so a kept failure is asked again");
+}

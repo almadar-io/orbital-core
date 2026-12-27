@@ -226,15 +226,42 @@ pub enum DiscoverError {
     },
 }
 
-/// One registry folder's index, with every folder its walk listed: reused while each is as it was listed.
-struct IndexedRegistry {
+/// Every behavior file under one registry folder, by name, with each folder its walk listed in the state it was listed in.
+#[derive(Debug)]
+pub struct RegistryListing {
+    root: PathBuf,
+    extension: String,
     index: std::sync::Arc<HashMap<String, PathBuf>>,
-    reads: crate::read_set::ReadSet,
+    folders: Vec<(PathBuf, Option<String>)>,
 }
 
-type RegistryIndexes = HashMap<(PathBuf, String), std::sync::Arc<IndexedRegistry>>;
+impl RegistryListing {
+    /// The file `name` leads to. What `reads` records rests on that answer, not on the folders.
+    pub fn find(&self, name: &str, reads: &crate::read_set::ReadRecorder) -> Option<PathBuf> {
+        let found = self.leads_to(name);
+        reads.note_name(&crate::read_set::LookedUp { root: self.root.clone(), extension: self.extension.clone(), name: name.to_string() }, found);
+        found.cloned()
+    }
 
-static REGISTRY_INDEXES: std::sync::LazyLock<crate::sync::Mutex<RegistryIndexes>> =
+    pub(crate) fn leads_to(&self, name: &str) -> Option<&PathBuf> {
+        self.index.get(name)
+    }
+
+    /// No folder it listed has changed: a file added, removed or renamed changes its folder.
+    fn is_current(&self) -> bool {
+        crate::read_set::is_immutable(&self.root) || self.folders.iter().all(|(folder, seen)| crate::read_set::stamp(folder) == *seen)
+    }
+}
+
+/// A library that could not be listed, with the folders walked until then: the failure stands while they are unchanged.
+pub(crate) struct FailedListing {
+    pub(crate) error: DiscoverError,
+    pub(crate) folders: Vec<(PathBuf, Option<String>)>,
+}
+
+type RegistryListings = HashMap<(PathBuf, String), std::sync::Arc<RegistryListing>>;
+
+static REGISTRY_LISTINGS: std::sync::LazyLock<crate::sync::Mutex<RegistryListings>> =
     std::sync::LazyLock::new(Default::default);
 
 #[cfg(test)]
@@ -242,8 +269,8 @@ std::thread_local! {
     pub(crate) static REGISTRY_WALKS: std::cell::RefCell<HashMap<PathBuf, usize>> = std::cell::RefCell::new(HashMap::new());
 }
 
-/// Every behavior file under `source`, by name. The walk is kept for the process and reused while no folder it listed has
-/// changed (a file added, removed or renamed changes its folder), and a reuse still counts those folders as read.
+/// Every behavior file under `source`, by name, for a caller whose answer rests on the whole list: every folder counts as
+/// read. A caller that looks one name up asks [`registry_file`].
 pub fn index_registry_source(
     source: &RegistrySource,
     reads: &crate::read_set::ReadRecorder,
@@ -256,30 +283,54 @@ pub fn indexed_registry(
     source: &RegistrySource,
     reads: &crate::read_set::ReadRecorder,
 ) -> Result<std::sync::Arc<HashMap<String, PathBuf>>, DiscoverError> {
-    let key = (source.root().to_path_buf(), source.extension().to_string());
-    let held = REGISTRY_INDEXES.lock().get(&key).cloned();
-    if let Some(held) = held.filter(|held| reads.is_current(&held.reads)) {
-        reads.replay(&held.reads);
-        return Ok(std::sync::Arc::clone(&held.index));
-    }
-    reads.begin();
-    let walked = walk_registry_source(source, reads);
-    let walk_reads = reads.end();
-    let index = std::sync::Arc::new(walked?);
-    #[cfg(test)]
-    REGISTRY_WALKS.with(|walks| *walks.borrow_mut().entry(source.root().to_path_buf()).or_default() += 1);
-    REGISTRY_INDEXES.lock().insert(key, std::sync::Arc::new(IndexedRegistry { index: std::sync::Arc::clone(&index), reads: walk_reads }));
-    Ok(index)
+    let listing = reads.listing(source)?;
+    reads.note_folders(&listing.folders);
+    Ok(std::sync::Arc::clone(&listing.index))
 }
 
-fn walk_registry_source(
+/// The listing of `source` that `reads` works with; each lookup in it is recorded by name.
+pub fn registry_listing(
     source: &RegistrySource,
     reads: &crate::read_set::ReadRecorder,
-) -> Result<HashMap<String, PathBuf>, DiscoverError> {
+) -> Result<std::sync::Arc<RegistryListing>, DiscoverError> {
+    reads.listing(source)
+}
+
+/// The file the behavior `name` leads to under `source`.
+pub fn registry_file(
+    source: &RegistrySource,
+    name: &str,
+    reads: &crate::read_set::ReadRecorder,
+) -> Result<Option<PathBuf>, DiscoverError> {
+    Ok(reads.listing(source)?.find(name, reads))
+}
+
+/// The one listing the process holds of the `extension` files under `root`, walked again only once a folder it listed changed.
+pub(crate) fn current_listing(root: &Path, extension: &str) -> Result<std::sync::Arc<RegistryListing>, FailedListing> {
+    let key = (root.to_path_buf(), extension.to_string());
+    let held = REGISTRY_LISTINGS.lock().get(&key).cloned();
+    if let Some(held) = held.filter(|held| held.is_current()) {
+        return Ok(held);
+    }
+    let mut folders = Vec::new();
+    let index = match walk_registry(root, extension, &mut folders) {
+        Ok(index) => std::sync::Arc::new(index),
+        Err(error) => return Err(FailedListing { error, folders }),
+    };
+    #[cfg(test)]
+    REGISTRY_WALKS.with(|walks| *walks.borrow_mut().entry(root.to_path_buf()).or_default() += 1);
+    let listing = std::sync::Arc::new(RegistryListing { root: root.to_path_buf(), extension: extension.to_string(), index, folders });
+    REGISTRY_LISTINGS.lock().insert(key, std::sync::Arc::clone(&listing));
+    Ok(listing)
+}
+
+/// The `extension` files under `root`, by name; each folder is stamped into `folders` before it is listed.
+fn walk_registry(root: &Path, extension: &str, folders: &mut Vec<(PathBuf, Option<String>)>) -> Result<HashMap<String, PathBuf>, DiscoverError> {
     let mut index = HashMap::new();
     let mut visited = HashSet::new();
-    let mut stack = vec![source.root().to_path_buf()];
+    let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        folders.push((dir.clone(), crate::read_set::stamp(&dir)));
         let io = |source| DiscoverError::Io {
             path: dir.clone(),
             source,
@@ -288,7 +339,6 @@ fn walk_registry_source(
         if !visited.insert(canonical) {
             continue;
         }
-        reads.note(&dir);
         let mut entries = fs::read_dir(&dir)
             .map_err(io)?
             .collect::<Result<Vec<_>, _>>()
@@ -314,7 +364,7 @@ fn walk_registry_source(
                 stack.push(path);
             } else if path
                 .extension()
-                .is_some_and(|ext| ext == source.extension())
+                .is_some_and(|ext| ext == extension)
             {
                 if let Some(name) = path.file_stem().and_then(|name| name.to_str()) {
                     insert_registry_path(&mut index, name.to_string(), path)?;
