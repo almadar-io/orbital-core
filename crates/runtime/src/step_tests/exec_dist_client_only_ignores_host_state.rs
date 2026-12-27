@@ -749,6 +749,10 @@ fn leg_frames(keyed: bool) -> Vec<String> {
         orbital_core_runtime::embed::ServerProgress::Done(response) => response,
         _ => panic!("the request ran to its end"),
     };
+    written_frames(&response)
+}
+
+fn written_frames(response: &orbital_core_runtime::effects::response::EventResponse) -> Vec<String> {
     response.frames.iter().flat_map(|delta| delta.ops.iter()).flat_map(|op| match op {
         orbital_core_runtime::effects::frame_delta::FrameOp::Put { frame, .. } | orbital_core_runtime::effects::frame_delta::FrameOp::Del { frame } => vec![frame.clone()],
         orbital_core_runtime::effects::frame_delta::FrameOp::Set { frames } => frames.iter().map(|(f, _)| f.clone()).collect(),
@@ -766,6 +770,34 @@ fn a_leg_answer_carries_no_frame_of_a_keyed_boot_worker_row() {
 fn a_leg_answer_carries_no_frame_of_an_unkeyed_boot_worker() {
     let frames = leg_frames(false);
     assert!(frames.iter().all(|f| !f.starts_with("Worker")), "{frames:?}");
+}
+
+fn mount_frames(keyed: bool) -> Vec<String> {
+    let mut schema = worker_schema(keyed);
+    schema.orbitals[0].traits[0] = from_json_value(&json!({ "name": "Front", "linkedEntity": "Run",
+        "emits": [{ "event": "FWD", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.note", "opened"], ["emit", "FWD", { "key": "k1" }]] }] } })).unwrap();
+    let server = orbital_core_runtime::embed::EmbeddedServer::new(schema).unwrap();
+    let request: orbital_core_runtime::effects::response::EventRequest = from_json_value(&json!({ "event": "", "clientId": "tab", "route": "/",
+        "mount": [{ "trait": "Front", "event": "INIT" }] })).unwrap();
+    let response = match server.start("Main", request).unwrap() {
+        orbital_core_runtime::embed::ServerProgress::Done(response) => response,
+        _ => panic!("the mount ran to its end"),
+    };
+    assert!(response.success, "{:?}", response.error);
+    assert!(response.states.keys().any(|t| t.starts_with("Worker")), "the start stepped the worker: {:?}", response.states);
+    written_frames(&response)
+}
+
+/// Opening a page answers with the viewer's whole frames; what its start made a boot worker do stays the program's too.
+#[test]
+fn a_page_mount_answer_carries_no_frame_of_a_boot_worker_its_start_stepped() {
+    for keyed in [false, true] {
+        let frames = mount_frames(keyed);
+        assert!(frames.iter().any(|f| f.starts_with("Front")), "the page's own frame is there: {frames:?}");
+        assert!(frames.iter().all(|f| !f.starts_with("Worker")), "keyed {keyed}: {frames:?}");
+    }
 }
 
 #[test]

@@ -636,7 +636,10 @@ impl crate::kernel::Turn<'_> {
     ) -> Vec<(String, FrameWrite)> {
         if whole_frames {
             let mut whole: IndexMap<String, ValueMap> = IndexMap::default();
-            for (trait_name, outcome) in outcomes {
+            // A client is sent the frames of the traits its page declares; a boot trait's are the program's (EXEC-DIST-8, -9).
+            let viewer = self.thread_session().is_some();
+            let programs = |trait_name: &str| viewer && self.kernel().program_wide(trait_name);
+            for (trait_name, outcome) in outcomes.iter().filter(|(trait_name, _)| !programs(trait_name)) {
                 if let Some(fields) = outcome
                     .entity_data
                     .fields()
@@ -671,8 +674,7 @@ impl crate::kernel::Turn<'_> {
             };
             self.with_session_frames(|frames| seed(frames, eid));
             // A scheduled row's frames are in its own record, not the session's.
-            let viewer = self.thread_session().is_some();
-            let seeded = |trait_name: &str, row: &str| self.kernel().a_scheduled_row(trait_name, row) && !(viewer && self.kernel().program_wide(trait_name));
+            let seeded = |trait_name: &str, row: &str| self.kernel().a_scheduled_row(trait_name, row) && !programs(trait_name);
             for (trait_name, outcome) in outcomes.iter().filter(|(trait_name, outcome)| seeded(trait_name, &outcome.entity_id)) {
                 self.with_frames(trait_name, &outcome.entity_id, |frames| seed(frames, &outcome.entity_id));
             }
