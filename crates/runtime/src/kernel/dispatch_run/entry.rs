@@ -1675,7 +1675,7 @@ impl crate::kernel::Turn<'_> {
         if !(observer.enabled)() {
             return;
         }
-        let defs = self.program().trait_definitions.clone();
+        let program = self.program();
         let outcomes = run
             .outcomes
             .iter()
@@ -1685,11 +1685,8 @@ impl crate::kernel::Turn<'_> {
                 let source = self.kernel().emit_source(name);
                 trace.trait_id = source.trait_id.map(String::from);
                 trace.orbital_id = source.orbital_id.map(String::from);
-                if let Some(def) = defs.get(name) {
-                    trace.definition_fingerprint = Some(
-                        orbital_core_base::schema::trait_execution_fingerprint(def)
-                            .expect("registered trait definition serializes"),
-                    );
+                if let Some(def) = program.trait_definitions.get(name) {
+                    trace.definition_fingerprint = Some(program.facts.fingerprint(name, def));
                     if let Some(metadata) = def.source_declaration.as_ref() {
                         trace.source_trait_id = Some(metadata.trait_id.clone());
                         trace.source_declaration_fingerprint = Some(metadata.fingerprint.clone());
@@ -1698,7 +1695,7 @@ impl crate::kernel::Turn<'_> {
                 trace
             })
             .collect();
-        drop(defs);
+        drop(program);
         (observer.completed)(crate::dispatch_trace::DispatchTraceRecord {
             dispatch_id: run.origin.seq,
             seeds: seeds.clone(),

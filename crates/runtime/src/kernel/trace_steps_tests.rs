@@ -69,6 +69,40 @@ fn off_an_unwanted_observer_is_never_asked_and_no_steps_are_held() {
 }
 
 #[test]
+fn a_definition_is_fingerprinted_once_and_only_for_a_trace() {
+    let (kernel, feed) = traced();
+    let held = |name: &str| kernel.program().facts.fingerprints.get(name).and_then(|slot| slot.get().cloned());
+    let of = |name: &str| orbital_core_base::schema::trait_execution_fingerprint(&kernel.program().trait_definitions[name]).unwrap();
+    let named = || feed.take()[0]["dispatch"]["outcomes"][0]["definitionFingerprint"].as_str().map(String::from);
+    feed.set_on(false);
+    save(&kernel, "first");
+    assert_eq!(held("Note"), None, "nobody traces, so nothing is hashed");
+    feed.set_on(true);
+    save(&kernel, "second");
+    assert_eq!(named(), Some(of("Note")));
+    let slot = || kernel.program().facts.fingerprints["Note"].get().map(|kept| kept.as_ptr());
+    let first = slot();
+    assert!(first.is_some());
+    save(&kernel, "third");
+    assert_eq!((named(), slot()), (Some(of("Note")), first), "the next item reads what the first one hashed");
+
+    let mut later = serde_json::to_value(&*kernel.program().trait_definitions["Note"]).unwrap();
+    later["name"] = serde_json::json!("Later");
+    let part: OrbitalSchema = from_json_value(&serde_json::json!({
+        "name": "Part",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Second",
+            "entity": { "name": "Other", "fields": [{ "name": "id", "type": "string" }, { "name": "text", "type": "string" }] },
+            "traits": [later]
+        }]
+    }))
+    .unwrap();
+    kernel.register_schema(part).unwrap();
+    kernel.program_turn().dispatch("Later", None, "SAVE", from_json_value(&serde_json::json!({ "text": "x" })).unwrap()).unwrap();
+    assert_eq!(named(), Some(of("Later")), "a part registered later has its own");
+}
+
+#[test]
 fn off_a_feed_turned_on_records_and_turned_off_clears_the_switch() {
     let (kernel, feed) = traced();
     feed.set_steps(true);

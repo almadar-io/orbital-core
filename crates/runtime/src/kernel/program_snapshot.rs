@@ -163,9 +163,17 @@ pub(crate) struct LoadFacts {
     pub(super) page_placement: std::sync::OnceLock<Arc<super::cascade::PagePlacement>>,
     /// Each trait's emit envelope without an instance key.
     pub(super) emit_sources: PerName<orbital_core_base::bus_event::BusEventSource>,
+    /// The fingerprint of each trait's definition, which a trace item names.
+    pub(super) fingerprints: PerName<String>,
 }
 
 impl LoadFacts {
+    /// The fingerprint of `def`, the definition of `trait_name`: serialized and hashed for the first trace item that names it.
+    pub(super) fn fingerprint(&self, trait_name: &str, def: &TraitDefinition) -> String {
+        let build = || orbital_core_base::schema::trait_execution_fingerprint(def).expect("registered trait definition serializes");
+        self.fingerprints.get(trait_name).map_or_else(build, |slot| slot.get_or_init(build).clone())
+    }
+
     /// The empty slots for every name `program` declares.
     fn over(program: &ProgramSnapshot) -> Self {
         let entities = || program.entity_definitions.keys().cloned();
@@ -192,6 +200,7 @@ impl LoadFacts {
             field_stamps: per_name(entities()),
             config_defaults: per_name(traits()),
             emit_sources: per_name(traits()),
+            fingerprints: per_name(traits()),
             ..Self::default()
         }
     }
