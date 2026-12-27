@@ -4878,6 +4878,74 @@ mod hosted_step {
         entity(&kernel)["got"].clone()
     }
 
+    fn read_of_a_driven_guest(read: serde_json::Value) -> serde_json::Value {
+        read_of_a_guest_driven_by(read, true, json!(["emit", "ROWS_LISTED", { "key": "@payload.key", "rows": [{ "id": "b1", "due": "later" }, { "id": "b2", "due": "today" }] }]))
+    }
+
+    /// What `read` of a guest answers its opener's step: `Bound` rows live behind a driver process that does `listing` when
+    /// it is asked for them.
+    fn read_of_a_guest_driven_by(read: serde_json::Value, hosted: bool, listing: serde_json::Value) -> serde_json::Value {
+        let kernel = opener_configured(json!([
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                ["program/open", "@payload.program", { "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+            ] },
+            { "from": "idle", "to": "idle", "event": "READ", "effects": [read] }
+        ]), json!({ "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] }), KernelConfig::default());
+        if hosted {
+            let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+            kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::default(), interposed: None, tail: None }))));
+        }
+        let field = |name: &str| json!({ "name": name, "type": "string" });
+        let listed = json!({ "from": "ready", "to": "ready", "event": "ROW_LIST", "effects": [listing] });
+        let program: Value = from_json_value(&json!({ "program": { "name": "Driven", "typeContractVersion": 1, "orbitals": [
+            { "name": "Main",
+              "entity": { "name": "Bound", "persistence": "persistent", "store": "Rows", "collection": "bound", "read_policy": true,
+                  "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [field("id"), field("due")] },
+              "traits": [{ "name": "List", "linkedEntity": "Bound",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] },
+            { "name": "Rows",
+              "entity": { "name": "RowsRun", "persistence": "runtime", "fields": [field("id")] },
+              "traits": [{ "name": "RowsDriver", "linkedEntity": "RowsRun",
+                  "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "events": [{ "key": "ROW_LIST", "name": "ROW_LIST" }], "transitions": [listed] } }] }
+        ] } })).unwrap();
+        crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
+        assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
+        run(&kernel, "READ")
+    }
+
+    #[test]
+    fn a_sample_of_a_guest_reads_the_rows_its_store_driver_holds() {
+        let read = read_of_a_driven_guest(json!(["store/sample", { "entity": "Bound", "fields": ["due"], "limit": 1, "guest": "@entity.guest" }, { "emit": emit() }]));
+        assert_eq!(read["got"]["cells"], json!([{ "entity": "Bound", "field": "due", "value": "later" }]), "{read}");
+    }
+
+    #[test]
+    fn a_named_read_of_a_guest_reads_the_rows_its_store_driver_holds() {
+        let read = read_of_a_driven_guest(json!(["persist/read-named", "Bound", { "guest": "@entity.guest", "emit": emit() }]));
+        let got = read["got"].to_string();
+        assert!(got.contains("\"b1\"") && got.contains("\"b2\""), "{read}");
+    }
+
+    #[test]
+    fn a_guests_store_driver_that_fails_is_named_to_the_asker() {
+        let failing = json!(["emit", "STORE_FAILED", { "key": "@payload.key", "message": "the table is locked" }]);
+        let read = read_of_a_guest_driven_by(json!(["store/sample", { "entity": "Bound", "fields": ["due"], "limit": 1, "guest": "@entity.guest" }, { "emit": emit() }]), true, failing);
+        assert!(read["refused"].to_string().contains("the table is locked"), "{read}");
+    }
+
+    #[test]
+    fn a_guest_with_no_host_reads_its_store_driver_as_its_own_dispatch_does() {
+        let listing = json!(["emit", "ROWS_LISTED", { "key": "@payload.key", "rows": [{ "id": "b1", "due": "later" }] }]);
+        let read = read_of_a_guest_driven_by(json!(["store/sample", { "entity": "Bound", "fields": ["due"], "limit": 1, "guest": "@entity.guest" }, { "emit": emit() }]), false, listing);
+        assert_eq!(read["got"]["cells"], json!([{ "entity": "Bound", "field": "due", "value": "later" }]), "{read}");
+    }
+
+    #[test]
+    fn control_a_sample_of_an_entity_the_guest_does_not_persist_is_refused_by_name() {
+        let read = read_of_a_driven_guest(json!(["store/sample", { "entity": "Elsewhere", "fields": ["due"], "limit": 1, "guest": "@entity.guest" }, { "emit": emit() }]));
+        assert!(read["refused"].to_string().contains("unknown-entity") || read["refused"].to_string().contains("Elsewhere"), "{read}");
+    }
+
     /// The kernel a hosted guest runs in after `program` is opened with `options` by an opener holding `held` and
     /// declaring `opener_egress`.
     fn hosted_open(held: serde_json::Value, opener_egress: serde_json::Value, program: serde_json::Value, mut options: serde_json::Value) -> Arc<RuntimeKernel> {

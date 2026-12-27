@@ -108,10 +108,10 @@ impl EffectExecutor {
         self
     }
 
-    /// The raw bounded read of `entity_type` through the persistence handler as the step `ctx` belongs to sees the host, when it
-    /// belongs to one (`store/sample`).
-    pub fn sample_rows(&self, entity_type: &str, limit: usize, ctx: Option<&BindingContext>) -> Result<Vec<Value>, String> {
-        match ctx.and_then(|ctx| ctx.step_role().ledger.as_ref()) {
+    /// The raw bounded read of `entity_type` through the persistence handler, as the step `ctx` belongs to sees the host
+    /// (`store/sample`).
+    pub fn sample_rows(&self, entity_type: &str, limit: usize, ctx: &BindingContext) -> Result<Vec<Value>, String> {
+        match ctx.step_role().ledger.as_ref() {
             Some(step) => self.in_step(step.as_ref()).sample_here(entity_type, limit),
             None => self.sample_here(entity_type, limit),
         }

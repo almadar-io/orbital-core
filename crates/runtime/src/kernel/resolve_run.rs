@@ -286,6 +286,10 @@ impl crate::kernel::Turn<'_> {
                 if let Some(origin) = &seed {
                     self.kernel().release_seed_retry(origin);
                 }
+                if let Some(ReadInstead::Judge { judgement, .. }) = c.instead.as_deref_mut() {
+                    judgement.end(Err(KernelError::Internal(error.to_string())));
+                    return Ok(ResolveProgress::Done(RowPage { total: 0, rows: Vec::new() }));
+                }
                 return Err(error);
             }
             self.resolve_answered(&mut c, ask, call.key(), seed, reply);

@@ -163,7 +163,7 @@ impl crate::kernel::Turn<'_> {
 
     /// Unkeyed guest work the asking turn parks on (EXEC-CONC-2): `work` only posts, and answers once what it posted
     /// lands, with no thread waiting on it.
-    pub(super) fn guest_work(&self, op: &'static str, args: &[Value], work: crate::resumable::GuestWorkLaterFn) -> Result<Value, AgentPortFailure> {
+    pub(in crate::kernel) fn guest_work(&self, op: &'static str, args: &[Value], work: crate::resumable::GuestWorkLaterFn) -> Result<Value, AgentPortFailure> {
         self.step_io()
             .guest_work_at(op, crate::resumable::GuestWorkOnce::later(work), args.to_vec(), None, None)
             .map(|answer| answer.unwrap_or(Value::Null))
