@@ -412,7 +412,7 @@ impl TraceFeed {
 
     /// The items recorded since the last take, each in both views (EXEC-COST-1).
     pub fn take_views(&self) -> Vec<TraceItemViews> {
-        serde_json::from_str(&self.take_views_text().expect("trace items serialize")).expect("a trace item reads back")
+        orbital_core_base::json_value::from_json_str(&self.take_views_text().expect("trace items serialize")).expect("a trace item reads back")
     }
 
     /// [`Self::take_views`] as the JSON array a host reads, written from the records themselves.
