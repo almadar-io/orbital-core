@@ -114,12 +114,16 @@ struct SidecarLockEntry {
     url: String,
 }
 
+/// The user's home directory: `%USERPROFILE%` on Windows, `$HOME` elsewhere.
+pub fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
+
 /// `$ALMADAR_SIDECAR_CACHE`, else `~/.almadar/sidecars`.
 pub fn sidecar_cache_dir() -> PathBuf {
     match std::env::var_os("ALMADAR_SIDECAR_CACHE") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => std::env::var_os("HOME")
-            .map(PathBuf::from)
+        _ => user_home_dir()
             .unwrap_or_default()
             .join(".almadar")
             .join("sidecars"),
@@ -663,11 +667,7 @@ fn build_npm_package(pkg_dir: &Path, package_json_path: &Path) -> Option<NpmPack
 
 /// `$HOME/.orb` (unix) or `%USERPROFILE%\.orb` (windows).
 pub fn user_store_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE");
-    #[cfg(not(windows))]
-    let home = std::env::var_os("HOME");
-    home.map(|h| PathBuf::from(h).join(".orb"))
+    user_home_dir().map(|home| home.join(".orb"))
 }
 
 pub use crate::language_data::STD_PACKAGE;

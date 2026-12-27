@@ -295,6 +295,8 @@ mod tests {
     const MATH: &str = "libm.so.6";
     #[cfg(target_os = "linux")]
     const LIBC: &str = "libc.so.6";
+    #[cfg(windows)]
+    const MATH: &str = "msvcrt.dll";
 
     fn grant(library: &str, symbol: &str, signature: &str) -> FfiGrant {
         FfiGrant { library: library.to_string(), symbol: symbol.to_string(), signature: signature.to_string() }
@@ -319,6 +321,7 @@ mod tests {
         assert_eq!(answer.get("buffers"), Some(&Value::array(Vec::<Value>::new())));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_mutptr_buffer_comes_back_as_the_c_function_left_it() {
         let mut grants = OsGrants::default();

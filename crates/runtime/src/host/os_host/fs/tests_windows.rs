@@ -96,10 +96,14 @@ fn bool_of(value: &Value) -> bool {
 fn str_list(value: &Value) -> Vec<String> {
     match value {
         Value::Array(items) => items
+            .view()
             .iter()
-            .map(|v| match v {
-                Value::String(s) => s.clone().into_inner(),
-                other => panic!("{other:?}"),
+            .map(|item| {
+                let item: &Value = &item;
+                match item {
+                    Value::String(s) => s.to_string(),
+                    other => panic!("{other:?}"),
+                }
             })
             .collect(),
         other => panic!("{other:?}"),

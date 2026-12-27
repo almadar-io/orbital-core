@@ -446,6 +446,10 @@ impl<'a> Cx<'a> {
             return Ok(anchored);
         }
         let given = Path::new(raw);
+        #[cfg(windows)]
+        if let Some(named) = under_its_drive(given) {
+            return Ok(named);
+        }
         if given.is_absolute() {
             return Ok(given.to_path_buf());
         }
