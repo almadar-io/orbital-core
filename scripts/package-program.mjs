@@ -117,6 +117,10 @@ export function androidVersionRefusal(crate, version, mode) {
   return `orb-shell-android tag ${version} does not match Cargo.toml package version ${crate}`;
 }
 
+function copyLegal(dir) {
+  for (const file of ['LICENSE', 'NOTICE']) fs.copyFileSync(new URL(`../${file}`, import.meta.url), path.join(dir, file));
+}
+
 function platform(a) {
   const name = need(a, 'name');
   const plat = need(a, 'platform');
@@ -163,12 +167,13 @@ function platform(a) {
     name: `@almadar/${name}-${plat}`,
     version: need(a, 'version'),
     description: `${name} for ${plat}`,
-    license: 'MIT',
+    license: 'Apache-2.0',
     os: [target.os],
     cpu: [target.cpu],
     bin: { [name]: `bin/${exe}` },
     publishConfig: { access: 'public' },
   });
+  copyLegal(dir);
   console.log(`packaged ${dir}`);
 }
 
@@ -222,12 +227,13 @@ function meta(a) {
     name: `@almadar/${name}`,
     version,
     description: kind === 'shell' ? `The ${program.name} shell for orb (orb add @almadar/${name}).` : 'The orb desktop program: window, render probe, screenshots.',
-    license: 'MIT',
+    license: 'Apache-2.0',
     orbProgram: program,
     optionalDependencies: Object.fromEntries(platforms.map((p) => [`@almadar/${name}-${p}`, version])),
     publishConfig: { access: 'public' },
   });
   if (a['android-native-gpu']) nativeGpuBundle(a, dir);
+  copyLegal(dir);
   console.log(`packaged ${dir}`);
 }
 
