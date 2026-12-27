@@ -78,6 +78,14 @@ impl Holder {
             Holder::Row(owner) => ProcessRef::Row(owner, row),
         }
     }
+
+    /// The process whose record this is, for the instance `row`.
+    pub(super) fn process(&self, row: &str) -> ProcessId {
+        match self {
+            Holder::Session(session) => ProcessId::from(session),
+            Holder::Row(owner) => ProcessId::Row(Arc::clone(owner), Arc::from(row)),
+        }
+    }
 }
 
 impl crate::kernel::Turn<'_> {
@@ -181,8 +189,6 @@ pub(super) struct ProcessState {
     pub(super) removed_rows: Vec<String>,
     /// Trait -> the payload its composer last composed it with: what its own `@callsitePayload` reads.
     pub(super) composed: HashMap<String, Composed>,
-    /// The last keyed delivery refused in this session, until a reader takes it.
-    pub(super) key_refused: Option<orbital_core_base::envelope::DeliveryRefused>,
     /// Mem ids a step of this process minted and did not commit, kept for its replay.
     pub(super) mem_spare: std::collections::VecDeque<i64>,
     /// A store call's life; empty for every other process.
@@ -710,16 +716,6 @@ impl ProcessRecords {
         .unwrap_or(0)
     }
 
-    /// Takes the last refused keyed delivery of the record of `process`.
-    pub(super) fn take_key_refused(&self, process: ProcessRef<'_>) -> Option<orbital_core_base::envelope::DeliveryRefused> {
-        self.write_existing(process, |record| record.key_refused.take()).flatten()
-    }
-
-    /// Notes `refused` as the last refused keyed delivery of `session`.
-    pub(super) fn set_key_refused(&self, session: &SessionKey, refused: orbital_core_base::envelope::DeliveryRefused) {
-        self.write(session, |record| record.key_refused = Some(refused));
-    }
-
     /// Takes the ids an uncommitted step minted, from the record of `process`.
     pub(super) fn take_mem_spare(&self, process: ProcessRef<'_>) -> std::collections::VecDeque<i64> {
         self.write_existing(process, |record| std::mem::take(&mut record.mem_spare)).unwrap_or_default()
@@ -1215,29 +1211,6 @@ impl ProcessRecords {
         let mut total = 0;
         self.each(|_, record| total += of(record));
         total
-    }
-}
-
-/// A route mount's `$MOUNT` work running for one session (EXEC-SEED-7): that session's mount holds nothing until it drops.
-pub(super) struct Announcing {
-    records: Arc<ProcessRecords>,
-    session: Option<SessionKey>,
-}
-
-impl Announcing {
-    pub(super) fn enter(records: &Arc<ProcessRecords>, session: Option<SessionKey>) -> Self {
-        if let Some(session) = &session {
-            records.with_mount(session, |mount| mount.announcing += 1);
-        }
-        Self { records: Arc::clone(records), session }
-    }
-}
-
-impl Drop for Announcing {
-    fn drop(&mut self) {
-        if let Some(session) = &self.session {
-            self.records.write_existing(ProcessRef::of(session), |record| record.mount.announcing = record.mount.announcing.saturating_sub(1));
-        }
     }
 }
 

@@ -215,7 +215,6 @@ impl GuestRun {
         let Some(trait_name) = self.pending.pop_front() else {
             return done(self.answer().map_err(guest_failed));
         };
-        posting.take_key_refusal();
         let (start_trait, start_row, start_event, payload) = (trait_name.clone(), self.row.clone(), self.event.clone(), self.payload.clone());
         let start = DispatchStart::event(start_trait, start_event, move |turn, trait_name, event| turn.start_dispatch(&trait_name, start_row.as_deref(), &event, payload, None, None));
         // `program/step`'s seed: the frame is restored in the turn that steps it, and stays. An unknown trait gets none.
@@ -278,7 +277,6 @@ impl GuestRun {
         done: super::guest_hosting::GuestLegDone,
     ) {
         let payload = posting.request_payload(&request, self.payload.clone());
-        posting.take_key_refusal();
         let reply = match (request.mount.as_ref(), request.target_trait.as_ref()) {
             (Some(seeds), _) if !seeds.is_empty() || request.route.is_some() => {
                 let mount = super::viewer_dispatch::RouteMount {
@@ -314,7 +312,7 @@ impl GuestRun {
     /// as data (`errors`), apart from the envelope id its text names.
     fn arrived(mut self, ran: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>, done: super::guest_hosting::GuestLegDone) {
         let guest = Arc::clone(&self.session.kernel);
-        in_guest(&Arc::clone(&guest), move |turn| {
+        in_guest(&guest, move |turn| {
             let _log_tags = self.session.log_tags.clone().map(orbital_core_base::logging::log_tags);
             match ran {
                 Ok(outcomes) => {
@@ -325,7 +323,10 @@ impl GuestRun {
                     true => crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Io, format!("program/dispatch: {error}")),
                     false => crate::effects::executor::SubstrateFailure {
                         message: format!("program/dispatch: {error}"),
-                        errors: turn.carrying(guest.host_turn(self.viewer.as_deref())).take_key_refusal().into_iter().collect(),
+                        errors: match &error {
+                            crate::resumable::DispatchError::Kernel(refused) => refused.key_issue().into_iter().collect(),
+                            _ => Vec::new(),
+                        },
                     },
                 })),
             }

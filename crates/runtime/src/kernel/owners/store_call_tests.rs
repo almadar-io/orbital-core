@@ -2434,3 +2434,63 @@
         until("the two named mailboxes ran their mail", || queue_len(&pool, &ana) == 0 && queue_len(&pool, &bo) == 0);
         empty_mailbox(&pool, &cy);
     }
+
+    // EXEC-QUEUE-14: a released delivery is mailed to the process whose record holds the instance, whoever's turn released it.
+    #[test]
+    fn a_released_delivery_is_mailed_to_the_session_that_holds_the_instance() {
+        let one = crate::process_result::RUNTIME_SINGLETON;
+        let kernel = placed();
+        let pool = Arc::clone(kernel.owner_pool());
+        let ana = ProcessId::viewer("ana");
+        let _held = pool.hold(ana.clone());
+        let _program = pool.hold(ProcessId::Program);
+        kernel.records.postpone(crate::kernel::process::ProcessRef::Session("ana"), ("Tab".to_string(), one.to_string()), Box::new(super::SentUnit::resting_at("Tab", one)));
+        assert!(kernel.host_turn(Some("ana")).release_postponed("Tab", one).is_empty());
+        until("the released delivery waits in ana's mailbox", || idle_holding(&pool, &ana, 1));
+        assert!(idle_holding(&pool, &ProcessId::Program, 0), "the program's process was mailed a session's delivery");
+    }
+
+    #[test]
+    fn control_a_programs_released_delivery_is_mailed_to_the_program() {
+        let one = crate::process_result::RUNTIME_SINGLETON;
+        let kernel = placed();
+        let pool = Arc::clone(kernel.owner_pool());
+        let ana = ProcessId::viewer("ana");
+        let _held = pool.hold(ana.clone());
+        let _program = pool.hold(ProcessId::Program);
+        kernel.records.postpone(crate::kernel::process::ProcessRef::Program, ("Line".to_string(), one.to_string()), Box::new(super::SentUnit::resting_at("Line", one)));
+        assert!(kernel.host_turn(Some("ana")).release_postponed("Line", one).is_empty());
+        until("the released delivery waits in the program's mailbox", || idle_holding(&pool, &ProcessId::Program, 1));
+        assert!(idle_holding(&pool, &ana, 0));
+    }
+
+    /// How many of one released `Line` delivery replay in place: sent under `sent_under`, released by a run under `run_under`.
+    fn replayed_in_place(sent_under: Arc<crate::kernel::mount_barrier::MountLineage>, run_under: Arc<crate::kernel::mount_barrier::MountLineage>) -> usize {
+        let one = crate::process_result::RUNTIME_SINGLETON;
+        let kernel = placed();
+        let pool = Arc::clone(kernel.owner_pool());
+        let _program = pool.hold(ProcessId::Program);
+        let mut sent = super::SentUnit::resting_at("Line", one);
+        sent.context = Arc::new(crate::kernel::viewer_dispatch::RunContext::default().in_lineage(Some(sent_under)));
+        kernel.records.postpone(crate::kernel::process::ProcessRef::Program, ("Line".to_string(), one.to_string()), Box::new(sent));
+        let turn = kernel.host_turn(None);
+        let _chain = turn.in_lineage(Some(run_under));
+        turn.release_postponed("Line", one).len()
+    }
+
+    // Red with only the visibility edit: the run's raw announcing lineage never equals the sender's request lineage.
+    #[test]
+    fn work_released_inside_a_mounts_announce_replays_in_place() {
+        use crate::kernel::mount_barrier::MountLineage;
+        let request = Arc::new(MountLineage::default());
+        let announce = Arc::new(MountLineage::announcing(Some(request)));
+        assert_eq!(replayed_in_place(Arc::clone(&announce), announce), 1);
+        let bare = Arc::new(MountLineage::announcing(None));
+        assert_eq!(replayed_in_place(Arc::clone(&bare), bare), 1, "an announce no request sent");
+    }
+
+    #[test]
+    fn control_another_requests_released_work_is_mailed() {
+        use crate::kernel::mount_barrier::MountLineage;
+        assert_eq!(replayed_in_place(Arc::new(MountLineage::default()), Arc::new(MountLineage::default())), 0);
+    }

@@ -213,20 +213,20 @@ impl RuntimeKernel {
 
 }
 
-impl crate::kernel::Turn<'_> {
-    /// The last keyed delivery refused in this turn's session, taken: `{ code, trait, event }`, the refusal's reason and where
-    /// it was going, apart from its envelope id, which numbers the dispatch it was refused in and so differs between kernels.
-    pub(super) fn take_key_refusal(&self) -> Option<Value> {
-        let session = self.session_key()?;
-        let refused = self.kernel().records.take_key_refused(super::process::ProcessRef::of(&session))?;
+impl crate::kernel::KernelError {
+    /// The key refusal this error carries, as `{ code, trait, event }`: the reason and where the delivery was going, apart
+    /// from its envelope id, which numbers the dispatch it was refused in and so differs between kernels.
+    pub(crate) fn key_issue(&self) -> Option<Value> {
+        let crate::kernel::KernelError::KeyRefused { refused, .. } = self else { return None };
         let mut issue = ValueMap::default();
         issue.insert("code".into(), Value::string(refused.reason.as_str().to_string()));
-        issue.insert("trait".into(), Value::string(refused.to.trait_name.unwrap_or_default()));
-        issue.insert("event".into(), Value::string(refused.event));
+        issue.insert("trait".into(), Value::string(refused.to.trait_name.clone().unwrap_or_default()));
+        issue.insert("event".into(), Value::string(refused.event.clone()));
         Some(Value::object(issue))
     }
+}
 
-
+impl crate::kernel::Turn<'_> {
     /// The sequence number of the dispatch whose unit is running, `None` outside one.
     pub(super) fn held_dispatch(&self) -> Option<u64> {
         self.scratch().held_origin.read().as_ref().map(|origin| origin.seq)
@@ -243,15 +243,6 @@ impl crate::kernel::Turn<'_> {
             held.emits = committed_from;
         }
         *origin = held;
-    }
-
-    /// The refusal of a delivery whose `per` key is not a non-empty string.
-    pub(super) fn key_refusal(&self, trait_name: &str, event: &str) -> DeliveryRefused {
-        let refused = self.refusal_of(trait_name, event, DeliverRefusalKind::KeyInvalid);
-        if let Some(session) = self.session_key() {
-            self.kernel().records.set_key_refused(&session, refused.clone());
-        }
-        refused
     }
 
     /// The refusal of a delivery of `event` to `trait_name` for `reason`, numbered in the dispatch whose unit is running.

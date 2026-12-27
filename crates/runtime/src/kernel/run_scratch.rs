@@ -93,6 +93,8 @@ pub(crate) struct RunScratch {
     pub(super) position: RwLock<super::kernel_introspect::Position>,
     /// Keyed rows this run settled whose quiet check is pending.
     pub(super) settled_rows: RwLock<Vec<(String, String)>>,
+    /// Rows with a deadline tick this process stepped, read once the unit commits: trait, state key, entity id.
+    pub(super) stepped_rows: RwLock<Vec<(String, String, String)>>,
     /// The frames of the rows this run dropped, taken by whoever tells a client of them.
     pub(super) dropped_frames: RwLock<Vec<String>>,
     /// The in-flight dispatch's one `now` stamp; set by the outermost entry, reused by nested steps.

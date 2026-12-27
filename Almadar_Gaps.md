@@ -1304,7 +1304,17 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
-Next code: `G-ORBITAL-CORE-780` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
+- **G-ORBITAL-CORE-780** [owner-decision] — A request refused `SESSION_ENDED` after its ask already ran may be sent, and run, a second time. Owner: orbital-core runtime (`embed/server.rs` `drop_ended_flights` / `missing_flight`, `client/client_kernel/port.rs` revival). Symptom (by reading, not reproduced): a payment, send or model call made twice, because the client revives the session and posts the request again under a new order number, which `REQUEST_STALE` does not stop. Reached only by a forced session end while a request is parked (`free_session`, or a `proc/submit` that ends a Session process); no shipped caller of the first was found. The served Rust shell's parked path was not checked. Question for the owner: may a refusal that follows a run carry its own code beside `SESSION_ENDED` (a wire code and an EXEC-DIST-19 sentence)? Prevention rung: (3) an embedded-server test counting the ask across the retry, with an admission refusal as control.
+  Pillar: 2. Severity: high.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-781** [mechanical] — Some row removals are never told to a viewer, so a page keeps showing a deleted row until it fetches again. Owner: orbital-core runtime. Occurrences (by reading, nothing run): (1) `seal_pushed` (`kernel/client_leg.rs`) takes the removed-row list in `frame_writes` and then seals only if a client takes the push; (2) `drop_refused_frame` (`kernel/dispatch_scope.rs`) puts a removal on a row or driver record, which no seal takes; (3) a keyed row the program holds and a viewer's page shows goes to the program's list, which no viewer takes. Occurrence (3) needs a design: the program would have to message each viewer's process. Reproduction: none run. Prevention rung: (3) a kernel test with two viewers that deletes a shown row, with the deleting viewer as control.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+Next code: `G-ORBITAL-CORE-782` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
 
 - **G-ORBITAL-CORE-733** [mechanical] — A slot named only by `expects entity`, run alone, has no declared defaults at run time, so an `@intrinsic` field declared `= {}` reads null. Owner: orbital-core runtime. The compiler carries the field into the promised shape (`orbital-compiler/src/phases/inline/entity.rs`, `merge_into_expected_entity_shape`), but `entity_defaults` is filled only from inline entity refs (`kernel/registration.rs`), so `unframed_entity_under` finds none for the stand-in (`kernel/frames.rs`). Symptom: std-record-detail's model sends `DETAIL_SCENE` with `row: null` into `loadedRow`, which is refused. Reproduction: run `friday-content-studio.lolo` alone and send PiecePanelModel INIT; runtime and persistent entities give `{}` (2026-12-26; a composed app is not shown to hit it). Prevention rung: (3) verifiers: a golden on a stand-in entity that reads an intrinsic default.
   Pillar: none. Severity: medium.

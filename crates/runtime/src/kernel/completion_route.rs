@@ -215,7 +215,7 @@ impl crate::kernel::Turn<'_> {
         };
         let failure = site.emit.failure.clone().filter(|failure| site.emit.success.as_deref() == Some(route.event.as_str()) && *failure != route.event);
         let refused = match &result {
-            Err(DispatchError::Kernel(KernelError::PayloadInvalid(refusal))) => Some(refusal.to_string()),
+            Err(DispatchError::Kernel(KernelError::PayloadInvalid(refusal) | KernelError::KeyRefused { message: refusal, .. })) => Some(refusal.to_string()),
             _ => None,
         };
         if let Some(refusal) = refused {

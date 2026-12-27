@@ -1771,11 +1771,10 @@ impl crate::kernel::Turn<'_> {
                             return Ok(not_delivered(&input, Some(reason)));
                         };
                         let refused = self.refuse_key_of(input.trait_name, &trigger, emitter, &reason, &mut Vec::new());
-                        let refusal = self.take_key_refusal();
                         return Ok(match refused {
                             Err(failure) => {
                                 let mut answer = rejected(&input, failure.to_string());
-                                if let (Some(refusal), Value::Object(fields)) = (refusal, &mut answer) {
+                                if let (Some(refusal), Value::Object(fields)) = (failure.key_issue(), &mut answer) {
                                     fields.insert("refusal".into(), refusal);
                                 }
                                 answer
@@ -2039,7 +2038,8 @@ impl crate::kernel::Turn<'_> {
         // one function a native dispatch's end uses (EXEC-TICK-9).
         if let (true, false, Ok(result)) = (commit, hosted, &ran) {
             if result.executed {
-                self.rearm_deadlines(&vec![(trait_name.to_string(), result.clone())]);
+                self.note_stepped(trait_name, result);
+                self.rearm_deadlines();
             }
         }
         *self.scratch().dispatch_now.write() = None;

@@ -99,6 +99,10 @@ pub enum KernelError {
     #[error("{0}")]
     PayloadInvalid(String),
 
+    /// A delivery refused for its `per` key that no trait listens to hear: the refusal travels on its own error.
+    #[error("{message}")]
+    KeyRefused { message: String, refused: Box<orbital_core_base::envelope::DeliveryRefused> },
+
     /// The program carries no type-contract stamp (`resolved` / `typeContractVersion`), so it was never resolved
     /// under the contract this kernel checks values by.
     #[error("program '{program}' carries no type-contract stamp; resolve it again from source")]
@@ -169,7 +173,7 @@ impl KernelError {
         match self {
             KernelError::TraitNotFound(_) => Refusal::TRAIT_NOT_FOUND,
             KernelError::Internal(_) => Refusal::EVENT_PROCESSING_ERROR,
-            KernelError::PayloadInvalid(_) => Refusal::PAYLOAD_INVALID,
+            KernelError::PayloadInvalid(_) | KernelError::KeyRefused { .. } => Refusal::PAYLOAD_INVALID,
             KernelError::UnresolvedProgram { .. } => Refusal::PROGRAM_UNRESOLVED,
             KernelError::LazyLoad { .. } => Refusal::LAZY_LOAD_FAILED,
             KernelError::LanguageData(_) => Refusal::LANGUAGE_DATA_UNAVAILABLE,
@@ -191,7 +195,7 @@ impl KernelError {
         use orbital_core_base::failure::FailureKind;
         match self {
             KernelError::TraitNotFound(_) | KernelError::TickNotFound { .. } | KernelError::ProcessNotFound { .. } => FailureKind::NotFound,
-            KernelError::PayloadInvalid(_) | KernelError::InvalidResponse(_) => FailureKind::Invalid,
+            KernelError::PayloadInvalid(_) | KernelError::KeyRefused { .. } | KernelError::InvalidResponse(_) => FailureKind::Invalid,
             KernelError::LazyLoad { .. } | KernelError::ProcessBusy { .. } => FailureKind::Unavailable,
             KernelError::Down(down) => down.failure(),
             KernelError::SessionEnded { .. } => FailureKind::Ended,
@@ -333,9 +337,6 @@ struct SessionMount {
     held: HashMap<String, Vec<CascadeItem>>,
     /// The traits whose lifecycle step this kernel has run since they last entered the mount.
     ran: HashSet<String>,
-    /// Route mounts whose `$MOUNT` work is running for this session: it precedes every seed's lifecycle step (EXEC-SEED-7), so
-    /// nothing is held while one is.
-    announcing: usize,
     /// Each trait whose instances started again, with the number the next flight opened under then: an answer of an earlier
     /// flight was asked by an instance that has ended. Written by `start_from_initial` alone.
     began: std::collections::BTreeMap<String, u64>,

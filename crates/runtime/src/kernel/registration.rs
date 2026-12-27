@@ -930,9 +930,9 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    /// Whether a route mount's `$MOUNT` work is running for this turn's session: nothing is held then (EXEC-SEED-7).
+    /// Whether this turn does a route mount's `$MOUNT` work: nothing is held then (EXEC-SEED-7).
     pub(super) fn mount_announcing(&self) -> bool {
-        self.session_key().is_some_and(|session| self.kernel().records.read(&session, |record| record.mount.announcing > 0).unwrap_or(false))
+        self.thread_lineage().is_some_and(|lineage| lineage.is_announcing())
     }
 
     pub(super) fn mount_holds(&self, item: &CascadeItem) -> bool {

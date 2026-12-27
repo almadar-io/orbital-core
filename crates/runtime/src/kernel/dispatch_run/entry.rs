@@ -198,7 +198,6 @@ impl RuntimeKernel {
             return post(seeding, lineage);
         }
         let announce_lineage = Arc::new(super::mount_barrier::MountLineage::announcing(lineage.clone()));
-        let announcing = Announcing::enter(&self.records, crate::kernel::dispatch_scope::table_key(client_id.as_deref()));
         let announcing_start: DispatchStart = {
             let row = entity_id;
             as_asked(DispatchStart::new(DispatchName::Announce { route: route_name }, move |turn| turn.start_dispatch_announce(announced, row.as_deref())))
@@ -206,6 +205,7 @@ impl RuntimeKernel {
         let announce = post(announcing_start, Some(Arc::clone(&announce_lineage)));
         match announce.resend.clone() {
             Some(resend) => {
+                let window = super::mount_barrier::AnnounceWindow::of(&announce_lineage);
                 let pool = Arc::clone(&self.owners);
                 let kernel = Arc::downgrade(self);
                 let (outer, mut waiting) = pool.viewer_dispatches_reply_to();
@@ -220,7 +220,7 @@ impl RuntimeKernel {
                     };
                     let session = match &resend.to { crate::kernel::process::ProcessId::Session(id) => Some(id.clone()), _ => None };
                     announce_lineage.post_when_settled(kernel, session, op, Box::new(move |_| {
-                        drop(announcing);
+                        drop(window);
                         let mut dispatch = ViewerDispatch::new(client_id, lineage, seeding).in_locale(locale.as_deref());
                         dispatch.origin = origin;
                         pool.resend(&resend, dispatch).when_ready(move |seeded| {
@@ -651,9 +651,11 @@ impl crate::kernel::Turn<'_> {
         let _op = if self.thread_op().is_none() { self.kernel().root_op().map(|op| self.enter_op(op)) } else { None };
         if let Some(route) = route {
             if !announced.is_empty() {
-                let _announcing = Announcing::enter(&self.kernel().records, self.session_key());
+                let lineage = Arc::new(super::mount_barrier::MountLineage::announcing(self.thread_lineage()));
+                let _window = super::mount_barrier::AnnounceWindow::of(&lineage);
                 let row = entity_id.map(str::to_string);
                 outcomes.extend(self.host_entry()?.run(DispatchName::Announce { route: route.to_string() }, move |kernel| {
+                    let _mount = kernel.in_lineage(Some(lineage));
                     kernel.start_dispatch_announce(announced, row.as_deref())
                 })?);
             }
@@ -697,8 +699,12 @@ impl crate::kernel::Turn<'_> {
         let Some(first) = deliveries.front().map(|d| d.trait_name.clone()) else {
             return Ok(None);
         };
-        let _announcing = Announcing::enter(&self.kernel().records, self.session_key());
-        Ok(Some((first, self.host_entry()?.run(DispatchName::Announce { route: route.to_string() }, move |kernel| kernel.start_dispatch_announce(deliveries, None))?)))
+        let lineage = Arc::new(super::mount_barrier::MountLineage::announcing(self.thread_lineage()));
+        let _window = super::mount_barrier::AnnounceWindow::of(&lineage);
+        Ok(Some((first, self.host_entry()?.run(DispatchName::Announce { route: route.to_string() }, move |kernel| {
+            let _mount = kernel.in_lineage(Some(lineage));
+            kernel.start_dispatch_announce(deliveries, None)
+        })?)))
     }
 
     /// [`Self::dispatch_continuing`] as a resumable dispatch: it runs until it needs I/O it has no
@@ -1706,9 +1712,6 @@ impl crate::kernel::Turn<'_> {
     }
 }
 
-/// The `$MOUNT` window of a route mount: EXEC-SEED-2 holds nothing until it ends, however the announce ends.
-use crate::kernel::dispatch_scope::Announcing;
-
 #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
 mod dispatch_context_tests {
     use super::*;
@@ -1743,16 +1746,32 @@ mod dispatch_context_tests {
     }
 
     #[test]
-    fn w14_a_mount_announcing_for_a_session_is_seen_by_every_kernel_that_runs_it() {
+    fn w14_work_carrying_a_mounts_announcing_lineage_is_announcing() {
         let (program, _) = asking_page();
-        let _announcing = Announcing::enter(&program.records, crate::kernel::dispatch_scope::table_key(None));
-        assert!(program.program_turn().mount_announcing(), "a scheduler place running the announce did not see it announcing");
+        let turn = program.program_turn();
+        let _mount = turn.in_lineage(Some(Arc::new(crate::kernel::mount_barrier::MountLineage::announcing(None))));
+        assert!(turn.mount_announcing(), "the announce's own work would be held for its mount");
     }
 
     #[test]
-    fn w14_control_no_mount_announcing_holds_nothing_back() {
+    fn w14_control_work_outside_the_announce_is_not_announcing() {
         let (program, _) = asking_page();
-        assert!(!program.program_turn().mount_announcing());
+        let turn = program.program_turn();
+        assert!(!turn.mount_announcing());
+        let _request = turn.in_lineage(Some(Arc::new(crate::kernel::mount_barrier::MountLineage::default())));
+        assert!(!turn.mount_announcing(), "an ordinary request lineage is not a mount's announce");
+    }
+
+    #[test]
+    fn w14_work_that_outlives_the_announce_is_not_announcing() {
+        let (program, _) = asking_page();
+        let lineage = Arc::new(crate::kernel::mount_barrier::MountLineage::announcing(None));
+        let window = crate::kernel::mount_barrier::AnnounceWindow::of(&lineage);
+        let turn = program.program_turn();
+        let _mount = turn.in_lineage(Some(lineage));
+        assert!(turn.mount_announcing(), "control: announcing while the window is held");
+        drop(window);
+        assert!(!turn.mount_announcing(), "late work of the announce would never be held for its mount");
     }
 
     /// A page trait whose `GO` asks its host (an unkeyed call the step parks on) and then moves to `asked`.

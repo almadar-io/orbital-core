@@ -425,19 +425,20 @@ impl crate::kernel::Turn<'_> {
         reason: &str,
         out: &mut Vec<CascadeItem>,
     ) -> Result<Value, KernelError> {
-        let refused = self.key_refusal(trait_name, event);
+        let refused = self.refusal_of(trait_name, event, orbital_core_base::envelope::DeliverRefusalKind::KeyInvalid);
         let before = out.len();
         let source = self.kernel().emit_source(emitter);
         let payload = refused.payload();
         self.collect_listener_targets(&source, emitter, DELIVERY_REJECTED, &payload, &[], out);
         if out.len() == before {
-            return Err(KernelError::PayloadInvalid(format!(
+            let message = format!(
                 "delivery of '{}' to {} refused ({}, envelope {}): {reason}; no trait listens for {DELIVERY_REJECTED}",
                 refused.event,
                 trait_name,
                 refused.reason.as_str(),
                 refused.id,
-            )));
+            );
+            return Err(KernelError::KeyRefused { message, refused: Box::new(refused) });
         }
         Ok(payload)
     }
@@ -1019,6 +1020,22 @@ mod session_end_tests {
         })
     }
 
+    #[test]
+    fn a_refused_keyed_delivery_travels_on_its_own_error() {
+        let kernel = rows_kernel();
+        let refused = kernel.host_turn(Some("ana")).refuse_key_of("A", "GOT", "Src", "the key is empty", &mut Vec::new()).unwrap_err();
+        let issue = refused.key_issue().expect("the error carries the refusal");
+        for (field, want) in [("code", "key-invalid"), ("trait", "A"), ("event", "GOT")] {
+            assert_eq!(issue.get_path(field).as_deref().and_then(orbital_core_base::value::Value::as_str), Some(want), "{field}");
+        }
+        assert_eq!(refused.refusal(), orbital_core_base::failure::Refusal::PAYLOAD_INVALID, "answered as before");
+    }
+
+    #[test]
+    fn control_another_payload_refusal_carries_no_key_refusal() {
+        assert!(KernelError::PayloadInvalid("bad".to_string()).key_issue().is_none());
+    }
+
     fn rows_kernel() -> std::sync::Arc<RuntimeKernel> {
         let kernel = kernel();
         let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
@@ -1035,22 +1052,6 @@ mod session_end_tests {
         .unwrap();
         kernel.register_schema(schema).unwrap();
         kernel
-    }
-
-    #[test]
-    fn w14_a_refused_keyed_delivery_is_taken_only_by_the_session_it_was_refused_in() {
-        let kernel = rows_kernel();
-        kernel.host_turn(Some("ana")).key_refusal("A", "GOT");
-        assert!(kernel.host_turn(Some("ben")).take_key_refusal().is_none(), "ben took the refusal ana's dispatch made");
-        assert!(kernel.host_turn(Some("ana")).take_key_refusal().is_some(), "ana's refusal is hers to take");
-    }
-
-    #[test]
-    fn w14_control_a_refused_keyed_delivery_is_taken_once() {
-        let kernel = rows_kernel();
-        kernel.host_turn(Some("ana")).key_refusal("A", "GOT");
-        assert!(kernel.host_turn(Some("ana")).take_key_refusal().is_some());
-        assert!(kernel.host_turn(Some("ana")).take_key_refusal().is_none());
     }
 
     #[test]

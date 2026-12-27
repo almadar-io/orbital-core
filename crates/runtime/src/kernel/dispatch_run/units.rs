@@ -889,6 +889,9 @@ impl crate::kernel::Turn<'_> {
                         }
                     }
                     if let Some(result) = result {
+                        if contained.is_none() {
+                            self.note_stepped(scope, &result);
+                        }
                         outcomes.push((scope.clone(), if contained.is_some() { result } else { result.released() }));
                     }
                     let quiet = (tick.is_none() && !*isolated && self.kernel().is_keyed_row(scope, eid)).then_some((scope.as_str(), eid.as_str()));
@@ -1150,7 +1153,11 @@ impl crate::kernel::Turn<'_> {
         }
         cascade.settle_pass();
         if let Some(job) = item.repaint.clone() {
+            let from = outcomes.len();
             self.repaint_unit(eid, cascade, item, job, outcomes)?;
+            for (child, result) in &outcomes[from..] {
+                self.note_stepped(child, result);
+            }
             return Ok(true);
         }
         // A store driver's work is stepped by the store seam, not a mount (EXEC-STORE-4): none of it waits for an INIT.
@@ -1746,6 +1753,9 @@ impl crate::kernel::Turn<'_> {
         if let Some(result) = result.as_mut() {
             result.consumed_emits = consumed_emits;
         }
+        if let Some(result) = &result {
+            self.note_stepped(&trait_name, result);
+        }
         let memory = result.is_some().then_some((delivery, view));
         Ok(UnitReply::Stepped(Box::new(SteppedUnit {
             trait_name,
@@ -1800,13 +1810,13 @@ impl crate::kernel::Turn<'_> {
     /// reaches the request that sent it (EXEC-QUEUE-14, EXEC-INBOUND-1). Returned are those the running request
     /// itself sent and, in a run of no request, those of no request that step as it does, up to the first that does not: they
     /// replay inline.
-    fn release_postponed(&self, trait_name: &str, row: &str) -> Vec<CascadeItem> {
+    pub(in crate::kernel) fn release_postponed(&self, trait_name: &str, row: &str) -> Vec<CascadeItem> {
         let Some(holder) = self.postponed_key(trait_name, row) else { return Vec::new() };
         let released = self.kernel().records.take_postponed(holder.at(row),&(trait_name.to_string(), row.to_string()));
         if released.is_empty() {
             return Vec::new();
         }
-        let chain = self.thread_lineage();
+        let chain = self.thread_lineage().and_then(|lineage| lineage.request_lineage());
         let running = self.thread_context();
         let mut others = false;
         let (here, apart): (Vec<_>, Vec<_>) = released.into_iter().partition(|sent| {
@@ -1821,11 +1831,11 @@ impl crate::kernel::Turn<'_> {
             inline
         });
         if !apart.is_empty() {
-            let (pool, to, (now, _)) = (self.kernel().owner_pool(), self.owner_index(), self.stamp());
+            let (pool, to, (now, _)) = (self.kernel().owner_pool(), holder.process(row), self.stamp());
             // Each goes first, the last one first: the earliest arrival ends up ahead, one held a second time included.
             for mut sent in apart.into_iter().rev() {
                 sent.context = Arc::new(sent.context.released_at(now));
-                pool.send_released(to, super::owners::OwnerMessage::Deliver(sent));
+                pool.send_released(to.clone(), super::owners::OwnerMessage::Deliver(sent));
             }
         }
         here.into_iter().map(|sent| sent.item).collect()

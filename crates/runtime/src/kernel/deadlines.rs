@@ -3,7 +3,6 @@
 //! A bounded state's tick (`afterEntryMs`, EXEC-TICK-8) is due at its row's entry plus the bound.
 
 use super::*;
-use super::resumable::DispatchOutcomes;
 use crate::tick_clock::{ClockKind, DueTicks, TickRef};
 use orbital_core_base::value::Shared;
 
@@ -1018,19 +1017,26 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
-    /// Read again the deadlines of every row `outcomes` stepped, for each deadline tick of its trait, each in the session
+    /// This process stepped `trait_name` with `result`: its row's deadlines are this process's to read.
+    pub(super) fn note_stepped(&self, trait_name: &str, result: &crate::process_result::ProcessEventResult) {
+        if self.program().trait_definitions.get(trait_name).is_some_and(|def| def.ticks.iter().flatten().any(|tick| tick.is_deadline())) {
+            self.scratch().stepped_rows.write().push((trait_name.to_string(), result.state_entity_id.clone(), result.entity_id.clone()));
+        }
+    }
+
+    /// Read again the deadlines of every row this process stepped, for each deadline tick of its trait, each in the session
     /// that owns the row: the session this dispatch stepped in, or the program session for a program-wide trait.
-    pub(super) fn rearm_deadlines(&self, outcomes: &DispatchOutcomes) {
+    pub(super) fn rearm_deadlines(&self) {
+        let stepped = std::mem::take(&mut *self.scratch().stepped_rows.write());
+        if stepped.is_empty() {
+            return;
+        }
         let defs = self.program().trait_definitions.clone();
         let mut touched: Vec<(Arc<TraitDefinition>, String, String)> = Vec::new();
-        for (trait_name, result) in outcomes {
-            let Some(def) = defs.get(trait_name) else { continue };
-            if !def.ticks.iter().flatten().any(|tick| tick.is_deadline()) {
-                continue;
-            }
-            let row = (result.state_entity_id.clone(), result.entity_id.clone());
-            if !touched.iter().any(|(d, s, e)| d.name == def.name && (s, e) == (&row.0, &row.1)) {
-                touched.push((Arc::clone(def), row.0, row.1));
+        for (trait_name, state_entity, entity_id) in stepped {
+            let Some(def) = defs.get(&trait_name) else { continue };
+            if !touched.iter().any(|(d, s, e)| d.name == def.name && (s, e) == (&state_entity, &entity_id)) {
+                touched.push((Arc::clone(def), state_entity, entity_id));
             }
         }
         drop(defs);

@@ -51,7 +51,7 @@ impl Lineage {
 enum Kind {
     #[default]
     Request,
-    Announcing { outer: Option<Arc<MountLineage>> },
+    Announcing { outer: Option<Arc<MountLineage>>, over: std::sync::atomic::AtomicBool },
 }
 
 #[derive(Default)]
@@ -78,7 +78,12 @@ fn fill_all(replies: Vec<Arc<CallSlot<()>>>) {
 
 impl MountLineage {
     pub fn announcing(outer: Option<Arc<MountLineage>>) -> Self {
-        Self { state: Mutex::default(), kind: Kind::Announcing { outer } }
+        Self { state: Mutex::default(), kind: Kind::Announcing { outer, over: Default::default() } }
+    }
+
+    /// Whether this is a route mount's `$MOUNT` work: nothing it delivers is held (EXEC-SEED-2).
+    pub(crate) fn is_announcing(&self) -> bool {
+        matches!(&self.kind, Kind::Announcing { over, .. } if !over.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// A postponed delivery's ticket: on the request that sent it, never on a mount's announce barrier, which only the seeds it waits for could release (EXEC-QUEUE-14, EXEC-SEED-2).
@@ -90,7 +95,7 @@ impl MountLineage {
     pub(crate) fn request_lineage(self: &Arc<Self>) -> Option<Arc<MountLineage>> {
         match &self.kind {
             Kind::Request => Some(Arc::clone(self)),
-            Kind::Announcing { outer } => outer.clone(),
+            Kind::Announcing { outer, .. } => outer.clone(),
         }
     }
 
@@ -178,6 +183,23 @@ impl super::RuntimeKernel {
     /// host wait (EXEC-CONC-9a); a turn parks with [`MountLineage::when`].
     pub fn await_lineage(&self, lineage: &Arc<MountLineage>, until: Until) -> Result<(), super::KernelError> {
         super::scheduler::host_wait::wait_for_lineage(&self.owners, lineage, until)
+    }
+}
+
+/// A mount's announce: over when this drops, however it ends (EXEC-SEED-2).
+pub(crate) struct AnnounceWindow(Arc<MountLineage>);
+
+impl AnnounceWindow {
+    pub(crate) fn of(lineage: &Arc<MountLineage>) -> Self {
+        Self(Arc::clone(lineage))
+    }
+}
+
+impl Drop for AnnounceWindow {
+    fn drop(&mut self) {
+        if let Kind::Announcing { over, .. } = &self.0.kind {
+            over.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 

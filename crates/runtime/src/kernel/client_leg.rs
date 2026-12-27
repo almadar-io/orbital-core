@@ -627,11 +627,15 @@ impl RuntimeKernel {
                 let Some(first) = deliveries.front().map(|d| d.trait_name.clone()) else {
                     return done(Ok(None));
                 };
-                let announcing = super::dispatch_scope::Announcing::enter(&turn.kernel().records, turn.session_key());
+                let lineage = Arc::new(super::mount_barrier::MountLineage::announcing(turn.thread_lineage()));
+                let window = super::mount_barrier::AnnounceWindow::of(&lineage);
                 let op = turn.thread_op();
-                let reply = post_step(turn, None, DispatchStart::new(DispatchName::Announce { route: route.clone() }, move |turn| turn.start_dispatch_announce(deliveries, None)));
+                let reply = post_step(turn, None, DispatchStart::new(DispatchName::Announce { route: route.clone() }, move |turn| {
+                    let _mount = turn.in_lineage(Some(lineage));
+                    turn.start_dispatch_announce(deliveries, None)
+                }));
                 reply.when_ready(move |ran| {
-                    drop(announcing);
+                    drop(window);
                     match ran {
                         Err(error) => done(Err(RuntimeKernel::kernel_error(error))),
                         Ok(outcomes) => match kernel.upgrade() {

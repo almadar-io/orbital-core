@@ -530,3 +530,103 @@ fn control_a_boot_deadline_rearmed_by_a_step_no_viewer_asked_for_fires_as_no_one
     fire_pinger(&kernel);
     assert_eq!(desk_in(&kernel, "ana").as_deref(), Some("waiting"), "ana's page hears nothing from a tick no one armed for her");
 }
+
+fn refusing_after_arm_kernel(clock: Arc<AtomicU64>) -> Arc<RuntimeKernel> {
+    let now = Arc::clone(&clock);
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" },
+                { "name": "dueAt", "type": "string" }
+            ] },
+            "traits": [
+                { "name": "Timer", "linkedEntity": "Item",
+                  "emits": [{ "event": "KICK", "scope": "external", "payloadSchema": [{ "name": "who", "type": "string" }] }],
+                  "stateMachine": {
+                      "states": [{ "name": "idle", "isInitial": true }, { "name": "armed" }],
+                      "transitions": [{ "from": "idle", "to": "armed", "event": "ARM", "effects": [
+                          ["set", "@entity.dueAt", ["time/add", "@now", 500, "ms"]],
+                          ["emit", "KICK", { "who": "@payload.who" }]] }]
+                  },
+                  "ticks": [{ "name": "fire", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"], "effects": [["log", "tick"]] }] },
+                { "name": "PerWho", "linkedEntity": "Item",
+                  "listens": [{ "event": "KICK", "triggers": "GOT", "source": { "kind": "trait", "trait": "Timer" }, "key": "@payload.who" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "GOT" }] } }
+            ]
+        }]
+    }))
+    .unwrap();
+    crate::support::TestKernel::server()
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .register(schema)
+}
+
+#[test]
+fn a_committed_step_is_armed_by_its_own_process_even_when_a_later_unit_is_refused() {
+    let kernel = refusing_after_arm_kernel(Arc::new(AtomicU64::new(1_800_000_000_000)));
+    let refused = crate::support::door::run(&kernel.program_turn(), "Timer", None, "ARM", from_json_value(&json!({ "who": "" })).unwrap());
+    assert!(refused.is_err(), "control: the empty key refuses the dispatch: {refused:?}");
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0));
+}
+
+#[test]
+fn control_the_same_step_with_a_good_key_is_armed_at_the_same_instant() {
+    let kernel = refusing_after_arm_kernel(Arc::new(AtomicU64::new(1_800_000_000_000)));
+    crate::support::door::run(&kernel.program_turn(), "Timer", None, "ARM", from_json_value(&json!({ "who": "ana" })).unwrap()).unwrap();
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0));
+}
+
+
+// The delivery step site: Timer is stepped by a listen, not as the dispatch's seed. Red without EDITS.
+fn refusing_after_delivered_arm_kernel() -> Arc<RuntimeKernel> {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" },
+                { "name": "dueAt", "type": "string" }
+            ] },
+            "traits": [
+                { "name": "Starter", "linkedEntity": "Item",
+                  "emits": [{ "event": "ARMIT", "scope": "external", "payloadSchema": [{ "name": "who", "type": "string" }] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "ARMIT", { "who": "@payload.who" }]] }] } },
+                { "name": "Timer", "linkedEntity": "Item",
+                  "listens": [{ "event": "ARMIT", "triggers": "ARM", "source": { "kind": "trait", "trait": "Starter" } }],
+                  "emits": [{ "event": "KICK", "scope": "external", "payloadSchema": [{ "name": "who", "type": "string" }] }],
+                  "stateMachine": {
+                      "states": [{ "name": "idle", "isInitial": true }, { "name": "armed" }],
+                      "transitions": [{ "from": "idle", "to": "armed", "event": "ARM", "effects": [
+                          ["set", "@entity.dueAt", ["time/add", "@now", 500, "ms"]],
+                          ["emit", "KICK", { "who": "@payload.who" }]] }]
+                  },
+                  "ticks": [{ "name": "fire", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"], "effects": [["log", "tick"]] }] },
+                { "name": "PerWho", "linkedEntity": "Item",
+                  "listens": [{ "event": "KICK", "triggers": "GOT", "source": { "kind": "trait", "trait": "Timer" }, "key": "@payload.who" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "GOT" }] } }
+            ]
+        }]
+    }))
+    .unwrap();
+    crate::support::TestKernel::server()
+        .config(KernelConfig { clock: Some(Arc::new(|| 1_800_000_000_000.0)), ..KernelConfig::default() })
+        .register(schema)
+}
+
+#[test]
+fn a_delivered_step_is_armed_even_when_a_later_unit_is_refused() {
+    let kernel = refusing_after_delivered_arm_kernel();
+    let refused = crate::support::door::run(&kernel.program_turn(), "Starter", None, "GO", from_json_value(&json!({ "who": "" })).unwrap());
+    assert!(refused.is_err(), "control: the empty key refuses the dispatch: {refused:?}");
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0));
+}
+
+#[test]
+fn control_the_same_delivered_step_with_a_good_key_is_armed() {
+    let kernel = refusing_after_delivered_arm_kernel();
+    crate::support::door::run(&kernel.program_turn(), "Starter", None, "GO", from_json_value(&json!({ "who": "ana" })).unwrap()).unwrap();
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0));
+}

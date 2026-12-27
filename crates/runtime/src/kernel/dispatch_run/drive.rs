@@ -643,6 +643,11 @@ impl crate::kernel::Turn<'_> {
                     requests,
                 });
             }
+            // A called unit's run passes here before it replies. A host-less step notes nothing: its deadlines are read
+            // where its answer is built, and only when it is kept.
+            if result.is_ok() {
+                self.rearm_deadlines();
+            }
             match result {
                 // A scheduler turn that spent its budget ends at this unit boundary; the dispatch goes on as its owner's
                 // next turn, its worklist and memory in the continuation (P5-1b).
@@ -658,10 +663,6 @@ impl crate::kernel::Turn<'_> {
                 }
                 Ok(Flow::Done) => {
                     self.observe_dispatch(&c.run, None);
-                    // A host-less step's deadlines are read where its answer is built, and only when it is kept.
-                    if c.run.contained.is_none() {
-                        self.rearm_deadlines(&c.run.outcomes);
-                    }
                     self.kernel().offer_store_replies(&c.run.outcomes);
                     return Ok(Progress::Done(std::mem::take(&mut c.run.outcomes)));
                 }
