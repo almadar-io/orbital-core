@@ -283,8 +283,8 @@ pub trait GuestHost: Send + Sync {
     /// in the guest kernel ([`Self::due`]); the kernel adds what they moved while this viewer watched.
     fn tick_pass(&self) -> Result<DispatchOutcomes, String>;
     /// The guest kernel's own clock found `due` (trait, tick) ticks due: each goes to the guest kernel's mailbox as a
-    /// message of its own (P-058 L4), and what it moves goes to the guest's outbox while a viewer watches. A host
-    /// overrides this only to hold ticks a `.lolo` kernel runs instead.
+    /// message of its own (P-058 L4), and what it moves goes to the guest's own streams, or to its outbox when its opener
+    /// paints it. A host overrides this only to hold ticks a `.lolo` kernel runs instead.
     fn due(&self, due: DueTicks) {
         let kernel = self.kernel();
         for TickRef { trait_name, tick } in due {
