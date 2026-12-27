@@ -1407,3 +1407,43 @@ fn what_the_leaders_read_waits_on_is_refused_at_a_holder_of_its_follower() {
 fn control_work_the_leaders_read_does_not_wait_on_stays_queued_at_a_holder_of_its_follower() {
     assert!(!work_upstream_of_the_leader_is_refused_at_a_holder_of_its_follower("unrelated"));
 }
+
+/// What a turn of `process`, serving `serves`, is told when it reaches the frame `store-own`, whose instance a called
+/// unit holds while it waits on store call `f`.
+fn reach_of_a_held_frame(process: ProcessId, serves: Option<&'static str>) -> String {
+    bounded(move || {
+        let kernel = keyed_rows();
+        let pool = Arc::clone(kernel.owner_pool());
+        kernel.open_store_call_for_test("store-own");
+        hold_mailbox(&pool, &frame("store-own"));
+        let trait_name = pool.row_owner("Line").to_string();
+        pool.procs.with(&frame("store-own"), |proc| {
+            proc.instances.push(HeldInstance { trait_name, row: "store-own".to_string(), waits_on: Some(crate::kernel::store_park::StoreCall::new("f", None)) });
+        });
+        let turn = kernel.mailbox_turn(mailbox(&pool, process, serves, None));
+        match turn.unit_owner("Line", Some("store-own")) {
+            Ok(UnitOwner::Call(_, to)) if to == frame("store-own") => "called".to_string(),
+            Ok(UnitOwner::Here) => "here".to_string(),
+            Ok(_) => "other".to_string(),
+            Err(error) => error.to_string(),
+        }
+    })
+}
+
+// Red without the edit: the shortcut answered Here.
+#[test]
+fn a_call_back_into_a_frame_from_its_own_chain_is_refused() {
+    let told = reach_of_a_held_frame(viewer(), Some("f"));
+    assert!(told.contains("a unit parked on store ask f"), "not refused: {told:?}");
+}
+
+// Red without the edit: another process calls the frame instead of stepping it.
+#[test]
+fn control_another_process_calls_a_store_calls_frame() {
+    assert_eq!(reach_of_a_held_frame(viewer(), None), "called");
+}
+
+#[test]
+fn control_a_store_calls_frame_steps_its_own_row_in_place() {
+    assert_eq!(reach_of_a_held_frame(frame("store-own"), None), "here");
+}

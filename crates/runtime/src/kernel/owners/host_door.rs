@@ -151,6 +151,13 @@ impl RuntimeKernel {
         self.post_host_message(process, false, MessageKind::HostRun, work);
     }
 
+    /// Post `work`, the end of what a dropped dispatch left in `process`'s record, from whatever thread dropped it: ahead
+    /// of its mail, unrecorded.
+    pub(crate) fn post_resume(&self, process: ProcessId, work: HostWork) {
+        let _door = self.host_drain();
+        self.post_host_message(process, true, MessageKind::Resume, work);
+    }
+
     fn post_host_message(&self, process: ProcessId, resume: bool, kind: MessageKind, work: HostWork) {
         let pool = self.owner_pool();
         let session = match &process {
@@ -293,8 +300,11 @@ impl crate::kernel::Turn<'_> {
                 None => return Ok(None),
             },
         };
+        if self.mailbox().is_none() {
+            super::scheduler::drain_if_outside_turn(pool, || !pool.procs.with(&process, |proc| proc.dropped_run_waits()).unwrap_or(false));
+        }
         let busy = pool.procs.with_or_new(&process, |proc| {
-            if proc.held > 0 {
+            if proc.held > 0 || proc.dropped_run_waits() {
                 return Some((proc.answering.clone(), proc.queue.len()));
             }
             proc.hold_up();

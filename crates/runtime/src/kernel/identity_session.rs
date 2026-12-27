@@ -358,30 +358,50 @@ pub(crate) struct AskHold {
     held: AskIdentities,
     /// Each ask's call, by its host key.
     asks: Vec<(String, Arc<CallSlot<()>>)>,
-    /// Each ask's host key with its trait's row owner: the keyed row process that may hold it.
-    row_owners: Vec<(String, String)>,
-    /// The deferred asks table, until the dispatch resumes: dropped unresumed, its keyed asks end there too.
-    deferred: Option<Arc<super::dispatch_scope::ProcessRecords>>,
+    /// Each ask's host key with the process that holds its deferred ask, looked up when held.
+    holders: Vec<(String, super::process::ProcessId)>,
+    /// The kernel, until the dispatch resumes: dropped unresumed, each holder is sent the end of its asks.
+    kernel: Option<std::sync::Weak<RuntimeKernel>>,
     calls: AskCalls,
 }
 
 impl AskHold {
     /// The dispatch resumed: its keyed asks go on, their identities let go.
     pub(crate) fn resumed(mut self) {
-        self.deferred = None;
+        self.kernel = None;
+    }
+}
+
+/// The identity one ask is held for, let go with this.
+struct HeldIdentity {
+    held: AskIdentities,
+    key: String,
+}
+
+impl Drop for HeldIdentity {
+    fn drop(&mut self) {
+        self.held.write().remove(&self.key);
     }
 }
 
 impl Drop for AskHold {
     fn drop(&mut self) {
-        let mut held = self.held.write();
-        for (key, _) in &self.asks {
-            held.remove(key);
-        }
-        drop(held);
-        if let Some(deferred) = self.deferred.take() {
-            let ended = super::keyed_rows::end_asks_of_host_keys(&deferred, &self.row_owners);
-            self.calls.close(std::mem::take(&mut self.asks).into_iter().filter(|(key, _)| ended.contains(key)).collect());
+        let mut identities: Vec<HeldIdentity> = self.asks.iter().map(|(key, _)| HeldIdentity { held: Arc::clone(&self.held), key: key.clone() }).collect();
+        let Some(kernel) = self.kernel.take().and_then(|kernel| kernel.upgrade()) else { return };
+        let mut asks = std::mem::take(&mut self.asks);
+        for (host_key, holder) in std::mem::take(&mut self.holders) {
+            let Some(at) = asks.iter().position(|(key, _)| *key == host_key) else { continue };
+            let (ask, identity, calls, target) = (asks.swap_remove(at), identities.swap_remove(at), Arc::clone(&self.calls), holder.clone());
+            kernel.post_resume(holder, Box::new(move |turn| {
+                // A late answer runs as the one who asked until the ask has ended.
+                let _identity = identity;
+                let Some(([_, trait_name, row], key)) = crate::resumable::host_call_parts(&ask.0) else { return };
+                // A host key names the singleton frame as the empty row; the table keeps it under its reserved key.
+                let row = if row.is_empty() { crate::process_result::RUNTIME_SINGLETON } else { row };
+                if turn.kernel().records.end_deferred_ask(target.borrowed(), trait_name, row, key).is_some_and(|(removed, _)| removed) {
+                    calls.close(vec![ask]);
+                }
+            }));
         }
     }
 }
@@ -615,9 +635,17 @@ impl crate::kernel::Turn<'_> {
             held.insert(key.clone(), Arc::clone(&asked));
         }
         drop(held);
-        let row_owners = keys.iter().filter_map(|key| crate::resumable::host_call_parts(key).map(|([_, trait_name, _], _)| (key.clone(), self.kernel().row_owner(trait_name).to_string()))).collect();
+        let holders = keys
+            .iter()
+            .filter_map(|host_key| {
+                let ([_, trait_name, row], _) = crate::resumable::host_call_parts(host_key)?;
+                let row = if row.is_empty() { crate::process_result::RUNTIME_SINGLETON } else { row };
+                let holder = self.kernel().with_instance_record(trait_name, row, context.session(), |process| process.owned()).flatten()?;
+                Some((host_key.clone(), holder))
+            })
+            .collect();
         let asks = keys.into_iter().map(|key| { let slot = Arc::new(CallSlot::new(format!("deferred ask {key}"), None)); (key, slot) }).collect();
-        Some(AskHold { held: Arc::clone(&self.kernel().session_lives.ask_identities), asks, row_owners, deferred: Some(Arc::clone(&self.kernel().records)), calls: Arc::clone(&self.kernel().session_lives.ask_calls) })
+        Some(AskHold { held: Arc::clone(&self.kernel().session_lives.ask_identities), asks, holders, kernel: self.kernel().self_ref.read().clone(), calls: Arc::clone(&self.kernel().session_lives.ask_calls) })
     }
 
     /// The context the keyed ask `key` was made in (EXEC-FIELD-3): the step this thread runs, else the parked dispatch

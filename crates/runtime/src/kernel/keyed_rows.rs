@@ -6,23 +6,6 @@ use crate::step_replay::PendingAsk;
 use orbital_core_base::envelope::DELIVERY_REJECTED;
 use std::collections::BTreeMap;
 
-/// End the deferred asks `host_keys` name, each in the process that holds the trait and row its key carries: the asks of a
-/// dispatch dropped while parked, which no completion answers. Each host key comes with its trait's row owner, read when the
-/// ask was held. The host keys whose ask ended are returned.
-pub(super) fn end_asks_of_host_keys(records: &dispatch_scope::ProcessRecords, host_keys: &[(String, String)]) -> Vec<String> {
-    let mut ended = Vec::new();
-    for (host_key, row_owner) in host_keys {
-        let Some(([session, trait_name, row], key)) = crate::resumable::host_call_parts(host_key) else { continue };
-        // A host key names the singleton frame as the empty row; the table keeps it under its reserved key.
-        let row = if row.is_empty() { RUNTIME_SINGLETON } else { row };
-        let Ok(owner) = SessionKey::from_record(session) else { continue };
-        if records.end_ask_of_host_key(&owner, trait_name, row, row_owner, key) {
-            ended.push(host_key.clone());
-        }
-    }
-    ended
-}
-
 /// A keyed ask the row's step deferred and the host has not completed yet: the routes that end it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct DeferredAsk {
@@ -569,8 +552,8 @@ impl crate::kernel::Turn<'_> {
         Ok(())
     }
 
-    /// Drop the instance of `trait_name` a store call holds under `key`: its state, its frames and its entity row, all
-    /// in the program session the driver ran in.
+    /// Drop the instance of `trait_name` a store call holds under `key`: its state and frames in the call's record, and
+    /// its entity row.
     fn drop_frame_instance(&self, key: &str, trait_name: &str) -> Result<(), Fault> {
         let entity_type = self.kernel().entity_type_of(trait_name);
         let held = self.kernel().entity_row_still_held(trait_name, &entity_type, key, Some(ProcessRef::StoreCall(key)));
@@ -586,7 +569,7 @@ impl crate::kernel::Turn<'_> {
             return Err(Fault::Suspended);
         }
         self.kernel().records.remove_state(ProcessRef::StoreCall(key), trait_name, key);
-        self.kernel().forget_row_frames(ProcessRef::Program, trait_name, &entity_type, key);
+        self.kernel().forget_row_frames(ProcessRef::StoreCall(key), trait_name, &entity_type, key);
         #[cfg(feature = "wire-drivers")]
         self.kernel().tls.end_holders(&super::tls_sockets::HolderEnd::Row { session: None, trait_name, row: key }, false);
         deleted.map_err(KernelError::Internal)?;
@@ -668,9 +651,14 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    /// The keyed rows the current session dropped since its client was last told, as frames to remove (EXEC-DIST-7).
+    /// The keyed rows the session being sealed dropped since its client was last told, as frames to remove
+    /// (EXEC-DIST-7). Only that session's own process takes them; a turn of no message is its session's.
     pub(super) fn take_removed_rows(&self) -> Vec<String> {
-        self.session_key().map(|session| self.kernel().records.take_removed_rows(&session)).unwrap_or_default()
+        let Some(session) = self.session_key() else { return Vec::new() };
+        if self.mailbox().is_some_and(|mailbox| mailbox.process.session().as_ref() != Some(&session)) {
+            return Vec::new();
+        }
+        self.kernel().records.take_removed_rows(&session)
     }
 
     /// Record a keyed ask the step in flight deferred, to be ended by an event of `routes` carrying its `key`.
@@ -722,7 +710,46 @@ impl crate::kernel::Turn<'_> {
             return Ok(());
         }
         self.admit_entry()?;
-        self.end_asks_of_row_key(trait_name, row, super::resumable::program_call_key(key));
+        let key = super::resumable::program_call_key(key);
+        let Some(process) = self.row_process(trait_name, row) else { return Ok(()) };
+        // An ended session's asks go with its end, and a message to it is dropped unrun.
+        let session = process.viewer_id().map(str::to_string);
+        let ended = |kernel: &RuntimeKernel| session.as_deref().is_some_and(|session| kernel.session_ended(session));
+        if ended(self.kernel()) {
+            return Ok(());
+        }
+        if self.own_mailbox().is_some() && self.running_process() == process {
+            return self.end_keyed_ask_here(trait_name, row, key);
+        }
+        let done = Arc::new(super::call::CallSlot::new("the end of a keyed ask".to_string(), None));
+        let told = super::call::Callee::new(Arc::clone(&done), "the end of a keyed ask was dropped unrun", "the end of a keyed ask crashed");
+        let (trait_name, row, key) = (trait_name.to_string(), row.to_string(), key.to_string());
+        let waits = self.may_wait_for_a_turn();
+        let unheard = Arc::new(std::sync::atomic::AtomicBool::new(!waits));
+        let nobody_hears = Arc::clone(&unheard);
+        self.kernel().post_process_run(process, Box::new(move |turn| {
+            let ended = turn.end_keyed_ask_here(&trait_name, &row, &key);
+            if let (Err(error), true) = (&ended, nobody_hears.load(std::sync::atomic::Ordering::SeqCst)) {
+                tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name, row, key, error = %error, "the end of a keyed ask failed");
+            }
+            told.answer(Ok(ended));
+        }));
+        if !waits {
+            return Ok(());
+        }
+        match super::scheduler::host_wait::run_sent(self.kernel().owner_pool(), &done)? {
+            None => {
+                unheard.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            Some(Ok(ended)) => ended,
+            Some(Err(down)) => if ended(self.kernel()) { Ok(()) } else { Err(down.into()) },
+        }
+    }
+
+    /// [`Self::end_keyed_ask`] in the turn of the process that holds the ask.
+    fn end_keyed_ask_here(&self, trait_name: &str, row: &str, key: &str) -> Result<(), KernelError> {
+        self.end_asks_of_row_key(trait_name, row, key);
         self.drop_settled_rows(&[], &VecDeque::new(), RUNTIME_SINGLETON)
             .map_err(|fault| match fault {
                 Fault::Kernel(error) => error,
@@ -882,6 +909,68 @@ mod session_end_tests {
 
     fn defer_in(kernel: &RuntimeKernel, session: &str, key: &str) {
         defer_in_thread_session(&kernel.host_turn(Some(session)), key);
+    }
+
+    #[test]
+    fn the_end_of_a_keyed_ask_from_another_processes_turn_is_sent_to_its_holder() {
+        let kernel = kernel();
+        defer_in(&kernel, "ana", "k1");
+        let program = kernel.message_turn(ProcessId::Program);
+        let turn = program.carrying(kernel.host_turn(Some("ana")));
+        turn.end_keyed_ask("Fetch", "row-1", "k1").expect("the end is sent");
+        assert!(!kernel.pending_asks().is_empty(), "the program's turn wrote ana's record");
+        kernel.settle_host_work();
+        assert!(kernel.pending_asks().is_empty(), "ana's turn did not end the ask");
+    }
+
+    #[test]
+    fn control_a_hosts_end_of_a_keyed_ask_has_run_when_it_returns() {
+        let kernel = kernel();
+        defer_in(&kernel, "ana", "k1");
+        kernel.host_turn(Some("ana")).end_keyed_ask("Fetch", "row-1", "k1").expect("ended");
+        assert!(kernel.pending_asks().is_empty());
+    }
+
+    fn turn_of(kernel: &RuntimeKernel, process: ProcessId) -> crate::kernel::Turn<'_> {
+        kernel.message_turn(process).carrying(kernel.host_turn(Some("ana")))
+    }
+
+    #[test]
+    fn a_rows_step_takes_no_removed_row_from_the_viewer_it_works_for() {
+        let kernel = kernel();
+        let ana = SessionKey::viewer("ana").unwrap();
+        kernel.records.push_removed_row(&ana, "Keyed\u{1e}r1".to_string());
+        let taken = turn_of(&kernel, ProcessId::row("Keyed", "r2")).take_removed_rows();
+        assert!(taken.is_empty(), "the row's step took the viewer's removed rows");
+        assert_eq!(kernel.records.read(&ana, |record| record.removed_rows.len()).unwrap_or(0), 1, "the viewer's record was emptied");
+    }
+
+    #[test]
+    fn control_the_viewers_own_step_takes_its_removed_rows() {
+        let kernel = kernel();
+        let ana = SessionKey::viewer("ana").unwrap();
+        kernel.records.push_removed_row(&ana, "Keyed\u{1e}r1".to_string());
+        let taken = turn_of(&kernel, ProcessId::viewer("ana")).take_removed_rows();
+        assert_eq!(taken, vec!["Keyed\u{1e}r1".to_string()]);
+    }
+
+    #[test]
+    fn the_programs_turn_for_a_viewer_takes_neither_list() {
+        let kernel = kernel();
+        let ana = SessionKey::viewer("ana").unwrap();
+        kernel.records.push_removed_row(&ana, "Keyed\u{1e}r1".to_string());
+        kernel.records.push_removed_row(&SessionKey::Program, "Keyed\u{1e}r2".to_string());
+        assert!(turn_of(&kernel, ProcessId::Program).take_removed_rows().is_empty(), "the program's turn took a list into ana's seal");
+        assert_eq!(kernel.records.read(&ana, |record| record.removed_rows.len()).unwrap_or(0), 1);
+        assert_eq!(kernel.records.read(&SessionKey::Program, |record| record.removed_rows.len()).unwrap_or(0), 1);
+    }
+
+    #[test]
+    fn control_the_programs_own_turn_takes_its_removed_rows() {
+        let kernel = kernel();
+        kernel.records.push_removed_row(&SessionKey::Program, "Keyed\u{1e}r2".to_string());
+        let taken = kernel.message_turn(ProcessId::Program).take_removed_rows();
+        assert_eq!(taken, vec!["Keyed\u{1e}r2".to_string()]);
     }
 
     #[test]
@@ -1167,6 +1256,28 @@ mod session_end_tests {
     fn instance_in(kernel: &RuntimeKernel, process: &ProcessId, trait_name: &str, key: &str) {
         let trait_def = kernel.program().trait_definitions[trait_name].clone();
         kernel.records.create_instance_in(process, &trait_def, key);
+    }
+
+    #[test]
+    fn a_store_calls_frames_and_composed_payload_are_kept_in_its_own_record() {
+        let kernel = frame_kernel();
+        kernel.open_store_call("store-1", "Driver");
+        let ana = kernel.host_turn(Some("ana"));
+        ana.with_frames_mut("Driver", "store-1", |frames| frames.insert_at("Driver", "store-1", crate::shared_entity::SharedEntity::empty_object()));
+        ana.set_composed("Driver", "store-1", Some(Default::default()));
+        let held = |process: ProcessRef<'_>| kernel.records.read_at(process, |record| (record.frames.get_at("Driver", "store-1").is_some(), record.composed.contains_key("Driver"))).unwrap_or((false, false));
+        let session = SessionKey::viewer("ana").unwrap();
+        assert_eq!(held(ProcessRef::StoreCall("store-1")), (true, true));
+        assert_eq!(held(ProcessRef::of(&session)), (false, false), "the viewer's record was written");
+    }
+
+    #[test]
+    fn control_a_row_that_is_no_store_call_keeps_its_frames_in_the_viewers_session() {
+        let kernel = frame_kernel();
+        let ana = kernel.host_turn(Some("ana"));
+        ana.with_frames_mut("Driver", "other", |frames| frames.insert_at("Driver", "other", crate::shared_entity::SharedEntity::empty_object()));
+        let session = SessionKey::viewer("ana").unwrap();
+        assert!(kernel.records.read_at(ProcessRef::of(&session), |record| record.frames.get_at("Driver", "other").is_some()).unwrap_or(false));
     }
 
     #[test]

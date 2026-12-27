@@ -150,6 +150,13 @@ impl SessionCallTurn {
 
 impl Drop for SessionCallTurn {
     fn drop(&mut self) {
+        // A host's raw run lets its process go as a host call does: what waited behind it runs here when no hook hears of it.
+        let raw = self.holder.as_ref().is_some_and(|(_, held)| held.is_some());
+        let runner = if raw { self.pool.runner() } else { None };
+        let queue = runner.as_ref().and_then(|runner| runner.here_queue());
+        if let Some(queue) = queue {
+            queue.enter();
+        }
         let released = {
             let released = self.pool.procs.with(&self.process, |proc| {
                 if let Some((trait_name, row)) = self.instance.take() {
@@ -166,12 +173,9 @@ impl Drop for SessionCallTurn {
             released.unwrap_or_default()
         };
         self.pool.wake_after_turn(&self.process, released);
-        if let Some((_, Some(held))) = self.holder.take() {
-            if let Some(runner) = self.pool.runner() {
-                if let Some(queue) = runner.here_queue() {
-                    queue.released(held);
-                }
-            }
+        if let (Some(queue), Some((_, Some(held)))) = (queue, self.holder.take()) {
+            queue.released(held);
+            queue.end_call();
         }
     }
 }

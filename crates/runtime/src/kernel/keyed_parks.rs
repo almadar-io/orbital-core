@@ -112,9 +112,8 @@ impl RuntimeKernel {
     /// to; else the owner of the site's instance ([`Self::owner_of_instance`]), held by the context's session; an ask with
     /// no site falls to who asked. The one rule both the booking of a deferred ask and the delivery of its completion read.
     pub(crate) fn completion_receiver_for(&self, site: Option<&CallSite>, store_call: Option<&str>, context: &super::viewer_dispatch::RunContext) -> ProcessId {
-        let frame = store_call.map(str::to_string).or_else(|| site.filter(|site| self.is_store_call_row(&site.entity_id)).map(|site| site.entity_id.clone()));
-        if let Some(frame) = frame {
-            return ProcessId::store_call(&frame);
+        if let Some(frame) = store_call {
+            return ProcessId::store_call(frame);
         }
         match site {
             Some(site) => self.owner_of_instance(&site.trait_name, &site.entity_id, context.session()),

@@ -65,10 +65,11 @@ pub(super) struct Composed {
     pub(super) rows: Option<Arc<[super::row_gate::RowSite]>>,
 }
 
-/// The record that holds what is kept of one instance: a session's, or the scheduled row's own.
+/// The record that holds what is kept of one instance: a session's, the scheduled row's own, or a store call's frame.
 pub(super) enum Holder {
     Session(SessionKey),
     Row(Arc<str>),
+    StoreCall,
 }
 
 impl Holder {
@@ -76,6 +77,7 @@ impl Holder {
         match self {
             Holder::Session(session) => ProcessRef::of(session),
             Holder::Row(owner) => ProcessRef::Row(owner, row),
+            Holder::StoreCall => ProcessRef::StoreCall(row),
         }
     }
 
@@ -84,6 +86,7 @@ impl Holder {
         match self {
             Holder::Session(session) => ProcessId::from(session),
             Holder::Row(owner) => ProcessId::Row(Arc::clone(owner), Arc::from(row)),
+            Holder::StoreCall => ProcessId::store_call(row),
         }
     }
 }
@@ -100,9 +103,7 @@ impl crate::kernel::Turn<'_> {
                     .any(|name| record.composed.get(name).is_some_and(|composed| self.kernel().any_judged(&composed.rows)))
         };
         let records = &self.kernel().records;
-        let of_the_row = row.filter(|row| self.kernel().a_scheduled_row(trait_name, row)).is_some_and(|row| {
-            records.read_at(ProcessRef::Row(&self.kernel().row_owner(trait_name), row), &judged).unwrap_or(false)
-        });
+        let of_the_row = row.and_then(|row| self.composed_holder(trait_name, row).and_then(|holder| records.read_at(holder.at(row), &judged))).unwrap_or(false);
         of_the_row || self.session_key().is_some_and(|key| records.read(&key, &judged).unwrap_or(false))
     }
 
@@ -111,22 +112,28 @@ impl crate::kernel::Turn<'_> {
         table_key(self.thread_session().as_deref())
     }
 
-    /// The record holding the frames and carried row of `trait_name`'s instance `row`: a scheduled row's own, the
-    /// program's for a program-owned instance, else this thread's session's.
+    /// The record holding the frames and carried row of `trait_name`'s instance `row`: the one that holds its state
+    /// ([`Self::with_row_process`]).
     pub(super) fn instance_holder(&self, trait_name: &str, row: &str) -> Option<Holder> {
-        if self.kernel().a_programs_instance(trait_name, row) {
-            return Some(Holder::Session(SessionKey::Program));
-        }
-        self.composed_holder(trait_name, row)
+        self.with_row_process(trait_name, row, |process| match process {
+            ProcessRef::Program => Some(Holder::Session(SessionKey::Program)),
+            ProcessRef::Session(viewer) => table_key(Some(viewer)).map(Holder::Session),
+            ProcessRef::Row(..) if self.kernel().a_scheduled_row(trait_name, row) => Some(Holder::Row(self.kernel().row_owner(trait_name))),
+            // An unplaced keyed row's frames stay where the writers that name no instance put them (the client fold).
+            ProcessRef::Row(..) => self.session_key().map(Holder::Session),
+            ProcessRef::StoreCall(_) => Some(Holder::StoreCall),
+            ProcessRef::Driver(_) => None,
+        })
+        .flatten()
     }
 
-    /// Where the composed payload of `trait_name`'s instance `row` is: a scheduled row's own record, else its composer's
-    /// session's.
+    /// Where the composed payload of `trait_name`'s instance `row` is: the instance's own record when that is a scheduled
+    /// row's or a store call's, else its composer's session's.
     fn composed_holder(&self, trait_name: &str, row: &str) -> Option<Holder> {
-        if self.kernel().a_scheduled_row(trait_name, row) {
-            return Some(Holder::Row(self.kernel().row_owner(trait_name)));
+        match self.instance_holder(trait_name, row)? {
+            Holder::Session(_) => self.session_key().map(Holder::Session),
+            own => Some(own),
         }
-        self.session_key().map(Holder::Session)
     }
 
     /// The payload `trait_name`'s instance `row` was last composed with.
@@ -726,9 +733,9 @@ impl ProcessRecords {
         self.write_existing(process, |record| record.mem_spare.clear());
     }
 
-    /// Keeps `spare` as the spare ids of `session`.
-    pub(super) fn set_mem_spare(&self, session: &SessionKey, spare: std::collections::VecDeque<i64>) {
-        self.write(session, |record| record.mem_spare = spare);
+    /// Keeps `spare` as the spare ids of `process`.
+    pub(super) fn set_mem_spare(&self, process: &ProcessId, spare: std::collections::VecDeque<i64>) {
+        self.write_key(process, |record| record.mem_spare = spare);
     }
 
     /// Notes `now` as what the repaint of `trait_name`'s `entity_id` last saw in `session`; whether it differs from before.
@@ -1419,12 +1426,6 @@ impl ProcessRecords {
         if ended.is_some_and(|(idle, _)| idle) && matches!(process, ProcessRef::Row(..)) {
             self.remove_if(process, |record| self.idle(&process, record));
         }
-    }
-
-    /// Ends the deferred ask a host key names, in whichever process holds it: the session the key carries, the store
-    /// frame at `row`, or `row_owner`'s keyed row. Answers whether one ended.
-    pub(super) fn end_ask_of_host_key(&self, session: &SessionKey, trait_name: &str, row: &str, row_owner: &str, key: &str) -> bool {
-        [ProcessRef::of(session), ProcessRef::StoreCall(row), ProcessRef::Row(row_owner, row)].into_iter().any(|process| self.end_deferred_ask(process, trait_name, row, key).is_some_and(|(removed, _)| removed))
     }
 }
 
@@ -2190,6 +2191,14 @@ mod session_end_tests {
             "entity": { "name": "Row", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": traits, "pages": pages }] }))
         .unwrap()
+    }
+
+// Regression guard: passes on today's main; red if instance_holder follows the state record for an unplaced row.
+    #[test]
+    fn an_unplaced_keyed_rows_frames_are_where_the_client_fold_paints_them() {
+        let kernel = keyed_rows(false);
+        kernel.program_turn().with_frames_mut("SessionRow", "r1", |frames| frames.insert_at("SessionRow", "r1", SharedEntity::empty_object()));
+        assert!(kernel.records.read(&SessionKey::Program, |record| record.frames.get_at("SessionRow", "r1").is_some()).unwrap_or(false));
     }
 
     /// EXEC-CONC-10, G-CROSS-1178: a later step of a keyed row the trait already holds reads the row, then waits on its

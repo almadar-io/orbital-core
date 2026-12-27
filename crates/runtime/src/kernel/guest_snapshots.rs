@@ -13,11 +13,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-/// What one process's record held: its trait instances and, for the program and a viewer, its frames.
+/// What one process's record held: its trait instances and its frames.
 pub(super) struct RecordCopy {
     key: ProcessId,
     states: Vec<TraitState>,
-    frames: Option<Vec<(FrameSlot, SharedEntity)>>,
+    frames: Vec<(FrameSlot, SharedEntity)>,
 }
 
 pub(crate) struct Sealed {
@@ -33,7 +33,7 @@ impl Sealed {
             for state in &record.states {
                 held.serialized(state)?;
             }
-            for ((trait_name, row), frame) in record.frames.iter().flatten() {
+            for ((trait_name, row), frame) in &record.frames {
                 held.raw((trait_name.capacity() + row.capacity()) as u64);
                 held.entity(frame);
             }
@@ -82,7 +82,7 @@ impl RuntimeKernel {
             let held = kernel.records.read_at(key.borrowed(), |record| RecordCopy {
                 key: key.clone(),
                 states: record.states.instances().cloned().collect(),
-                frames: (!key.is_store_call()).then(|| record.frames.iter().map(|(slot, frame)| (slot.clone(), frame.clone())).collect()),
+                frames: record.frames.iter().map(|(slot, frame)| (slot.clone(), frame.clone())).collect(),
             });
             if let Some(held) = held {
                 copied.lock().push(held);
@@ -130,19 +130,9 @@ impl RuntimeKernel {
 
     fn restore_record(&self, key: &ProcessId, copy: Option<&RecordCopy>) {
         self.records.restore_instances(key, copy.map_or(&[], |copy| copy.states.as_slice()));
-        if key.is_store_call() {
-            return;
-        }
-        let frames_held = match copy {
-            Some(copy) => match &copy.frames {
-                Some(held) => Some(held.as_slice()),
-                None => return,
-            },
-            None => None,
-        };
         self.records.write_frames_with(key.borrowed(), |frames| {
             frames.retain(|_, _| false);
-            for (slot, frame) in frames_held.into_iter().flatten() {
+            for (slot, frame) in copy.into_iter().flat_map(|copy| &copy.frames) {
                 frames.insert(slot.clone(), frame.clone());
             }
         });
@@ -218,6 +208,32 @@ mod tests {
         assert!(copied.try_recv().is_err(), "a held process's record was copied outside its turn");
         release(&kernel, &key);
         assert_eq!(copied.recv_timeout(Duration::from_secs(5)), Ok(vec![key]));
+    }
+
+// Guards the snapshot half: red if the frame move is applied without the guest_snapshots edits.
+    fn frame_comes_back(key: ProcessId) -> bool {
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        kernel.serve_here();
+        kernel.records.write_frames_with(key.borrowed(), |frames| frames.insert_at("T", "k", SharedEntity::empty_object()));
+        let (tx, rx) = mpsc::channel();
+        kernel.seal(InMemoryEntityCache::new().copy_rows(), Box::new(move |sealed| tx.send(sealed).expect("the test listens")));
+        kernel.settle_host_work();
+        let sealed = rx.recv_timeout(Duration::from_secs(5)).expect("sealed");
+        kernel.records.write_frames_with(key.borrowed(), |frames| frames.retain(|_, _| false));
+        kernel.unseal(Arc::new(sealed), Box::new(|| {}));
+        kernel.settle_host_work();
+        kernel.records.read_at(key.borrowed(), |record| record.frames.get_at("T", "k").is_some()).unwrap_or(false)
+    }
+
+    #[test]
+    fn a_store_calls_frames_are_sealed_and_restored() {
+        assert!(frame_comes_back(ProcessId::store_call("k")));
+    }
+
+    #[test]
+    fn control_a_viewers_frames_are_sealed_and_restored() {
+        assert!(frame_comes_back(ProcessId::viewer("ana")));
     }
 
     #[test]

@@ -85,12 +85,12 @@
     }
 
     #[test]
-    fn a_detached_delivery_to_a_store_asks_own_frame_steps_on_the_kernel_running_the_ask() {
+    fn a_detached_delivery_to_another_processs_store_frame_is_sent_to_the_frame() {
         let kernel = served();
         let owner = kernel.viewer_owner("viewer").expect("a served program has schedulers");
         let turn = kernel.message_turn(owner).detached();
         kernel.open_store_call_for_test("store-9");
-        assert!(matches!(turn.unit_owner("Driver", Some("store-9")).unwrap(), UnitOwner::Here));
+        assert!(matches!(turn.unit_owner("Driver", Some("store-9")).unwrap(), UnitOwner::Send(_, to) if to == ProcessId::store_call("store-9")));
     }
 
     #[test]
@@ -154,18 +154,15 @@
         assert!(matches!(turn.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)), Err(KernelError::NestedCrossing(edge)) if edge.to == "program"));
     }
 
-    // Control: the same nested dispatch steps its own state (a store call it runs), while a child run inside it
-    // is that nested dispatch's own work (owner 2026-12-01).
+    // A store call's frame is another process to a nested dispatch: it may not call it (owner 2026-12-01).
     #[test]
-    fn control_a_nested_dispatch_steps_its_own_state() {
+    fn a_nested_dispatch_may_not_reach_a_store_calls_frame() {
         let kernel = keyed_rows();
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let turn = answering_its_holders_ask(&kernel, kernel.message_turn(owner));
         let _unit = stepping(&turn);
-        let store_call = "store-own";
-        kernel.open_store_call_for_test(store_call);
-        assert!(matches!(turn.unit_owner("Desk", Some(store_call)).unwrap(), UnitOwner::Here));
-        assert!(matches!(turn.unit_owner("Line", Some("k1")), Err(KernelError::NestedCrossing(edge)) if edge.trait_name == "Line" && edge.row.as_deref() == Some("k1")));
+        kernel.open_store_call_for_test("store-own");
+        assert!(matches!(turn.unit_owner("Desk", Some("store-own")), Err(KernelError::NestedCrossing(edge)) if edge.row.as_deref() == Some("store-own")));
     }
 
     // Step 4d: a viewer's unit on the program's own state (a `boot` singleton) is a call to the program's kernel.
@@ -1267,10 +1264,10 @@
         assert_eq!(placed().host_turn(Some("ana")).row_process("Tab", one), Some(ProcessId::viewer("ana")));
     }
 
-    /// `instance_record` of each `(trait, row, thread session, expected)` line.
+    /// `owner_of_instance` of each `(trait, row, thread session, expected)` line.
     fn assert_instance_records(kernel: &RuntimeKernel, table: &[(&str, &str, Option<&str>, ProcessId)]) {
         for (trait_name, row, session, expected) in table {
-            assert_eq!(kernel.instance_record(trait_name, row, *session), *expected, "{trait_name} row {row} session {session:?}");
+            assert_eq!(kernel.owner_of_instance(trait_name, row, *session), *expected, "{trait_name} row {row} session {session:?}");
         }
     }
 
@@ -2493,4 +2490,35 @@
     fn control_another_requests_released_work_is_mailed() {
         use crate::kernel::mount_barrier::MountLineage;
         assert_eq!(replayed_in_place(Arc::new(MountLineage::default()), Arc::new(MountLineage::default())), 0);
+    }
+
+// A retired frame's work (and so its drop) stays on the frame's process. First two: red without the edits.
+    fn retired_frame() -> Arc<RuntimeKernel> {
+        let kernel = served();
+        kernel.open_store_call_for_test("store-9");
+        kernel.records.close_frame("store-9");
+        assert!(kernel.is_retired_store_ask("store-9"), "control: the frame is retired");
+        kernel
+    }
+
+    #[test]
+    fn a_delivery_to_a_retired_store_frame_is_sent_to_the_frame() {
+        let kernel = retired_frame();
+        let owner = kernel.viewer_owner("viewer").expect("a served program has schedulers");
+        let turn = kernel.message_turn(owner).detached();
+        assert!(matches!(turn.unit_owner("Driver", Some("store-9")).unwrap(), UnitOwner::Send(_, to) if to == ProcessId::store_call("store-9")));
+    }
+
+    #[test]
+    fn a_retired_frames_completion_is_received_by_the_frame() {
+        let site = crate::resumable::CallSite { orbital: None, trait_name: "Driver".into(), follow_on: false, entity_id: "store-9".to_string(), emit: Default::default() };
+        let context = crate::kernel::viewer_dispatch::RunContext::at_boundary(None);
+        assert_eq!(retired_frame().completion_receiver_for(Some(&site), None, &context), ProcessId::store_call("store-9"));
+    }
+
+    #[test]
+    fn control_a_completion_for_a_row_with_no_frame_record_is_not_the_frames() {
+        let site = crate::resumable::CallSite { orbital: None, trait_name: "Driver".into(), follow_on: false, entity_id: "other".to_string(), emit: Default::default() };
+        let context = crate::kernel::viewer_dispatch::RunContext::at_boundary(None);
+        assert_ne!(retired_frame().completion_receiver_for(Some(&site), None, &context), ProcessId::store_call("other"));
     }

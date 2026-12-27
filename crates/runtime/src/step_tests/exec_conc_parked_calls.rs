@@ -2365,6 +2365,7 @@ mod own_legs {
         let submit = |cmds: serde_json::Value| {
             let (parked, resumed) = (parks(&opened.kernel), resumes());
             submitted(&opened.kernel, cmds).recv_timeout(BOUND).expect("the submit ended").expect("the submit succeeded");
+            until("the resume of every park is recorded", || (resumes() - resumed) as u64 >= parks(&opened.kernel) - parked);
             (parks(&opened.kernel) - parked, resumes() - resumed)
         };
         // The dispatch parks on the asker's own row write, which an empty list does too.

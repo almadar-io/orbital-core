@@ -229,11 +229,6 @@ impl RuntimeKernel {
         self.owner_class(trait_name) == OwnerClass::Row && !self.scheduled_rows(trait_name)
     }
 
-    /// Whether `trait_name`'s instance `row` is the program's by declaration, whoever's thread reads it.
-    pub(in crate::kernel) fn a_programs_instance(&self, trait_name: &str, row: &str) -> bool {
-        self.owner_class(trait_name) == OwnerClass::Shared && matches!(self.owner_of_site(trait_name, row), ProcessId::Program)
-    }
-
     /// Whether `trait_name`'s instance `row` is a scheduled row: a process of its own, whose record holds all it keeps.
     pub(in crate::kernel) fn a_scheduled_row(&self, trait_name: &str, row: &str) -> bool {
         !row.is_empty() && row != crate::process_result::RUNTIME_SINGLETON && self.scheduled_rows(trait_name)
@@ -255,10 +250,13 @@ impl RuntimeKernel {
         Some(read(ProcessRef::of(&key)))
     }
 
-    /// The process that owns `trait_name`'s instance on `row`: a scheduled row's own, `session`'s for a trait with one
-    /// instance per session, else the program's. `session` is the one whose record holds the instance (the step's own),
-    /// never the asker's.
+    /// The process that owns `trait_name`'s instance on `row`: a held store call's frame, else a scheduled row's own,
+    /// `session`'s for a trait with one instance per session, else the program's. `session` is the one whose record holds
+    /// the instance (the step's own), never the asker's.
     pub(crate) fn owner_of_instance(&self, trait_name: &str, row: &str, session: Option<&str>) -> ProcessId {
+        if self.records.holds(super::process::ProcessRef::StoreCall(row)) {
+            return ProcessId::store_call(row);
+        }
         match session {
             Some(session) if self.a_sessions_instance(trait_name, row) => ProcessId::viewer(session),
             _ => self.owner_of_site(trait_name, row),
@@ -269,16 +267,6 @@ impl RuntimeKernel {
     /// on no scheduled row. The half of [`Self::owner_of_instance`] that needs no session named.
     pub(crate) fn a_sessions_instance(&self, trait_name: &str, row: &str) -> bool {
         self.owner_class(trait_name) == OwnerClass::Session && matches!(self.owner_of_site(trait_name, row), ProcessId::Program)
-    }
-
-    /// The process whose record holds `trait_name`'s instance `row` for a step on a thread in `thread_session`: a held
-    /// store call's frame, else the instance's owner. Never the asker's.
-    #[cfg(test)]
-    pub(in crate::kernel) fn instance_record(&self, trait_name: &str, row: &str, thread_session: Option<&str>) -> ProcessId {
-        if self.records.holds(super::process::ProcessRef::StoreCall(row)) {
-            return ProcessId::store_call(row);
-        }
-        self.owner_of_instance(trait_name, row, thread_session)
     }
 }
 
@@ -312,16 +300,20 @@ impl crate::kernel::Turn<'_> {
     /// context fixed it.
     pub(in crate::kernel) fn unit_owner_in(&self, trait_name: &str, row: Option<&str>, parks: bool, session: Option<&str>) -> Result<UnitOwner, KernelError> {
         let pool = self.kernel().owner_pool();
-        // A store ask's frame steps wherever its work runs (EXEC-STORE-4): its mailbox's worker, or the thread holding it.
-        if row.is_some_and(|row| self.kernel().is_store_call_row(row)) {
-            return Ok(UnitOwner::Here);
-        }
         // A store call's work reaches every other owner by a call, the Program included (G-ORBITAL-CORE-339).
         let store_call_work = self.mailbox().is_some_and(|mailbox| mailbox.process.is_store_call());
         let here = if store_call_work { None } else { self.owner_index() };
         let row_name = row.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
         // A turn of no process (a host's own thread) has no mailbox to cross from; every process, the program included, does.
         let owner = self.kernel().owner_of_instance(trait_name, row_name, session.filter(|_| self.acting().is_some()));
+        // A store call's frame is a process (EXEC-STORE-4): its own message steps it, every other one sends or calls it,
+        // whatever scheduler the two share.
+        if owner.is_store_call() {
+            if self.mailbox().is_some_and(|mailbox| mailbox.pool == pool.id() && mailbox.process == owner) {
+                return Ok(UnitOwner::Here);
+            }
+            return self.crossing(pool, trait_name, row, owner, parks, store_call_work);
+        }
         if store_call_work {
             return self.crossing(pool, trait_name, row, owner, parks, true);
         }

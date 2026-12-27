@@ -310,6 +310,7 @@ fn a_panic_in_the_hosts_answerer_leaves_the_kernel_serving() {
         bare.kernel.program_turn().start_dispatch("First", None, "GO", Value::Null, None, None).and_then(|progress| drive_blocking(&bare.kernel, progress, &ask))
     }));
     assert!(ran.is_err(), "the host's own panic reaches the host");
+    bare.kernel.settle_host_work();
     assert_eq!(state(&bare.kernel, "First"), "idle", "the dropped dispatch's provisional transition went back");
     assert_eq!(table(&bare.kernel, "dispatchesCrashed"), 0, "the kernel did not crash");
     assert_eq!(held(&bare.kernel), before);
@@ -430,11 +431,13 @@ fn a_parked_dispatch_dropped_by_its_host_leaves_no_provisional_state_and_no_held
     let parked = parked_on_its_call(&bare, "First");
     assert_eq!(state(&bare.kernel, "First"), "done", "the step committed its transition before its call answered");
     drop(parked);
+    bare.kernel.settle_host_work();
     assert_eq!(state(&bare.kernel, "First"), "idle", "dropped, the step's transition went back");
 
     let parked = parked_on_its_call(&bare, "Keyed");
     assert_eq!(table(&bare.kernel, "askIdentities"), 1, "the keyed ask is held as the parked dispatch's");
     drop(parked);
+    bare.kernel.settle_host_work();
     assert_eq!(held(&bare.kernel), before, "dropped, its keyed ask is let go");
     serves_next(&bare.kernel);
 }
@@ -444,6 +447,7 @@ fn a_late_answer_to_an_ask_of_a_dropped_parked_dispatch_is_refused_and_steps_not
     let bare = bare();
     let before = held(&bare.kernel);
     drop(parked_on_its_call(&bare, "Keyed"));
+    bare.kernel.settle_host_work();
     assert_eq!(state(&bare.kernel, "Keyed"), "idle");
     let site = CallSite {
         orbital: Some("Work".to_string()),
@@ -488,4 +492,43 @@ fn a_crashed_dispatch_is_reported_to_the_dispatch_observer() {
     crashed("the service panicked inside Boom's effect", ran);
     let seen = seen.lock().unwrap();
     assert!(seen.iter().flatten().any(|error| error.contains("crashed")), "the observer heard the crash: {seen:?}");
+}
+
+#[test]
+fn a_parked_commit_dropped_on_another_thread_is_undone_by_its_process() {
+    let bare = bare();
+    // A host with a hook is told and drains later: the undo stays queued after the drop.
+    bare.kernel.on_landed(Arc::new(|| {}));
+    let parked = parked_on_its_call(&bare, "First");
+    std::thread::spawn(move || drop(parked)).join().expect("the drop ran");
+    assert_eq!(state(&bare.kernel, "First"), "done", "the dropping thread wrote the program's record");
+    bare.kernel.settle_host_work();
+    assert_eq!(state(&bare.kernel, "First"), "idle", "the program's turn did not undo the step");
+}
+
+#[test]
+fn a_host_that_drops_a_parked_dispatch_finds_it_undone_at_once() {
+    let bare = bare();
+    drop(parked_on_its_call(&bare, "First"));
+    assert_eq!(state(&bare.kernel, "First"), "idle", "the undo waited for the host's next call");
+}
+
+#[test]
+fn a_start_after_a_drop_on_another_thread_is_not_taken_back_by_the_undo() {
+    let bare = bare();
+    // A host with a hook is told and drains later: the undo stays queued after the drop.
+    bare.kernel.on_landed(Arc::new(|| {}));
+    let parked = parked_on_its_call(&bare, "First");
+    std::thread::spawn(move || drop(parked)).join().expect("the drop ran");
+    let _next = parked_on_its_call(&bare, "First");
+    bare.kernel.settle_host_work();
+    assert_eq!(state(&bare.kernel, "First"), "done", "the undo of the dropped dispatch took the next one's step back");
+}
+
+#[test]
+fn control_a_parked_commit_not_dropped_stays() {
+    let bare = bare();
+    let _parked = parked_on_its_call(&bare, "First");
+    bare.kernel.settle_host_work();
+    assert_eq!(state(&bare.kernel, "First"), "done");
 }

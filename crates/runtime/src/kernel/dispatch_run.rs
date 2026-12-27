@@ -207,7 +207,7 @@ struct Preamble {
 /// unreached, because its dispatch was dropped or crashed, the state goes back to the one the step left.
 pub(crate) struct ParkedCommit {
     commit: Option<ProvisionalCommit>,
-    records: Arc<super::dispatch_scope::ProcessRecords>,
+    kernel: Option<std::sync::Weak<RuntimeKernel>>,
 }
 
 impl ParkedCommit {
@@ -223,9 +223,10 @@ impl ParkedCommit {
 
 impl Drop for ParkedCommit {
     fn drop(&mut self) {
-        if let Some(commit) = self.commit.take() {
-            unmove(&self.records, &commit);
-        }
+        let Some(commit) = self.commit.take() else { return };
+        let Some(process) = commit.process.clone() else { return };
+        let Some(kernel) = self.kernel.as_ref().and_then(std::sync::Weak::upgrade) else { return };
+        kernel.post_resume(process, Box::new(move |turn| unmove(&turn.kernel().records, &commit)));
     }
 }
 
@@ -239,7 +240,7 @@ pub(super) fn unmove(records: &super::dispatch_scope::ProcessRecords, commit: &P
 impl RuntimeKernel {
     /// Hold `commit`, the transition of a step that suspended, in its run.
     pub(crate) fn park_commit(&self, commit: ProvisionalCommit) -> ParkedCommit {
-        ParkedCommit { commit: Some(commit), records: Arc::clone(&self.records) }
+        ParkedCommit { commit: Some(commit), kernel: self.self_ref.read().clone() }
     }
 }
 

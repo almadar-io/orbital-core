@@ -1032,18 +1032,24 @@ impl crate::kernel::Turn<'_> {
         }))
     }
 
-    /// The ids an uncommitted step of this thread's process minted, which its replay mints again.
+    /// The process whose record keeps this turn's spare ids: the one whose message it runs; a turn of no message has its
+    /// session's.
+    fn mem_spare_holder(&self) -> Option<ProcessId> {
+        self.acting().or_else(|| self.session_key().map(|session| ProcessId::from(&session)))
+    }
+
+    /// The ids an uncommitted step of the running process minted, which its replay mints again.
     fn take_mem_spare(&self) -> VecDeque<i64> {
-        let Some(session) = self.session_key() else { return VecDeque::new() };
-        self.kernel().records.take_mem_spare(ProcessRef::of(&session))
+        let Some(process) = self.mem_spare_holder() else { return VecDeque::new() };
+        self.kernel().records.take_mem_spare(process.borrowed())
     }
 
     fn keep_mem_spare(&self, spare: VecDeque<i64>) {
-        let Some(session) = self.session_key() else { return };
+        let Some(process) = self.mem_spare_holder() else { return };
         if spare.is_empty() {
-            self.kernel().records.clear_mem_spare(ProcessRef::of(&session));
+            self.kernel().records.clear_mem_spare(process.borrowed());
         } else {
-            self.kernel().records.set_mem_spare(&session, spare);
+            self.kernel().records.set_mem_spare(&process, spare);
         }
     }
 
@@ -1324,6 +1330,39 @@ mod tests {
             *committed = staged;
         }
         block_id
+    }
+
+    fn row_turn_for_ana<'k>(kernel: &'k RuntimeKernel, row: &str) -> crate::kernel::Turn<'k> {
+        kernel.message_turn(ProcessId::row("Owner", row)).carrying(kernel.host_turn(Some("ana")))
+    }
+
+    fn made_failed_in_row(kernel: &RuntimeKernel, row: &str) -> i64 {
+        let turn = row_turn_for_ana(kernel, row);
+        let made = arena_made_in_a_step_of(&turn);
+        turn.settle_mem(false);
+        made
+    }
+
+    fn replayed_in_row(kernel: &RuntimeKernel, row: &str) -> i64 {
+        let turn = row_turn_for_ana(kernel, row);
+        let made = arena_made_in_a_step_of(&turn);
+        turn.settle_mem(true);
+        made
+    }
+
+    #[test]
+    fn two_rows_working_for_one_viewer_each_replay_the_ids_their_own_step_minted() {
+        let kernel = program();
+        let first = made_failed_in_row(&kernel, "r1");
+        assert_ne!(replayed_in_row(&kernel, "r2"), first, "another row's step took the ids r1's failed step left");
+        assert_eq!(replayed_in_row(&kernel, "r1"), first, "r1's replay minted a different handle");
+    }
+
+    #[test]
+    fn control_one_row_replays_the_ids_its_failed_step_minted() {
+        let kernel = program();
+        let first = made_failed_in_row(&kernel, "r1");
+        assert_eq!(replayed_in_row(&kernel, "r1"), first);
     }
 
     #[test]

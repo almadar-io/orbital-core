@@ -587,6 +587,11 @@ impl Proc {
         self.held > 0 || self.asking > 0
     }
 
+    /// Whether the end of a dropped dispatch waits here to run: until it has, the process still stands in that dispatch.
+    pub(super) fn dropped_run_waits(&self) -> bool {
+        self.messages().any(|message| matches!(message, OwnerMessage::HostRun { kind: MessageKind::Resume, .. }))
+    }
+
     /// Whether a host start arriving now must wait behind what holds the process or what it already has waiting.
     pub(super) fn host_start_waits(&self) -> bool {
         self.occupied() || self.starting > 0 || self.messages().any(|message| matches!(message, OwnerMessage::HostRun { .. }))
