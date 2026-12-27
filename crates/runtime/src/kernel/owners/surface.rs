@@ -254,7 +254,7 @@ impl RuntimeKernel {
     pub(crate) fn store_call_mailbox_count(&self) -> usize {
         let pool = &self.owners;
         let mut total = 0;
-        pool.procs.each(|id, _| total += usize::from(id.is_store_call()));
+        pool.procs.each(|id, proc| total += usize::from(id.is_store_call() && !proc.kept_by_call_only()));
         total
     }
 

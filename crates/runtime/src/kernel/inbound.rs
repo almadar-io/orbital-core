@@ -499,6 +499,13 @@ impl InboundWait {
         }
     }
 
+    /// [`Self::answer`] for a host that serves one caller: whatever `kernel` still owes is work this delivery caused, so
+    /// a retry a timer starts answers as the first try would (EXEC-CONC-10, EXEC-INBOUND-1).
+    pub fn answer_once_nothing_is_owed(&self, outcomes: &DispatchOutcomes, kernel: &Arc<RuntimeKernel>, timeout: Option<std::time::Duration>) -> InboundAnswer {
+        let kernel = Arc::clone(kernel);
+        self.answer(outcomes, move || kernel.work_owed(), timeout)
+    }
+
     /// [`Self::answer`] with no deadline, handed to `done` once it is decided; no thread waits.
     pub fn answer_then(self, outcomes: DispatchOutcomes, ticks_wanted: impl Fn() -> bool + Send + Sync + 'static, done: Box<dyn FnOnce(InboundAnswer) + Send>) {
         let InboundWait { waiter, lineage, pool: _, wake, _enrolled: enrolled } = self;

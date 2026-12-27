@@ -217,7 +217,7 @@ fn awaiting(trait_name: &str, event: &str, from: &str) -> crate::kernel::Awaitin
     crate::kernel::AwaitingTrait {
         trait_name: trait_name.into(),
         event: event.into(),
-        from: from.into(),
+        from: from.into(), renders: Vec::new(),
     }
 }
 

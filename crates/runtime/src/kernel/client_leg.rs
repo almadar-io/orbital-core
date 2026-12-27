@@ -128,13 +128,23 @@ impl RuntimeKernel {
             if local {
                 continue;
             }
-            out.push(AwaitingTrait {
-                trait_name: name.clone(),
-                event: event.clone(),
-                from: result.previous_state.clone(),
-            });
+            out.push(self.awaiting_trait(name, event, result.previous_state.clone()));
         }
         out
+    }
+
+    /// The one lookup of what a server leg of `event` from `from` is predicted to render.
+    pub(super) fn awaiting_trait(&self, trait_name: &str, event: &str, from: String) -> AwaitingTrait {
+        let renders = self
+            .program()
+            .trait_definitions
+            .get(trait_name)
+            .into_iter()
+            .flat_map(|def| def.state_machine.transitions.iter())
+            .filter(|t| t.event == event && (t.from.matches(&from) || t.from.matches("*")))
+            .flat_map(|t| t.await_render.iter().flatten().cloned())
+            .collect();
+        AwaitingTrait { trait_name: trait_name.to_string(), event: event.to_string(), from, renders }
     }
 
     /// Whether an arm of `trait_name` for `event` guards on the viewer (`@user`).
@@ -1042,14 +1052,11 @@ impl crate::kernel::Turn<'_> {
                     awaiting: if tick.is_some() {
                         Vec::new()
                     } else if outcomes.is_empty() {
-                        vec![AwaitingTrait {
-                            trait_name: trait_name.to_string(),
-                            event: event.to_string(),
-                            from: self
-                                .get_state(trait_name, raw_entity_id)
-                                .map(|held| held.current_state.to_string())
-                                .unwrap_or_default(),
-                        }]
+                        let from = self
+                            .get_state(trait_name, raw_entity_id)
+                            .map(|held| held.current_state.to_string())
+                            .unwrap_or_default();
+                        vec![self.kernel().awaiting_trait(trait_name, event, from)]
                     } else {
                         self.kernel().awaiting_of(outcomes)
                     },
@@ -1073,11 +1080,8 @@ impl crate::kernel::Turn<'_> {
         let awaiting = if tick.is_some() || server_legs.is_empty() {
             Vec::new()
         } else if !hybrid {
-            vec![AwaitingTrait {
-                trait_name: trait_name.to_string(),
-                event: event.to_string(),
-                from: self.get_state(trait_name, raw_entity_id).map(|held| held.current_state.to_string()).unwrap_or_default(),
-            }]
+            let from = self.get_state(trait_name, raw_entity_id).map(|held| held.current_state.to_string()).unwrap_or_default();
+            vec![self.kernel().awaiting_trait(trait_name, event, from)]
         } else {
             self.kernel().awaiting_of(outcomes)
         };
@@ -2064,6 +2068,36 @@ mod intake_twin_tests {
         );
         kernel.register_schema(schema).unwrap();
         kernel
+    }
+
+    #[test]
+    fn an_awaiting_trait_carries_the_predictions_of_the_arms_on_its_event_from_its_state() {
+        let arm = |from: &str, slot: &str| {
+            json!({ "from": from, "to": from, "event": "GO", "awaitRender": [{ "trait": "Face", "slot": slot, "skeleton": { "shape": { "variant": "header" } } }] })
+        };
+        let schema = from_json_value(&json!({
+            "name": "Arms", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Arms",
+                "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Face", "linkedEntity": "Cell", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }],
+                    "transitions": [arm("idle", "main"), arm("idle", "sidebar"), arm("done", "header")]
+                } }],
+                "pages": []
+            }]
+        }))
+        .unwrap();
+        let environment = RuntimeEnvironment::Client;
+        let kernel = RuntimeKernel::new(
+            environment,
+            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            crate::config::KernelConfig { environment, ..Default::default() },
+        );
+        kernel.register_schema(schema).unwrap();
+        let slots = |from: &str| kernel.awaiting_trait("Face", "GO", from.to_string()).renders.into_iter().map(|r| r.slot).collect::<Vec<_>>();
+        assert_eq!(slots("idle"), ["main", "sidebar"]);
+        assert_eq!(slots("done"), ["header"]);
     }
 
     #[test]

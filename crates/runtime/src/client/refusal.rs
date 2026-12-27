@@ -11,6 +11,8 @@ use serde::Serialize;
 pub enum HostRefusal {
     /// The host no longer holds this client's session: the client runs the kernel's reseed plan.
     SessionEnded { reason: String },
+    /// The refusal's body is the host's event response (an input the host refuses): the client reads it as the answer.
+    Answered,
     /// Any other answer: the client's own failure handling applies.
     Other,
 }
@@ -23,13 +25,17 @@ pub struct RefusalWire {
     /// The host's text for the session end; absent when the answer ends no session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended: Option<String>,
+    /// The body of this refused answer is an event response the client reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered: Option<bool>,
 }
 
 impl From<HostRefusal> for RefusalWire {
     fn from(refusal: HostRefusal) -> Self {
         match refusal {
-            HostRefusal::SessionEnded { reason } => Self { ended: Some(reason) },
-            HostRefusal::Other => Self { ended: None },
+            HostRefusal::SessionEnded { reason } => Self { ended: Some(reason), answered: None },
+            HostRefusal::Answered => Self { ended: None, answered: Some(true) },
+            HostRefusal::Other => Self { ended: None, answered: None },
         }
     }
 }
@@ -39,6 +45,10 @@ impl From<HostRefusal> for RefusalWire {
 pub fn refusal_of_answer(status: u16, body: &str) -> HostRefusal {
     let ended = SessionRefusal::Ended.refusal();
     let Ok(answer) = orbital_core_base::json_value::from_json_str::<serde_json::Value>(body) else { return HostRefusal::Other };
+    // std-http-dispatch answers a refused input 403 with the EventResponse as its body; `success` tells it from `{ error, code }`.
+    if status == 403 && answer.get("success").is_some() {
+        return HostRefusal::Answered;
+    }
     if status != ended.status || answer.get("code").and_then(serde_json::Value::as_str) != Some(ended.code) {
         return HostRefusal::Other;
     }
@@ -51,12 +61,12 @@ pub fn refusal_of_answer(status: u16, body: &str) -> HostRefusal {
 /// host's response.
 pub fn answer_of_leg(status: u16, body: &str) -> Result<crate::effects::response::EventResponse, BridgeError> {
     if status >= 400 {
-        if let HostRefusal::SessionEnded { reason } = refusal_of_answer(status, body) {
-            return Err(BridgeError::SessionEnded(reason));
+        match refusal_of_answer(status, body) {
+            HostRefusal::SessionEnded { reason } => return Err(BridgeError::SessionEnded(reason)),
+            HostRefusal::Answered => {}
+            HostRefusal::Other => return Err(BridgeError::Refused { status, body: body.to_string() }),
         }
-        return Err(BridgeError::Refused { status, body: body.to_string() });
-    }
-    if status != 200 {
+    } else if status != 200 {
         return Err(BridgeError::Server(body.to_string()));
     }
     orbital_core_base::json_value::program_from_json(body.as_bytes()).map_err(|e| BridgeError::Parse(e.to_string()))
@@ -105,6 +115,12 @@ mod tests {
         assert_eq!(refusal_of_answer(409, r#"{"code":"DISPATCH_PARKED"}"#), HostRefusal::Other);
         assert_eq!(refusal_of_answer(500, r#"{"code":"SESSION_ENDED"}"#), HostRefusal::Other);
         assert_eq!(refusal_of_answer(409, "not json"), HostRefusal::Other);
+    }
+
+    #[test]
+    fn a_403_carrying_a_response_is_the_answer_and_one_carrying_an_error_is_not() {
+        assert_eq!(refusal_of_answer(403, r#"{"success":false,"transitioned":false}"#), HostRefusal::Answered);
+        assert_eq!(refusal_of_answer(403, r#"{"error":"no","code":"FORBIDDEN"}"#), HostRefusal::Other);
     }
 
     #[test]

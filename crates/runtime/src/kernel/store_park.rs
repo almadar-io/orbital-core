@@ -6,16 +6,17 @@
 use std::prelude::v1::*;
 
 use super::call::{CallSlot, Down, Landing, Tap};
-use super::process::{Origin, ProcessId};
+use super::owners::OwnerPool;
+use super::process::{CallChain, Origin, ProcessId};
 use super::resumable::DispatchOutcomes;
 use super::RuntimeKernel;
 use crate::resumable::{DispatchContinuation, DispatchError, IoRequest, StoreAsk};
 use crate::config::DispatchClock;
 use crate::store_driver::{reply_key, REPLY_EVENTS, ROWS_IDS, ROWS_LISTED, ROWS_PAGE, ROW_FOUND};
 use orbital_core_base::effect_types::Effect;
-use orbital_core_base::sync::Mutex;
+use orbital_core_base::sync::{Mutex, OnceLock};
 use core::hash::{BuildHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// A host without threads answers each read inside its own dispatch: no two are in flight, so nothing is shared.
 const SHARES: bool = cfg!(all(feature = "std", not(target_arch = "wasm32")));
@@ -71,6 +72,61 @@ pub(crate) struct StoreCall {
     /// The leader's slot: its chain is the open call's, shared by every asker of it.
     frame: Arc<StoreSlot>,
     follows: bool,
+    /// The open call's [`FrameCall`], carried by the leader to its frame's process with the driver pass.
+    cell: Option<Arc<FrameCall>>,
+}
+
+/// What the process of an open call's frame holds of the call (EXEC-CONC-14): the chain its waits are published on, the
+/// works of every asker and the processes that asked. The process lives until the call ends.
+pub(crate) struct FrameCall {
+    /// The leader's reply slot, whose chain is the call's.
+    slot: Arc<StoreSlot>,
+    /// `None` once the call has ended. No other lock is taken while it is held.
+    heard: Mutex<Option<(Origin, Vec<ProcessId>)>>,
+    /// The frame's process, told when the call ends.
+    home: OnceLock<(Weak<OwnerPool>, ProcessId)>,
+}
+
+impl FrameCall {
+    pub(crate) fn open(&self) -> bool {
+        self.heard.lock().is_some()
+    }
+
+    pub(crate) fn chain(&self, key: &str) -> Option<Arc<CallChain>> {
+        self.open().then(|| self.slot.chain_of(|| ProcessId::store_call(key)))
+    }
+
+    pub(crate) fn origin(&self) -> Origin {
+        self.heard.lock().as_ref().map_or_else(Origin::root, |(origin, _)| origin.clone())
+    }
+
+    pub(crate) fn askers(&self) -> Vec<ProcessId> {
+        self.heard.lock().as_ref().map_or_else(Vec::new, |(_, askers)| askers.clone())
+    }
+
+    fn join(&self, more: &Origin) {
+        if let Some((origin, _)) = self.heard.lock().as_mut() {
+            origin.join(more);
+        }
+    }
+
+    fn asked_by(&self, asker: ProcessId) {
+        if let Some((_, askers)) = self.heard.lock().as_mut() {
+            askers.push(asker);
+        }
+    }
+
+    fn end(&self) {
+        let ended = self.heard.lock().take();
+        if ended.is_none() {
+            return;
+        }
+        if let Some((pool, frame)) = self.home.get() {
+            if let Some(pool) = pool.upgrade() {
+                pool.rest(frame);
+            }
+        }
+    }
 }
 
 /// The first pass of a store ask's driver, run as the first message of the ask's frame mailbox (EXEC-STORE-4): every
@@ -109,6 +165,13 @@ impl StoreCall {
         self.follows
     }
 
+    /// What `frame`, the process of this call's frame in `pool`, holds of the call as the driver pass reaches it.
+    pub(crate) fn hosted(&self, pool: &Arc<OwnerPool>, frame: &ProcessId) -> Option<Arc<FrameCall>> {
+        let cell = Arc::clone(self.cell.as_ref()?);
+        let _ = cell.home.set((Arc::downgrade(pool), frame.clone()));
+        Some(cell)
+    }
+
     pub(crate) fn ready(&self) -> bool {
         self.slot.ready()
     }
@@ -134,7 +197,7 @@ impl StoreCall {
 }
 
 struct OpenCall {
-    frame: Arc<StoreSlot>,
+    cell: Arc<FrameCall>,
     key: String,
     driver: String,
     request: IoRequest,
@@ -143,10 +206,8 @@ struct OpenCall {
     keeps: bool,
     /// The asker's driver run has ended: from now on the call ends with no reply once its booked work has settled.
     parked: bool,
-    /// Each caller's reply, and the process whose turn asked.
-    callers: Vec<(Arc<StoreSlot>, ProcessId)>,
-    /// The works of every asker this call answers.
-    origin: Origin,
+    /// Each caller's reply.
+    callers: Vec<Arc<StoreSlot>>,
     /// The host keys of the driver's deferred asks booked for this call and not yet answered, once per booking.
     work: Vec<String>,
     /// When the call opened, by the kernel's dispatch clock.
@@ -186,11 +247,12 @@ fn made_by_its_driver(open: &[OpenCall], driver: &str, origin: &Origin) -> bool 
 /// A call dropped with callers still waiting (its table went with the kernel) ends them: an ask never waits forever.
 impl Drop for OpenCall {
     fn drop(&mut self) {
+        self.cell.end();
         if self.callers.is_empty() {
             return;
         }
         let message = format!("store driver {} ended before it replied to ask {}", self.driver, self.key);
-        for (slot, _) in std::mem::take(&mut self.callers) {
+        for slot in std::mem::take(&mut self.callers) {
             slot.fill(Err(Down::Ended(message.clone())));
         }
     }
@@ -306,13 +368,15 @@ fn under_write(open: &[OpenCall], request: &IoRequest) -> bool {
 
 fn deliver(mut call: OpenCall, outcomes: &Arc<DispatchOutcomes>) {
     tracing::debug!(key = %call.key, callers = call.callers.len(), replied = carries_reply(&call.key, outcomes), "store-call: landed");
-    for (slot, _) in std::mem::take(&mut call.callers) {
+    call.cell.end();
+    for slot in std::mem::take(&mut call.callers) {
         slot.fill(Ok(Arc::clone(outcomes)));
     }
 }
 
 fn end_callers(mut call: OpenCall, down: &Down) {
-    for (slot, _) in std::mem::take(&mut call.callers) {
+    call.cell.end();
+    for slot in std::mem::take(&mut call.callers) {
         slot.fill(Err(down.clone()));
     }
 }
@@ -407,7 +471,7 @@ impl StoreCalls {
     /// write is open takes none either. The call's frame is then
     /// part of `origin`'s works too. A join is a wait: when `declines` says the open call's frame waits on `origin`,
     /// the asker takes a call of its own (EXEC-CONC-14). `asker` is the process whose turn asks.
-    pub(crate) fn call_for(&self, ask: &StoreAsk, origin: &Origin, asker: ProcessId, declines: impl Fn(&str) -> bool) -> StoreCall {
+    pub(crate) fn call_for(&self, ask: &StoreAsk, origin: &Origin, asker: ProcessId, declines: impl Fn(Arc<CallChain>) -> bool) -> StoreCall {
         let now = self.now();
         let landing = self.landing_of(&ask.key);
         let serial = self.serial_of(&ask.request);
@@ -442,15 +506,17 @@ impl StoreCalls {
                 match judged.take() {
                     Some(key) if key == call.key => {
                         let slot = Arc::new(StoreSlot::new(String::new(), landing));
-                        call.callers.push((Arc::clone(&slot), asker));
-                        call.origin.join(origin);
-                        return StoreCall { key, slot, frame: Arc::clone(&call.frame), follows: true };
+                        call.callers.push(Arc::clone(&slot));
+                        call.cell.asked_by(asker);
+                        call.cell.join(origin);
+                        return StoreCall { key, slot, frame: Arc::clone(&call.cell.slot), follows: true, cell: None };
                     }
                     _ => {
                         // Judged off the calls' lock, which is never held over a process's.
                         let key = call.key.clone();
+                        let chain = call.cell.slot.chain_of(|| ProcessId::store_call(&key));
                         drop(open);
-                        let declined = declines(&key);
+                        let declined = declines(chain);
                         open = self.open.lock();
                         // A write issued while the lock was away did not see this read.
                         if under_write(&open, &ask.request) {
@@ -468,25 +534,10 @@ impl StoreCalls {
         Self::open(&mut open, ask, asker, shares, now, landing, origin.clone(), serial)
     }
 
-    /// The works of every asker the open call `key` answers; the root origin once it has ended.
-    pub(crate) fn origin(&self, key: &str) -> Origin {
-        self.open.lock().iter().find(|call| call.key == key).map_or_else(Origin::root, |call| call.origin.clone())
-    }
-
-    /// The chain the open call `key`'s frame publishes its waits on.
-    pub(crate) fn frame_chain(&self, key: &str) -> Option<Arc<super::process::CallChain>> {
-        self.open.lock().iter().find(|call| call.key == key).map(|call| call.frame.chain_of(|| ProcessId::store_call(key)))
-    }
-
-    /// The processes whose turns asked the open call `key`.
-    pub(crate) fn askers(&self, key: &str) -> Vec<ProcessId> {
-        self.open.lock().iter().filter(|call| call.key == key).flat_map(|call| &call.callers).map(|(_, asker)| asker.clone()).collect()
-    }
-
     /// The open call `key` answers an asker of `origin`'s works too.
     pub(crate) fn join_origin(&self, key: &str, origin: &Origin) {
-        if let Some(call) = self.open.lock().iter_mut().find(|call| call.key == key) {
-            call.origin.join(origin);
+        if let Some(call) = self.open.lock().iter().find(|call| call.key == key) {
+            call.cell.join(origin);
         }
     }
 
@@ -503,7 +554,7 @@ impl StoreCalls {
         let slot = Arc::new(StoreSlot::new(String::new(), self.landing_of(&ask.key)));
         slot.fill(Ok(Arc::clone(&read.reply)));
         tracing::debug!(key = %ask.key, kept = %read.key, "store-call: answered by a kept read");
-        Some(StoreCall { key: read.key.clone(), frame: Arc::clone(&slot), slot, follows: true })
+        Some(StoreCall { key: read.key.clone(), frame: Arc::clone(&slot), slot, follows: true, cell: None })
     }
 
     /// Keep `call`'s landed read for the `maxAgeMs` its reply carries, when it may be kept (EXEC-STORE-8).
@@ -554,8 +605,9 @@ impl StoreCalls {
         if SHARES && ask.ensure.is_some() {
             if let Some(call) = open.iter_mut().find(|call| call.driver == ask.driver && call.ensure == ask.ensure) {
                 let slot = Arc::new(StoreSlot::new(String::new(), landing));
-                call.callers.push((Arc::clone(&slot), asker));
-                return StoreCall { key: call.key.clone(), slot, frame: Arc::clone(&call.frame), follows: true };
+                call.callers.push(Arc::clone(&slot));
+                call.cell.asked_by(asker);
+                return StoreCall { key: call.key.clone(), slot, frame: Arc::clone(&call.cell.slot), follows: true, cell: None };
             }
         }
         Self::open(&mut open, ask, asker, false, now, landing, Origin::root(), serial)
@@ -564,16 +616,16 @@ impl StoreCalls {
     /// `serial` is set here, under the lock that orders the calls: a later call always finds an earlier write marked.
     fn open(open: &mut Vec<OpenCall>, ask: &StoreAsk, asker: ProcessId, shares: bool, opened_ms: f64, landing: Option<Landing>, origin: Origin, serial: Vec<Box<str>>) -> StoreCall {
         let slot = Arc::new(StoreSlot::new(String::new(), landing));
+        let cell = Arc::new(FrameCall { slot: Arc::clone(&slot), heard: Mutex::new(Some((origin, vec![asker]))), home: OnceLock::new() });
         open.push(OpenCall {
-            frame: Arc::clone(&slot),
+            cell: Arc::clone(&cell),
             key: ask.key.clone(),
             driver: ask.driver.clone(),
             request: ask.request.clone(),
             shares,
             keeps: shares,
             parked: false,
-            callers: vec![(Arc::clone(&slot), asker)],
-            origin,
+            callers: vec![Arc::clone(&slot)],
             work: Vec::new(),
             opened_ms,
             reported: false,
@@ -584,7 +636,7 @@ impl StoreCalls {
             counted: true,
             ensure: ask.ensure.clone(),
         });
-        StoreCall { key: ask.key.clone(), frame: Arc::clone(&slot), slot, follows: false }
+        StoreCall { key: ask.key.clone(), frame: Arc::clone(&slot), slot, follows: false, cell: Some(cell) }
     }
 
     /// `entity_type`'s driver declared (or no longer declares) that its writes to one store run one at a time
@@ -1265,14 +1317,14 @@ mod tests {
         let calls = StoreCalls::default();
         let lead = parked_read(&calls, "s1", "Project", "p1");
         let asker = Origin::root().also(super::super::process::Work::Program);
-        let own = calls.call_for(&ask("s2", read("Project", "p1")), &asker, ProcessId::Program, |frame| frame == "s1");
+        let own = calls.call_for(&ask("s2", read("Project", "p1")), &asker, ProcessId::Program, |_| true);
         assert!(!own.follows());
         assert_eq!(own.key(), "s2");
         {
             let open = calls.open.lock();
             assert_eq!(open.iter().map(|call| (call.key.as_str(), call.callers.len())).collect::<Vec<_>>(), [("s1", 1), ("s2", 1)]);
-            assert!(open[0].origin == Origin::root());
-            assert!(open[1].origin == asker && open[1].shares && !open[1].parked);
+            assert!(open[0].cell.origin() == Origin::root());
+            assert!(open[1].cell.origin() == asker && open[1].shares && !open[1].parked);
         }
         calls.land("s1", &DispatchOutcomes::default());
         assert!(lead.ready() && !own.ready());

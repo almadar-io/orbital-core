@@ -358,6 +358,34 @@ fn a_driver_pass_and_its_completion_carry_the_openers_works() {
     assert_eq!(pass_and_completion_carry(Some(tick())), (true, true), "(pass, completion) lost the opener's tick: not refused as a self-wait");
 }
 
+/// Whether the frame's process of a parked read is there once its mailbox rested with its call open, and once the call
+/// landed.
+fn frame_process_after_rest_and_after_landing() -> (bool, bool) {
+    bounded(|| {
+        let kernel = reading();
+        let pool = Arc::clone(kernel.owner_pool());
+        let opened = read_from(&kernel, None);
+        let key = opened.parked_on_call().expect("parked on the store call").key().to_string();
+        let _pass = pass_of(&pool, &key);
+        pool.procs.with(&frame(&key), |proc| proc.queued = false);
+        pool.rest(&frame(&key));
+        let open = pool.procs.has(&frame(&key));
+        kernel.store_calls.land(&key, &Default::default());
+        (open, pool.procs.placed(&frame(&key)))
+    })
+}
+
+// The frame's own process holds its call's chain, works and askers, so it lives as long as the call.
+#[test]
+fn a_store_calls_frame_process_lives_while_its_call_is_open() {
+    assert!(frame_process_after_rest_and_after_landing().0, "the frame's process left with its call open");
+}
+
+#[test]
+fn control_a_store_calls_frame_process_leaves_when_its_call_lands() {
+    assert!(!frame_process_after_rest_and_after_landing().1, "the frame's process outlived its call");
+}
+
 // H4 and H5 control.
 #[test]
 fn control_an_untagged_openers_pass_and_completion_carry_no_tick() {

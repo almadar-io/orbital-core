@@ -122,7 +122,7 @@ impl OwnerPool {
         for work in works.resting() {
             let asked = match work {
                 Work::Call(call) => vec![call.caller().clone()],
-                Work::Frame(frame) => self.program.upgrade().map(|program| program.store_calls.askers(frame)).unwrap_or_default(),
+                Work::Frame(frame) => self.procs.with(&ProcessId::StoreCall(Arc::clone(frame)), |proc| proc.frame.as_ref().map(|call| call.askers())).flatten().unwrap_or_default(),
                 Work::Program | Work::Tick(..) | Work::Ask(_) => Vec::new(),
             };
             for process in asked {
@@ -149,7 +149,7 @@ impl OwnerPool {
 
     fn frame_chain(&self, process: &ProcessId) -> Option<Arc<crate::kernel::process::CallChain>> {
         let ProcessId::StoreCall(key) = process else { return None };
-        self.program.upgrade()?.store_calls.frame_chain(key)
+        self.procs.with(process, |proc| proc.frame.as_ref().and_then(|call| call.chain(key))).flatten()
     }
 
     /// The number the next wait goes by.
@@ -282,11 +282,10 @@ impl OwnerPool {
         self.procs.with(process, |proc| proc.waits.iter().flat_map(|(_, on)| on.iter().cloned()).collect()).unwrap_or_default()
     }
 
-    /// Whether a follower of `origin`'s works joining the open store call `frame` would close a wait cycle: that call's
+    /// Whether a follower of `origin`'s works joining the open store call of `chain` would close a wait cycle: that call's
     /// frame waits, directly or through what it waits on, for one of them (EXEC-CONC-14). Read off the call's chain: no
     /// process is looked at.
-    pub(crate) fn join_closes_cycle(&self, frame: &str, origin: &Origin) -> bool {
-        let Some(chain) = self.program.upgrade().and_then(|program| program.store_calls.frame_chain(frame)) else { return false };
+    pub(crate) fn join_closes_cycle(&self, chain: Arc<crate::kernel::process::CallChain>, origin: &Origin) -> bool {
         self.resting_on(vec![Work::Call(chain)]).iter().any(|work| origin.part_of(work))
     }
 

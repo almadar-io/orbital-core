@@ -469,6 +469,8 @@ pub(super) struct Proc {
     quiet_asked: bool,
     /// The last message taken was a quiet check, so coming to rest after it asks for no other.
     looked: bool,
+    /// A store ask's frame: what it holds of its open call, put by the driver pass. It lives until that call ends.
+    pub(super) frame: Option<Arc<crate::kernel::store_park::FrameCall>>,
 }
 
 /// Every process's mailbox of a pool, each behind its own lock. Lock order: the map lock (briefly, to find, insert or
@@ -492,13 +494,14 @@ pub(super) struct Slot {
 
 impl Proc {
     fn new() -> Self {
-        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), held: 0, hold_waiters: None, parked: Vec::new(), host_parks: Vec::new(), dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0, kept: false, owed: 0, end_wanted: false, quiet_asked: false, looked: false }
+        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), held: 0, hold_waiters: None, parked: Vec::new(), host_parks: Vec::new(), dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0, kept: false, owed: 0, end_wanted: false, quiet_asked: false, looked: false, frame: None }
     }
 
     /// Empty a kept mailbox that holds and runs nothing, to what a mailbox made anew holds. Its wake count moves on, so a
     /// reader that looked before sees its facts are stale; a runnable still holding its rank cell reads the last rank.
     fn empty(&mut self) {
-        let Proc { queue, ahead, opener_mail, queued, pass_sent_ns, rank, held, hold_waiters, parked, host_parks, dead: _, instances, waits, seq, answering, asking, starting, created, monitors, holds_made, wakes, kept: _, owed: _, end_wanted: _, quiet_asked, looked } = self;
+        let Proc { queue, ahead, opener_mail, queued, pass_sent_ns, rank, held, hold_waiters, parked, host_parks, dead: _, instances, waits, seq, answering, asking, starting, created, monitors, holds_made, wakes, kept: _, owed: _, end_wanted: _, quiet_asked, looked, frame } = self;
+        *frame = None;
         *quiet_asked = false;
         *looked = false;
         queue.clear();
@@ -662,7 +665,24 @@ impl Proc {
 
     /// Whether the process holds mail, runs a message, or has a turn parked, asking or starting: work of its own.
     fn busy(&self) -> bool {
+        self.working() || self.call_open()
+    }
+
+    fn working(&self) -> bool {
         !self.queue.is_empty() || !self.opener_mail.is_empty() || self.queued || self.held != 0 || self.asking != 0 || self.starting != 0 || !self.instances.is_empty() || self.waits_parked()
+    }
+
+    fn call_open(&self) -> bool {
+        self.frame.as_ref().is_some_and(|call| call.open())
+    }
+
+    fn holds_nothing_more(&self) -> bool {
+        !self.created && self.monitors.is_empty() && self.parked.is_empty() && self.host_parks.is_empty()
+    }
+
+    /// Whether the mailbox is kept by its open store call alone.
+    pub(super) fn kept_by_call_only(&self) -> bool {
+        self.call_open() && !self.working() && self.holds_nothing_more()
     }
 
     /// Whether a turn of this process waits parked. A turn whose session ended waits only to end its store calls and is not
@@ -677,7 +697,7 @@ impl Proc {
     }
 
     fn idle(&self) -> bool {
-        !self.busy() && !self.created && self.monitors.is_empty() && self.parked.is_empty() && self.host_parks.is_empty()
+        !self.busy() && self.holds_nothing_more()
     }
 }
 
@@ -1081,7 +1101,7 @@ impl OwnerPool {
     /// whose end is wanted ends now if it is owed nothing else (EXEC-DIST-9); one past its unconnected expiry that was
     /// kept by its own work has the clock look again (G-ORBITAL-CORE-366). Called off every lock, wherever a process
     /// stops holding or running something: the run loop's end, a hold, an ask or a start given back, mail taken out.
-    pub(super) fn rest(&self, id: &ProcessId) {
+    pub(in crate::kernel) fn rest(&self, id: &ProcessId) {
         let Some(wanted) = self.procs.retire(id) else { return };
         let (Some(session), Some(kernel)) = (id.viewer_id(), self.kernel()) else { return };
         if wanted {
@@ -1184,6 +1204,9 @@ impl OwnerPool {
                 Err(Box::new((message, Turned::Full)))
             } else {
                 let blocked = !proc.answering.is_empty();
+                if let OwnerMessage::Pass(pass) = &message {
+                    proc.frame = pass.call.hosted(self, id);
+                }
                 Ok((self.put_in(proc, message, how, owed.take()), blocked))
             }
         })

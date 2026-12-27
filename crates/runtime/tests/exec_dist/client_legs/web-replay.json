@@ -106,11 +106,13 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Gate"
                 },
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Workflow"
                 }
               ],
@@ -193,6 +195,7 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Gate"
                 }
               ],
@@ -241,6 +244,7 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Workflow"
                 }
               ],
@@ -295,11 +299,13 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Gate"
                 },
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Workflow"
                 }
               ],
@@ -644,11 +650,13 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Gate"
                 },
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Workflow"
                 }
               ],
@@ -731,6 +739,7 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Gate"
                 }
               ],
@@ -779,6 +788,7 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Workflow"
                 }
               ],
@@ -833,11 +843,13 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Gate"
                 },
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Workflow"
                 }
               ],
@@ -1267,11 +1279,13 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Gate"
                 },
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Workflow"
                 }
               ],
@@ -1354,6 +1368,7 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Gate"
                 }
               ],
@@ -1402,6 +1417,7 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Workflow"
                 }
               ],
@@ -1456,11 +1472,13 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Gate"
                 },
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Workflow"
                 }
               ],
@@ -1805,11 +1823,13 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Gate"
                 },
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Workflow"
                 }
               ],
@@ -1892,6 +1912,7 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Gate"
                 }
               ],
@@ -1940,6 +1961,7 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Workflow"
                 }
               ],
@@ -1994,11 +2016,13 @@
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Gate"
                 },
                 {
                   "event": "INIT",
                   "from": "",
+                  "renders": [],
                   "trait": "Workflow"
                 }
               ],
@@ -4407,6 +4431,7 @@
             {
               "event": "READ",
               "from": "",
+              "renders": [],
               "trait": "Stats"
             }
           ],
@@ -4785,6 +4810,7 @@
             {
               "event": "READ",
               "from": "",
+              "renders": [],
               "trait": "Stats"
             }
           ],
@@ -4975,6 +5001,7 @@
             {
               "event": "CHECK",
               "from": "",
+              "renders": [],
               "trait": "Page"
             }
           ],
@@ -5118,6 +5145,7 @@
             {
               "event": "READ",
               "from": "",
+              "renders": [],
               "trait": "Stats"
             }
           ],
@@ -5331,6 +5359,7 @@
             {
               "event": "CHECK",
               "from": "",
+              "renders": [],
               "trait": "Page"
             }
           ],
@@ -5499,6 +5528,7 @@
             {
               "event": "READ",
               "from": "",
+              "renders": [],
               "trait": "Stats"
             }
           ],
@@ -5658,6 +5688,7 @@
             {
               "event": "OPEN",
               "from": "",
+              "renders": [],
               "trait": "Lister"
             }
           ],
@@ -5784,6 +5815,7 @@
             {
               "event": "LOAD",
               "from": "open",
+              "renders": [],
               "trait": "Lister"
             }
           ],
@@ -6011,6 +6043,7 @@
             {
               "event": "OPEN",
               "from": "",
+              "renders": [],
               "trait": "Lister"
             }
           ],
@@ -6162,6 +6195,7 @@
             {
               "event": "LOAD",
               "from": "open",
+              "renders": [],
               "trait": "Lister"
             }
           ],

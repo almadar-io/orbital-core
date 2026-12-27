@@ -724,13 +724,15 @@ pub struct StatefulLeg {
 }
 
 /// A trait awaiting a server round trip, keyed by the transition its local run took
-/// (`@almadar/core` `AwaitingTrait`): with `event`, `from` selects that transition's `awaitRender`.
+/// (`@almadar/core` `AwaitingTrait`); `renders` are the `awaitRender` predictions of the arms on `event` from `from`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AwaitingTrait {
     #[serde(rename = "trait")]
     pub trait_name: String,
     pub event: String,
     pub from: String,
+    /// Required on the wire: a kernel that answers no `renders` is a stale build.
+    pub renders: Vec<orbital_core_base::ir::types::AwaitRender>,
 }
 
 /// A trait's `render-ui` repainted because the `@entity` it reads changed: only the slots whose

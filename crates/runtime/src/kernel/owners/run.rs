@@ -589,9 +589,9 @@ impl OwnerPool {
         let mut mailbox = self.mailbox_turn_for(to, kind, process, next.for_ask().cloned());
         if let Some(new) = Arc::get_mut(&mut mailbox) {
             new.origin.join(&next.origin());
-            if let ProcessId::StoreCall(key) = &new.process {
-                if let Some(program) = self.program.upgrade() {
-                    new.origin.join(&program.store_calls.origin(key));
+            if matches!(new.process, ProcessId::StoreCall(_)) {
+                if let Some(asked) = self.procs.with(&new.process, |proc| proc.frame.as_ref().map(|call| call.origin())).flatten() {
+                    new.origin.join(&asked);
                 }
             }
         }

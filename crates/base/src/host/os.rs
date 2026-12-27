@@ -576,6 +576,30 @@ pub fn resolve_credential_segments(
     Ok(resolved)
 }
 
+/// A credential the segments of an `os/send` name: what a host with an asynchronous secret store reads before
+/// [`resolve_credential_segments`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CredentialRead {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// The reads [`resolve_credential_segments`] makes for `args`, in order, or the error it answers before any read.
+pub fn credential_reads(op: OsOp, args: &[crate::value::Value], principal: Option<&str>) -> Result<Vec<CredentialRead>, OsError> {
+    let reads = core::cell::RefCell::new(Vec::new());
+    resolve_credential_segments(
+        op,
+        args,
+        principal,
+        Some(&|name: &str, owner: Option<&str>| {
+            reads.borrow_mut().push(CredentialRead { name: name.to_string(), owner: owner.map(str::to_string) });
+            Ok(Some(String::new()))
+        }),
+    )?;
+    Ok(reads.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

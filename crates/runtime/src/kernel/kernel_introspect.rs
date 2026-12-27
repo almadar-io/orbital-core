@@ -2405,7 +2405,7 @@ impl RuntimeKernel {
         let frames = self.records.count(|record| record.frames.len());
         let states = self.records.state_count();
         let deferred_asks: usize = self.records.deferred_count();
-        let sessions = self.records.count(|record| usize::from(record.identity.is_some()));
+        let sessions = self.records.published_count(|published| published.identity.is_some());
         let ended_sessions = self.sessions.ended_sessions.read().len();
         let mailboxes = self.waiting_messages();
         let deadlines = self.armed_rows();
@@ -2437,9 +2437,9 @@ impl RuntimeKernel {
     fn more_tables(&self) -> Vec<(&'static str, usize)> {
         let session_lives = self.session_lives.life_count();
         let left_waiting = self.session_lives.left_waiting_count();
-        let themes = self.records.count(|record| usize::from(record.theme.is_some()));
-        let locales = self.records.count(|record| usize::from(record.locale.is_some()));
-        let pages = self.records.count(|record| usize::from(record.page.is_some()));
+        let themes = self.records.published_count(|published| published.theme.is_some());
+        let locales = self.records.published_count(|published| published.locale.is_some());
+        let pages = self.records.published_count(|published| published.page.is_some());
         let view_records = self.records.views_retained();
         let view_record_frames = self.records.view_frame_count();
         let view_record_bytes = usize::try_from(self.records.view_frame_bytes()).unwrap_or(usize::MAX);

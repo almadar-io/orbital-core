@@ -2004,11 +2004,28 @@ impl EmbeddedServer {
     /// orbital in the order the kernel lists them, on the frame `entity_id`. The host sends them and chooses nothing.
     pub fn boot_requests(&self, side: orbital_core_base::protocols::ProtocolSide, entity_id: Option<&str>) -> Vec<(String, EventRequest)> {
         let _call = self.kernel.host_drain();
-        let turn = self.kernel.program_turn();
+        let seeds = self.kernel.program_turn().boot_mounts(side);
+        let mut requests = self.mount_requests(seeds, entity_id);
+        for (orbital, request) in &mut requests {
+            self.mint(orbital, request, Some(Minted::Boot), None);
+        }
+        requests
+    }
+
+    /// The requests a client opening `route_path` sends: the route's mounts, one batch per owning orbital. The host sends
+    /// them and groups nothing.
+    pub fn route_requests(&self, route_path: &str) -> Vec<(String, EventRequest)> {
+        let _call = self.kernel.host_drain();
+        let seeds = self.kernel.program_turn().route_mounts(route_path);
+        self.mount_requests(seeds, None)
+    }
+
+    /// `seeds` as one mount request per owning orbital, in the order the seeds list them.
+    fn mount_requests(&self, seeds: Vec<crate::effects::response::MountSeed>, entity_id: Option<&str>) -> Vec<(String, EventRequest)> {
         let mut batches: Vec<(String, Vec<crate::effects::response::MountSeed>)> = Vec::new();
-        for seed in turn.boot_mounts(side) {
+        for seed in seeds {
             let Some(orbital) = self.kernel.orbital_of_trait(&seed.r#trait) else {
-                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %seed.r#trait, "a boot mount names a trait no orbital declares");
+                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %seed.r#trait, "a mount names a trait no orbital declares");
                 continue;
             };
             match batches.iter_mut().find(|(owner, _)| *owner == orbital) {
@@ -2020,8 +2037,7 @@ impl EmbeddedServer {
             .into_iter()
             .map(|(orbital, mount)| {
                 let event = mount.first().map_or("INIT", |seed| seed.event.as_str()).to_string();
-                let mut request = EventRequest { event, mount: Some(mount), entity_id: entity_id.map(str::to_string), payload: Some(Value::object(orbital_core_base::value::ValueMap::new())), ..Default::default() };
-                self.mint(&orbital, &mut request, Some(Minted::Boot), None);
+                let request = EventRequest { event, mount: Some(mount), entity_id: entity_id.map(str::to_string), payload: Some(Value::object(orbital_core_base::value::ValueMap::new())), ..Default::default() };
                 (orbital, request)
             })
             .collect()

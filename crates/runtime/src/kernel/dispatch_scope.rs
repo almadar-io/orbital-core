@@ -181,10 +181,6 @@ pub(super) struct ProcessState {
     /// Frame slot -> the id of the row a carried row named: that trait reads that row under its frame, not the
     /// dispatch's address (G-CROSS-256).
     pub(super) carried_rows: orbital_core_base::collections::HashMap<super::frame_table::FrameSlot, String>,
-    /// The theme key `theme/set` bound (G-CROSS-395).
-    pub(super) theme: Option<Arc<str>>,
-    /// The locale `locale/set` bound (G-CROSS-941).
-    pub(super) locale: Option<Arc<str>>,
     /// What each rendered instance's `@entity` was read from at the last repaint check, by trait then entity id: its
     /// frame versions, its store row and the frame epoch.
     pub(super) repaint_seen: HashMap<String, HashMap<String, super::repaint::Seen>>,
@@ -192,12 +188,6 @@ pub(super) struct ProcessState {
     pub(super) removed_rows: Vec<String>,
     /// Trait -> the payload its composer last composed it with: what its own `@callsitePayload` reads.
     pub(super) composed: HashMap<String, Composed>,
-    /// Who the session is now, once it took part in the identity effects (EXEC-IDENTITY-1).
-    pub(super) identity: Option<super::identity_session::IdentityBinding>,
-    /// The identity entity's write count the row in `identity` was read at; past it the row is not held.
-    identity_row_at: u32,
-    /// The page the session opened by its last route mount (EXEC-DIST-15).
-    pub(super) page: Option<Box<SessionPage>>,
     /// The last keyed delivery refused in this session, until a reader takes it.
     pub(super) key_refused: Option<orbital_core_base::envelope::DeliveryRefused>,
     /// Mem ids a step of this process minted and did not commit, kept for its replay.
@@ -211,9 +201,6 @@ pub(super) struct ProcessState {
     pub(super) renders: crate::render_store::ProcessRenders,
     /// A session's client view: the frames last sent and their version (K5).
     pub(super) view: super::view_record::ProcessView,
-    /// The locale a session's last request entered: what work it starts with no request in hand (a tick, a completion, a
-    /// repaint) reads when no `locale/set` bound one (G-CROSS-992).
-    request_locale: Option<Arc<str>>,
     /// Set, under the record's lock, by the removal that took it out of the table: a writer that found the record
     /// before then looks it up again.
     gone: bool,
@@ -223,12 +210,36 @@ pub(super) struct ProcessState {
     indexed: u8,
 }
 
-/// One process's record behind its own lock.
-type Slot = Arc<RwLock<ProcessState>>;
+/// What a session tells other processes of itself, as it last stood: a value they read without its record.
+#[derive(Clone, Default)]
+pub(super) struct Published {
+    /// Who the session is now, once it took part in the identity effects (EXEC-IDENTITY-1).
+    pub(super) identity: Option<super::identity_session::IdentityBinding>,
+    /// The identity entity's write count the row in `identity` was read at; past it the row is not held.
+    identity_row_at: u32,
+    /// The theme key `theme/set` bound (G-CROSS-395).
+    pub(super) theme: Option<Arc<str>>,
+    /// The locale `locale/set` bound (G-CROSS-941).
+    pub(super) locale: Option<Arc<str>>,
+    /// The locale a session's last request entered: what work it starts with no request in hand (a tick, a completion, a
+    /// repaint) reads when no `locale/set` bound one (G-CROSS-992).
+    request_locale: Option<Arc<str>>,
+    /// The page the session opened by its last route mount (EXEC-DIST-15).
+    pub(super) page: Option<SessionPage>,
+}
+
+/// One process's record behind its own lock, and what it publishes, which is written under that lock.
+#[derive(Default)]
+struct ProcessSlot {
+    state: RwLock<ProcessState>,
+    published: RwLock<Option<Arc<Published>>>,
+}
+
+type Slot = Arc<ProcessSlot>;
 
 /// Every process's record by its key.
 ///
-/// Lock order: the table lock first, then at most one record's lock. A closure runs under its record's lock and never
+/// Lock order: the table lock first, then at most one record's lock, then a published value's. A closure runs under its record's lock and never
 /// calls back into the table. The table lock is held only to find, insert or remove a record, or to walk it one record
 /// at a time, so two processes' commits never wait on each other. The live window table is locked before the table and
 /// never under a record's lock.
@@ -366,7 +377,7 @@ impl ProcessRecords {
     /// `f` over the record of the process `key` names; `None` when it has none.
     pub(super) fn read_at<R>(&self, key: ProcessRef<'_>, f: impl FnOnce(&ProcessState) -> R) -> Option<R> {
         let slot = self.slot(&key)?;
-        let record = slot.read();
+        let record = slot.state.read();
         if record.gone {
             return None;
         }
@@ -381,7 +392,7 @@ impl ProcessRecords {
         if let Some(slot) = self.slot(&key.borrowed()) {
             return slot;
         }
-        let made = || Arc::new(RwLock::new(ProcessState { life: self.lives.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, ..Default::default() }));
+        let made = || Arc::new(ProcessSlot { state: RwLock::new(ProcessState { life: self.lives.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, ..Default::default() }), ..Default::default() });
         self.records.write().entry(key.clone()).or_insert_with(made).clone()
     }
 
@@ -392,7 +403,7 @@ impl ProcessRecords {
         }
         let mut records = self.records.write();
         let Some(slot) = records.get(&key).cloned() else { return };
-        let mut record = slot.write();
+        let mut record = slot.state.write();
         if spent(&record) {
             record.gone = true;
             self.armed.forget(&key, record.life);
@@ -409,7 +420,7 @@ impl ProcessRecords {
     /// [`Self::read`] for a process with no record yet: `f` sees a record that holds nothing.
     pub(super) fn read_or_empty<'a, R>(&self, key: impl Into<ProcessRef<'a>>, f: impl FnOnce(&ProcessState) -> R) -> R {
         let Some(slot) = self.slot(&key.into()) else { return f(&ProcessState::default()) };
-        let record = slot.read();
+        let record = slot.state.read();
         if record.gone {
             drop(record);
             return f(&ProcessState::default());
@@ -420,26 +431,30 @@ impl ProcessRecords {
     /// `f` for every record, with its key.
     pub(super) fn each(&self, mut f: impl FnMut(&ProcessId, &ProcessState)) {
         for (key, slot) in self.records.read().iter() {
-            f(key, &slot.read());
+            f(key, &slot.state.read());
         }
     }
 
     /// The key of the record it wrote; `None` when the session already held `locale`.
     pub(super) fn remember_request_locale(&self, session: &str, locale: &str) -> Option<SessionKey> {
-        if self.read_at(ProcessRef::Session(session), |record| record.request_locale.as_deref() == Some(locale)) == Some(true) {
+        if self.published_at(ProcessRef::Session(session)).is_some_and(|published| published.request_locale.as_deref() == Some(locale)) {
             return None;
         }
         let key = table_key(Some(session))?;
-        self.write(&key, |record| record.request_locale = Some(Arc::from(locale)));
+        self.publish(&key, |published| Arc::make_mut(published.get_or_insert_with(Default::default)).request_locale = Some(Arc::from(locale)));
         Some(key)
     }
 
     pub(super) fn forget_request_locale(&self, session: &str) {
-        self.write_existing(ProcessRef::Session(session), |record| record.request_locale = None);
+        self.republish(ProcessRef::Session(session), |published| {
+            if let Some(now) = published.as_mut().filter(|now| now.request_locale.is_some()) {
+                Arc::make_mut(now).request_locale = None;
+            }
+        });
     }
 
     pub(super) fn request_locale(&self, session: &str) -> Option<Arc<str>> {
-        self.read_at(ProcessRef::Session(session), |record| record.request_locale.clone()).flatten()
+        self.published_at(ProcessRef::Session(session))?.request_locale.clone()
     }
 
     /// Takes away a record a late write made for an ended session. One still holding what the end harvests stays.
@@ -474,7 +489,7 @@ impl ProcessRecords {
     fn write_key<R>(&self, key: &ProcessId, f: impl FnOnce(&mut ProcessState) -> R) -> R {
         loop {
             let slot = self.slot_or_insert(key);
-            let mut record = slot.write();
+            let mut record = slot.state.write();
             if !record.gone {
                 let answer = f(&mut record);
                 self.reindex(key.borrowed(), &mut record);
@@ -487,7 +502,7 @@ impl ProcessRecords {
     pub(super) fn write_existing<R>(&self, key: ProcessRef<'_>, f: impl FnOnce(&mut ProcessState) -> R) -> Option<R> {
         loop {
             let slot = self.slot(&key)?;
-            let mut record = slot.write();
+            let mut record = slot.state.write();
             if !record.gone {
                 let answer = f(&mut record);
                 self.reindex(key, &mut record);
@@ -498,7 +513,47 @@ impl ProcessRecords {
 
     /// Records `page` as the page `session` opened.
     pub(super) fn set_page(&self, session: &SessionKey, page: SessionPage) {
-        self.write(session, |record| record.page = Some(Box::new(page)));
+        self.publish(session, |published| Arc::make_mut(published.get_or_insert_with(Default::default)).page = Some(page));
+    }
+
+    /// What `session` publishes now; its record is not locked.
+    pub(super) fn published(&self, session: &SessionKey) -> Option<Arc<Published>> {
+        self.published_at(ProcessRef::of(session))
+    }
+
+    fn published_at(&self, key: ProcessRef<'_>) -> Option<Arc<Published>> {
+        let slot = self.slot(&key)?;
+        let published = slot.published.read().clone();
+        published
+    }
+
+    /// How many processes publish a value `of` holds of.
+    pub(super) fn published_count(&self, of: impl Fn(&Published) -> bool) -> usize {
+        self.records.read().values().filter(|slot| slot.published.read().as_deref().is_some_and(&of)).count()
+    }
+
+    /// `f` over what `session` publishes, under its record's lock; the record is made when it has none.
+    fn publish<R>(&self, session: &SessionKey, f: impl FnOnce(&mut Option<Arc<Published>>) -> R) -> R {
+        let key = ProcessId::from(session);
+        loop {
+            let slot = self.slot_or_insert(&key);
+            let record = slot.state.write();
+            if !record.gone {
+                return f(&mut slot.published.write());
+            }
+        }
+    }
+
+    /// [`Self::publish`] for a session that has a record: one with none gets none made.
+    fn republish(&self, key: ProcessRef<'_>, f: impl FnOnce(&mut Option<Arc<Published>>)) {
+        loop {
+            let Some(slot) = self.slot(&key) else { return };
+            let record = slot.state.write();
+            if !record.gone {
+                f(&mut slot.published.write());
+                return;
+            }
+        }
     }
 
     /// Forgets the frames at `key` and, when `own`, at `trait_name`, and the carried row, for `row` in the record of
@@ -519,7 +574,7 @@ impl ProcessRecords {
     /// `f` over the record of the process `key` names, made when it has none; a record already there builds no id.
     fn write_at<R>(&self, key: ProcessRef<'_>, f: impl FnOnce(&mut ProcessState) -> R) -> R {
         if let Some(slot) = self.slot(&key) {
-            let mut record = slot.write();
+            let mut record = slot.state.write();
             if !record.gone {
                 let answer = f(&mut record);
                 self.reindex(key, &mut record);
@@ -776,30 +831,34 @@ impl ProcessRecords {
     }
 
     pub(super) fn theme(&self, session: &SessionKey) -> Option<Arc<str>> {
-        self.read(session, |record| record.theme.clone()).flatten()
+        self.published(session)?.theme.clone()
     }
 
     pub(super) fn locale(&self, session: &SessionKey) -> Option<Arc<str>> {
-        self.read(session, |record| record.locale.clone()).flatten()
+        self.published(session)?.locale.clone()
     }
 
     /// Binds `theme` to `session`; `None` unbinds it and creates no record.
     pub(super) fn set_theme(&self, session: &SessionKey, theme: Option<Arc<str>>) {
         match theme {
-            Some(theme) => self.write(session, |record| record.theme = Some(theme)),
-            None => {
-                self.write_existing(ProcessRef::of(session), |record| record.theme = None);
-            }
+            Some(theme) => self.publish(session, |published| Arc::make_mut(published.get_or_insert_with(Default::default)).theme = Some(theme)),
+            None => self.republish(ProcessRef::of(session), |published| {
+                if let Some(now) = published.as_mut().filter(|now| now.theme.is_some()) {
+                    Arc::make_mut(now).theme = None;
+                }
+            }),
         }
     }
 
     /// Binds `locale` to `session`; `None` unbinds it and creates no record.
     pub(super) fn set_locale(&self, session: &SessionKey, locale: Option<Arc<str>>) {
         match locale {
-            Some(locale) => self.write(session, |record| record.locale = Some(locale)),
-            None => {
-                self.write_existing(ProcessRef::of(session), |record| record.locale = None);
-            }
+            Some(locale) => self.publish(session, |published| Arc::make_mut(published.get_or_insert_with(Default::default)).locale = Some(locale)),
+            None => self.republish(ProcessRef::of(session), |published| {
+                if let Some(now) = published.as_mut().filter(|now| now.locale.is_some()) {
+                    Arc::make_mut(now).locale = None;
+                }
+            }),
         }
     }
 
@@ -809,15 +868,15 @@ impl ProcessRecords {
 
     /// Reads the identity binding of `session` in place; `None` when it has none.
     pub(super) fn identity_with<R>(&self, session: &SessionKey, f: impl FnOnce(&super::identity_session::IdentityBinding) -> R) -> Option<R> {
-        self.read(session, |record| self.held_identity(record, f)).flatten()
+        self.held_identity(&*self.published(session)?, f)
     }
 
-    /// `f` over `record`'s binding, its row left out when the identity entity was written since it was read: no writer
+    /// `f` over `published`'s binding, its row left out when the identity entity was written since it was read: no writer
     /// reaches into another process's record to drop it (EXEC-IDENTITY-1).
-    fn held_identity<R>(&self, record: &ProcessState, f: impl FnOnce(&super::identity_session::IdentityBinding) -> R) -> Option<R> {
+    fn held_identity<R>(&self, published: &Published, f: impl FnOnce(&super::identity_session::IdentityBinding) -> R) -> Option<R> {
         use super::identity_session::IdentityBinding;
-        match record.identity.as_ref()? {
-            IdentityBinding::Subject { subject, user: Some(_) } if record.identity_row_at != self.identity_writes() => {
+        match published.identity.as_ref()? {
+            IdentityBinding::Subject { subject, user: Some(_) } if published.identity_row_at != self.identity_writes() => {
                 Some(f(&IdentityBinding::Subject { subject: Arc::clone(subject), user: None }))
             }
             binding => Some(f(binding)),
@@ -831,10 +890,11 @@ impl ProcessRecords {
     /// Binds `binding` to `session`; answers what it was bound to before.
     pub(super) fn set_identity(&self, session: &SessionKey, binding: super::identity_session::IdentityBinding) -> Option<super::identity_session::IdentityBinding> {
         let at = self.identity_writes();
-        self.write(session, |record| {
-            let previous = self.held_identity(record, Clone::clone);
-            record.identity = Some(binding);
-            record.identity_row_at = at;
+        self.publish(session, |published| {
+            let published = Arc::make_mut(published.get_or_insert_with(Default::default));
+            let previous = self.held_identity(published, Clone::clone);
+            published.identity = Some(binding);
+            published.identity_row_at = at;
             previous
         })
     }
@@ -844,20 +904,20 @@ impl ProcessRecords {
     /// otherwise only the session's own cold binding of `subject` takes the row.
     pub(super) fn keep_identity_row(&self, session: &SessionKey, subject: &Arc<str>, row: std::borrow::Cow<'_, orbital_core_base::value::Value>, since: u32, signs_in: bool) {
         use super::identity_session::IdentityBinding;
+        let kept = |published: &mut Published| {
+            published.identity = Some(IdentityBinding::Subject { subject: Arc::clone(subject), user: Some(row.into_owned()) });
+            published.identity_row_at = since;
+        };
         if signs_in {
-            self.write(session, |record| {
-                record.identity = Some(IdentityBinding::Subject { subject: Arc::clone(subject), user: Some(row.into_owned()) });
-                record.identity_row_at = since;
-            });
+            self.publish(session, |published| kept(Arc::make_mut(published.get_or_insert_with(Default::default))));
             return;
         }
-        self.write_existing(ProcessRef::of(session), |record| {
-            let stale = record.identity_row_at != self.identity_writes();
-            if let Some(IdentityBinding::Subject { subject: held, user }) = record.identity.as_mut() {
-                if held == subject && (user.is_none() || stale) {
-                    *user = Some(row.into_owned());
-                    record.identity_row_at = since;
-                }
+        self.republish(ProcessRef::of(session), |published| {
+            let takes = published.as_deref().is_some_and(|now| {
+                matches!(&now.identity, Some(IdentityBinding::Subject { subject: held, user }) if held == subject && (user.is_none() || now.identity_row_at != self.identity_writes()))
+            });
+            if let Some(now) = published.as_mut().filter(|_| takes) {
+                kept(Arc::make_mut(now));
             }
         });
     }
@@ -868,23 +928,32 @@ impl ProcessRecords {
             Some(previous) => {
                 self.set_identity(session, previous);
             }
-            None => {
-                self.write_existing(ProcessRef::of(session), |record| record.identity = None);
-            }
+            None => self.republish(ProcessRef::of(session), |published| {
+                if let Some(now) = published.as_mut().filter(|now| now.identity.is_some()) {
+                    Arc::make_mut(now).identity = None;
+                }
+            }),
         }
     }
 
     /// Takes every session's identity binding from `other`, as a fork starts with them.
     pub(super) fn copy_identities_from(&self, other: &ProcessRecords) {
-        let mut bound: Vec<(SessionKey, super::identity_session::IdentityBinding)> = Vec::new();
-        other.each(|process, record| bound.extend(process.session().zip(other.held_identity(record, Clone::clone))));
+        let bound: Vec<(SessionKey, super::identity_session::IdentityBinding)> = other
+            .records
+            .read()
+            .iter()
+            .filter_map(|(process, slot)| {
+                let published = slot.published.read().clone()?;
+                Some((process.session()?, other.held_identity(&published, Clone::clone)?))
+            })
+            .collect();
         for (session, binding) in bound {
             self.set_identity(&session, binding);
         }
     }
 
     pub(super) fn page(&self, session: &SessionKey) -> Option<SessionPage> {
-        self.read(session, |record| record.page.as_deref().cloned()).flatten()
+        self.published(session)?.page.clone()
     }
 
     pub(super) fn has_composed(&self, session: &SessionKey, trait_name: &str) -> bool {
@@ -968,9 +1037,10 @@ impl ProcessRecords {
         };
         // Before the wait below: the clock takes no row of a process that is gone.
         self.armed.forget(&key, made);
-        let mut record = slot.write();
+        let mut record = slot.state.write();
         let taken = std::mem::take(&mut *record);
         record.gone = true;
+        *slot.published.write() = None;
         self.armed.forget(&key, taken.life);
         self.unindex_facts(&key, taken.life);
         drop(record);
@@ -1050,7 +1120,7 @@ impl ProcessRecords {
             }
             #[cfg(test)]
             self.visit_fact_holder();
-            slot.read().states.get_state(trait_name, Some(&**row)).is_some_and(|state| runs(&state.current_state))
+            slot.state.read().states.get_state(trait_name, Some(&**row)).is_some_and(|state| runs(&state.current_state))
         })
     }
 
@@ -1783,6 +1853,35 @@ mod session_end_tests {
         assert_eq!(holds_viewer(&kernel, &key("ana")), [false; 4]);
     }
 
+    #[test]
+    fn a_sessions_published_values_are_read_without_its_record() {
+        let kernel = kernel();
+        let session = bind_viewer(&kernel, &kernel.host_turn(Some("ana")));
+        kernel.records.remember_request_locale("ana", "sl");
+        let (done, waited) = std::sync::mpsc::channel();
+        let answered = kernel.records.write(&session, |_| {
+            let (kernel, session) = (Arc::clone(&kernel), session.clone());
+            std::thread::spawn(move || {
+                let read = (holds_viewer(&kernel, &session), kernel.records.request_locale("ana"));
+                done.send(read).expect("the test still listens");
+            });
+            waited.recv_timeout(std::time::Duration::from_secs(5)).ok()
+        });
+        assert_eq!(answered, Some(([true; 4], Some(Arc::from("sl")))), "the read waited on ana's record");
+    }
+
+    #[test]
+    fn a_revived_session_publishes_nothing_of_its_ended_life() {
+        let kernel = kernel();
+        bind_viewer(&kernel, &kernel.host_turn(Some("ana")));
+        kernel.free_session("ana");
+        kernel.revive_session("ana");
+        let ana = key("ana");
+        assert!(kernel.records.identity(&ana).is_none() && kernel.records.page(&ana).is_none());
+        bind_viewer(&kernel, &kernel.host_turn(Some("ana")));
+        assert!(kernel.records.identity(&ana).is_some() && kernel.records.page(&ana).is_some(), "control: the new life publishes");
+    }
+
     /// Puts one entry in each of the four tables of `session`'s record: its mount, postponed mail, deadlines and deferred asks.
     fn fill_record(kernel: &RuntimeKernel, session: &SessionKey) {
         let row = || ("T".to_string(), "r1".to_string());
@@ -1910,7 +2009,7 @@ mod session_end_tests {
             .read()
             .iter()
             .flat_map(|(owner, record)| {
-                let removed = record.read().removed_rows.len();
+                let removed = record.state.read().removed_rows.len();
                 std::iter::repeat_n(owner.viewer_id().map(str::to_string), removed)
             })
             .collect()
@@ -2424,7 +2523,7 @@ mod session_end_tests {
         let ana = key("ana");
         let process = ProcessRef::of(&ana);
         let slot = kernel.records.slot(&process).expect("the record");
-        let held = slot.read();
+        let held = slot.state.read();
         let ending = Arc::clone(&kernel);
         let end = std::thread::spawn(move || end_session_tables(&ending, "ana"));
         let bound = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -2666,7 +2765,7 @@ mod deadline_index_tests {
         armed(&records, "ana", "old", 10.0);
         let ana = key("ana");
         let slot = records.slot(&ProcessRef::of(&ana)).expect("the record");
-        let step = slot.read();
+        let step = slot.state.read();
         let ending = Arc::clone(&records);
         let end = std::thread::spawn(move || ending.drop_process(ProcessRef::of(&key("ana"))).is_some());
         let bound = std::time::Instant::now() + std::time::Duration::from_secs(10);

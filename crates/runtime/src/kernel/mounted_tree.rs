@@ -184,18 +184,12 @@ impl crate::kernel::Turn<'_> {
 
     /// The page this thread's session last opened by a route mount.
     pub fn session_page(&self) -> Option<Arc<str>> {
-        self.kernel()
-            .records
-            .read(&self.session_key()?, |record| record.page.as_ref().map(|opened| Arc::clone(&opened.page)))
-            .flatten()
+        self.kernel().records.published(&self.session_key()?)?.page.as_ref().map(|opened| Arc::clone(&opened.page))
     }
 
     /// The route this thread's session last opened a page by.
     pub fn session_route(&self) -> Option<Arc<str>> {
-        self.kernel()
-            .records
-            .read(&self.session_key()?, |record| record.page.as_ref().map(|opened| Arc::clone(&opened.route)))
-            .flatten()
+        self.kernel().records.published(&self.session_key()?)?.page.as_ref().map(|opened| Arc::clone(&opened.route))
     }
 
     /// The payload a mount or lifecycle request runs with and is checked against (EXEC-SEED-7, EXEC-DIST-15): the params
