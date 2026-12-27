@@ -1898,7 +1898,7 @@ mod clock_tests {
             kernel.deadlines.sooner.load(std::sync::atomic::Ordering::SeqCst) - before
         };
         let leave = || records.restore_instances(&home, &[at("gone")]);
-        let commit = |from: &str| ProvisionalCommit { trait_name: "Pulse".into(), entity_id: "r".into(), from: at(from), to: "gone".into(), entity_before: SharedEntity::null(), process: Some(home.clone()) };
+        let commit = |from: &str| ProvisionalCommit { trait_name: "Pulse".into(), entity_id: "r".into(), from: at(from), to: "gone".into(), entity_before: SharedEntity::null(), process: Some(home.clone()), step: 1 };
         let step = |to: &str| records.write_instance(&home, "Pulse", "r", |states| states.commit_transition(&def, Some("r"), to, 0)).unwrap();
 
         assert_eq!(noted(&leave), 0, "a restore into a state it does not run in");

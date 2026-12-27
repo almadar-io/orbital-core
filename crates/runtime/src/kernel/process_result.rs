@@ -44,6 +44,9 @@ pub struct ProcessEventResult {
     /// Who the step ran as, for the answer's doors (EXEC-FIELD-3).
     pub ran_as: crate::kernel::RunViewer,
 
+    /// Its place in the order its process ran its steps, taken as it committed; 0 for a step that is not numbered.
+    pub step: u64,
+
     /// Whether the transition was executed.
     pub executed: bool,
 

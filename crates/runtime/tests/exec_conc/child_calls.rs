@@ -310,6 +310,59 @@ fn children_whose_second_reply_lands_first_report_in_declared_order() {
     assert_eq!(steps(&second_child_answered_first()), alone);
 }
 
+/// [`ordered_program`] whose two rows each tell one `Board` when their read has landed, each by an event of its own.
+fn told_program() -> OrbitalSchema {
+    let mut program = serde_json::to_value(ordered_program(false)).unwrap();
+    let work = &mut program["orbitals"][2];
+    for (at, told) in [(1, "WORKER_READ"), (2, "OTHER_READ")] {
+        work["traits"][at]["emits"] = json!([{ "event": told, "scope": "external", "payloadSchema": [] }]);
+        work["traits"][at]["stateMachine"]["transitions"][1]["effects"] = json!([["emit", told, {}]]);
+    }
+    let from = |reader: &str, event: &str| json!({ "event": event, "triggers": event, "source": { "kind": "trait", "trait": reader } });
+    let step = |from: &str, event: &str, to: &str| json!({ "from": from, "to": to, "event": event });
+    work["traits"].as_array_mut().unwrap().push(json!({ "name": "Board", "linkedEntity": "Job",
+        "listens": [from("Worker", "WORKER_READ"), from("Other", "OTHER_READ")],
+        "stateMachine": { "states": [{ "name": "waiting", "isInitial": true }, { "name": "half" }, { "name": "full" }], "transitions": [
+            step("waiting", "WORKER_READ", "half"), step("waiting", "OTHER_READ", "half"),
+            step("half", "WORKER_READ", "full"), step("half", "OTHER_READ", "full")] } }));
+    work["pages"][1]["traits"].as_array_mut().unwrap().push(json!({ "ref": "Board" }));
+    from_json_value(&program).unwrap()
+}
+
+/// `GO` of [`told_program`], the reads answered in the order `drivers` names: the `Board`'s steps as the dispatch
+/// reports them, and the state the `Board` is left in.
+fn board_told(drivers: [&str; 2]) -> (Vec<(String, String)>, String) {
+    let served = served_with(told_program());
+    let done = go(&served, "told-message");
+    until("both children's reads are in flight", || served.asked.lock().unwrap().len() == 2);
+    let ask_of = |driver: &str| served.asked.lock().unwrap().iter().find(|(_, site)| site.trait_name == driver).cloned().unwrap_or_else(|| panic!("no ask of {driver}"));
+    let board = || served.kernel.program_turn().get_state("Board", None).map(|s| s.current_state).unwrap_or_default();
+    let (key, site) = ask_of(drivers[0]);
+    complete(&served, key, site);
+    until("the board heard the first read", || board() == "half");
+    let (key, site) = ask_of(drivers[1]);
+    complete(&served, key, site);
+    let outcomes = done.recv_timeout(BOUND).expect("GO ended").expect("GO succeeded");
+    let told = steps(&outcomes).into_iter().filter(|(t, ..)| t == "Board").map(|(_, event, to)| (event, to)).collect();
+    (told, board())
+}
+
+// EXEC-CONC-1a: one instance's own steps are reported in the order it ran them, so the last one a dispatch reports is
+// the state, and the drawing, the instance is left with.
+#[test]
+fn two_children_that_step_one_instance_report_its_steps_in_the_order_it_ran_them() {
+    let (told, left) = board_told(["NotesDriver", "RowsDriver"]);
+    assert_eq!(left, "full");
+    assert_eq!(told, [("OTHER_READ".to_string(), "half".to_string()), ("WORKER_READ".to_string(), "full".to_string())]);
+}
+
+#[test]
+fn control_two_children_answered_in_declared_order_report_one_instance_the_same_way() {
+    let (told, left) = board_told(["RowsDriver", "NotesDriver"]);
+    assert_eq!(left, "full");
+    assert_eq!(told, [("WORKER_READ".to_string(), "half".to_string()), ("OTHER_READ".to_string(), "full".to_string())]);
+}
+
 /// `GO` begun on a host's thread with no viewer: a message to the program's mailbox.
 fn go_program(served: &Served) -> Receiver<Result<DispatchOutcomes, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -347,4 +400,109 @@ fn a_program_dispatch_whose_worklist_reaches_two_keyed_rows_runs_them_as_childre
     });
     let outcomes = ended.into_inner().unwrap().unwrap().expect("GO succeeded");
     assert_eq!(got(&outcomes), 2, "each row's fetch answered on its own route: {:?}", steps(&outcomes));
+}
+
+/// [`told_program`] with every trait on the `boot` page, so `GO` is a program dispatch and each child steps `Board` in
+/// place in the program's process (a viewer's children would call it, and a parked called unit holds its instance).
+/// `Board`'s first step reads a `Slow` row from a driver that answers later; every arm draws the state it enters.
+fn parked_board_program() -> OrbitalSchema {
+    let mut program = serde_json::to_value(told_program()).unwrap();
+    let work = &mut program["orbitals"][2];
+    work["pages"] = json!([{ "name": "Work", "path": "", "protocol": "boot",
+        "traits": [{ "ref": "Desk" }, { "ref": "Worker" }, { "ref": "Other" }, { "ref": "Board" }] }]);
+    let draw = |state: &str| json!(["render-ui", "main", { "type": "typography", "content": format!("board-{state}") }]);
+    let read = json!(["fetch", "Slow", { "id": "s1", "emit": { "success": "SEEN", "failure": "LOST" } }]);
+    let arm = |from: &str, event: &str, to: &str, effects: Vec<serde_json::Value>| json!({ "from": from, "to": to, "event": event, "effects": effects });
+    work["traits"][3]["stateMachine"] = json!({
+        "states": [{ "name": "waiting", "isInitial": true }, { "name": "half" }, { "name": "ready" }, { "name": "full" }],
+        "transitions": [
+            arm("waiting", "WORKER_READ", "half", vec![read.clone(), draw("half")]),
+            arm("waiting", "OTHER_READ", "half", vec![read.clone(), draw("half")]),
+            arm("half", "SEEN", "ready", vec![draw("ready")]),
+            arm("half", "WORKER_READ", "full", vec![draw("full")]),
+            arm("half", "OTHER_READ", "full", vec![draw("full")]),
+            arm("ready", "WORKER_READ", "full", vec![draw("full")]),
+            arm("ready", "OTHER_READ", "full", vec![draw("full")]),
+        ] });
+    let orbitals = program["orbitals"].as_array_mut().unwrap();
+    orbitals.push(json!({ "name": "Slows",
+        "entity": { "name": "Slow", "persistence": "persistent", "store": "Lag", "read_policy": true,
+            "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+        "traits": [], "pages": [] }));
+    orbitals.push(driver("Lag", "Held", false));
+    from_json_value(&program).unwrap()
+}
+
+/// What one run of [`parked_board_program`] reports of `Board`: each executed step, the drawing of the last one, and
+/// the state `Board` is left in.
+struct BoardRun {
+    told: Vec<(String, String)>,
+    last_drawing: String,
+    left: String,
+}
+
+/// `GO` of [`parked_board_program`]: `first`'s read is answered, `Board` takes its first step and parks on its own read;
+/// with `read_first` that read is answered (and `Board` hears it) before `second`'s read is, else after `second`'s child
+/// has stepped `Board` past it.
+fn parked_board_told(first: &str, second: &str, read_first: bool) -> BoardRun {
+    let served = served_with(parked_board_program());
+    let done = go_program(&served);
+    let asks = |driver: &str| served.asked.lock().unwrap().iter().find(|(_, site)| site.trait_name == driver).cloned();
+    let answer = |driver: &str| {
+        until(&format!("{driver} was asked"), || asks(driver).is_some());
+        let (key, site) = asks(driver).unwrap();
+        complete(&served, key, site);
+    };
+    let board = || served.kernel.program_turn().get_state("Board", None).map(|s| s.current_state).unwrap_or_default();
+    until("both children's reads are in flight", || served.asked.lock().unwrap().len() == 2);
+    answer(first);
+    until("Board's own read is in flight", || asks("LagDriver").is_some());
+    assert_eq!(board(), "half", "Board's first transition is committed while its step waits");
+    if read_first {
+        answer("LagDriver");
+        until("Board heard its own read", || board() == "ready");
+        answer(second);
+    } else {
+        answer(second);
+        until("the second child stepped Board while its first step was parked", || board() == "full");
+        assert!(done.try_recv().is_err(), "the dispatch ended before Board's read was answered");
+        answer("LagDriver");
+    }
+    let outcomes = done.recv_timeout(BOUND).expect("GO ended").expect("GO succeeded");
+    let told = steps(&outcomes).into_iter().filter(|(t, ..)| t == "Board").map(|(_, event, to)| (event, to)).collect();
+    let last_drawing = outcomes.iter().rev().find(|(t, r)| t == "Board" && r.executed).map(|(_, r)| format!("{:?}", r.effect_results)).unwrap_or_default();
+    BoardRun { told, last_drawing, left: board() }
+}
+
+fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter().map(|(event, to)| (event.to_string(), to.to_string())).collect()
+}
+
+fn assert_ends_full(run: &BoardRun) {
+    assert_eq!(run.left, "full");
+    assert_eq!(run.told.last().map(|(_, to)| to.as_str()), Some("full"), "the last reported step is stale: {:?}", run.told);
+    assert!(run.last_drawing.contains("board-full"), "the last reported drawing is stale: {}", run.last_drawing);
+}
+
+// EXEC-CONC-1a: the first child's own step of `Board` commits, then parks on a read; the second child steps `Board`
+// before that read is answered. The order is the order of the commits.
+#[test]
+fn a_step_parked_on_its_own_read_is_reported_before_the_step_that_ran_meanwhile() {
+    let run = parked_board_told("RowsDriver", "NotesDriver", false);
+    assert_ends_full(&run);
+    assert_eq!(run.told, pairs(&[("WORKER_READ", "half"), ("OTHER_READ", "full")]));
+}
+
+#[test]
+fn a_second_childs_parked_step_is_reported_before_the_first_childs_step_that_ran_meanwhile() {
+    let run = parked_board_told("NotesDriver", "RowsDriver", false);
+    assert_ends_full(&run);
+    assert_eq!(run.told, pairs(&[("OTHER_READ", "half"), ("WORKER_READ", "full")]));
+}
+
+#[test]
+fn control_a_parked_step_answered_before_its_sibling_reports_in_declared_order() {
+    let run = parked_board_told("RowsDriver", "NotesDriver", true);
+    assert_ends_full(&run);
+    assert_eq!(run.told, pairs(&[("WORKER_READ", "half"), ("SEEN", "ready"), ("OTHER_READ", "full")]));
 }

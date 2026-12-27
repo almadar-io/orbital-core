@@ -266,6 +266,7 @@ fn a_frame_answer_names_moved_states_only() {
 fn empty_result(new_state: &str, executed: bool) -> ProcessEventResult {
     ProcessEventResult {
         ran_as: Default::default(),
+        step: 0,
         cost: None,
         notices: Vec::new(),
         event: None,

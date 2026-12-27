@@ -925,6 +925,14 @@ impl crate::kernel::Turn<'_> {
             return;
         }
         c.run.outcomes.extend(outcomes);
+        self.take_finished(c);
+        if c.children.is_empty() {
+            own_steps_in_order(&mut c.run.outcomes);
+        }
+    }
+
+    /// Takes the outcomes of every child kept finished that no earlier sibling still runs before.
+    fn take_finished(&self, c: &mut DispatchContinuation) {
         while let Some(at) = c.children.iter().enumerate().min_by_key(|(_, child)| child.dispatch_id()).map(|(at, _)| at).filter(|at| RuntimeKernel::finished_child(&c.children[*at])) {
             if let Some(mut held) = c.children.remove(at) {
                 c.run.outcomes.extend(std::mem::take(&mut held.run.outcomes));
@@ -1118,6 +1126,32 @@ impl crate::kernel::Turn<'_> {
     pub(crate) fn end_store_call(&self, key: &str) {
         self.exit_store_call(key);
     }
+}
+
+/// Children step one instance in the order they reach it, and their outcomes are joined in declared order: puts each
+/// instance's own steps back in the order it ran them, on the places its steps hold (EXEC-CONC-1a).
+fn own_steps_in_order(outcomes: &mut DispatchOutcomes) {
+    let instance = |at: usize| (outcomes[at].0.as_str(), outcomes[at].1.state_entity_id.as_str());
+    let mut places: Vec<usize> = (0..outcomes.len()).filter(|at| outcomes[*at].1.step != 0).collect();
+    places.sort_by(|a, b| instance(*a).cmp(&instance(*b)).then(a.cmp(b)));
+    let mut order: Vec<usize> = (0..outcomes.len()).collect();
+    let mut moved = false;
+    for held in places.chunk_by(|a, b| instance(*a) == instance(*b)) {
+        if held.is_sorted_by_key(|at| outcomes[*at].1.step) {
+            continue;
+        }
+        let mut ran = held.to_vec();
+        ran.sort_by_key(|at| outcomes[*at].1.step);
+        for (place, from) in held.iter().zip(ran) {
+            order[*place] = from;
+        }
+        moved = true;
+    }
+    if !moved {
+        return;
+    }
+    let mut taken: Vec<_> = std::mem::take(outcomes).into_iter().map(Some).collect();
+    outcomes.extend(order.into_iter().filter_map(|from| taken[from].take()));
 }
 
 #[cfg(test)]

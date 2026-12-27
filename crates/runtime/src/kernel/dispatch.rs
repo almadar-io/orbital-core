@@ -344,6 +344,11 @@ impl crate::kernel::Turn<'_> {
         Some(self.kernel().records.write_instance(&process, trait_name, row, f))
     }
 
+    /// The number of the step just run on `trait_name`'s instance `row`, among those its process ran.
+    pub(super) fn number_step(&self, trait_name: &str, row: &str) -> u64 {
+        self.row_process(trait_name, row).map_or(0, |process| self.kernel().records.number_step(process.borrowed()))
+    }
+
     /// The one context every step reads (EXEC-STEP-1a): the dispatch stamp, the viewer, locale, theme, pages and the
     /// trait's `config`, with the kernel's hooks. A transition, a tick and a listener's `when` guard all build it here;
     /// each adds only what it alone holds (entity, dispatch view, callsite).
@@ -683,6 +688,7 @@ impl crate::kernel::Turn<'_> {
             drop(unit_steps);
             return Ok(ProcessEventResult {
                 ran_as: self.run_viewer(),
+                step: 0,
                 cost: None,
                 notices: Vec::new(),
                 event: None,
@@ -710,8 +716,11 @@ impl crate::kernel::Turn<'_> {
                 callsite_payload: None,
             });
         }
+        let mut step = 0;
         if result.executed {
-            match (replay.as_mut().and_then(|r| r.commit.take()), &result.new_state) {
+            let committed = replay.as_mut().and_then(|r| r.commit.take());
+            step = committed.as_ref().map_or(0, |commit| commit.step);
+            match (committed, &result.new_state) {
                 (Some(commit), Some(new_state)) => self.kernel().commit_replayed(commit, new_state, ctx.now_millis() as i64),
                 (Some(commit), None) => self.kernel().return_unmoved(&commit),
                 (None, Some(new_state)) => {
@@ -720,6 +729,9 @@ impl crate::kernel::Turn<'_> {
                         .map_err(|e| KernelError::Internal(e.to_string()))?;
                 }
                 (None, None) => {}
+            }
+            if step == 0 {
+                step = self.number_step(trait_name, entity_id);
             }
         }
 
@@ -802,6 +814,7 @@ impl crate::kernel::Turn<'_> {
                     to: new_state,
                     entity_before,
                     process: self.row_process(trait_name, entity_id),
+                    step,
                 });
                 return Err(Fault::Suspended);
             }
@@ -823,6 +836,7 @@ impl crate::kernel::Turn<'_> {
 
             Ok(ProcessEventResult {
                 ran_as: self.run_viewer(),
+                step,
                 cost: None,
                 notices: Vec::new(),
                 executed: true,
@@ -928,6 +942,7 @@ impl crate::kernel::Turn<'_> {
 
             Ok(ProcessEventResult {
                 ran_as: self.run_viewer(),
+                step: self.number_step(trait_name, entity_id),
                 cost: None,
                 notices: Vec::new(),
                 event: None,

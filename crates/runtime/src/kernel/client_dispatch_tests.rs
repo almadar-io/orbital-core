@@ -923,6 +923,7 @@ fn apply_server_response_dedupes_locally_delivered_echo() {
 fn already_delivered_from_includes_local_emits_and_seed() {
     let mut result = ProcessEventResult {
         ran_as: Default::default(),
+        step: 0,
         cost: None,
         notices: Vec::new(),
         event: None,

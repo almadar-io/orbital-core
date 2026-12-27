@@ -183,6 +183,8 @@ pub(super) struct ProcessState {
     pub(super) key_refused: Option<orbital_core_base::envelope::DeliveryRefused>,
     /// Mem ids a step of this process minted and did not commit, kept for its replay.
     pub(super) mem_spare: std::collections::VecDeque<i64>,
+    /// The number of the last step this process ran, above the last of any record before it (EXEC-CONC-1a).
+    pub(super) steps: u64,
     /// A store call's life; empty for every other process.
     pub(super) frame: FrameLife,
     /// The trait instances this process owns, by `(trait, row)`: no session is part of a key, the record is the owner.
@@ -209,6 +211,8 @@ type Slot = Arc<RwLock<ProcessState>>;
 #[derive(Default)]
 pub(super) struct ProcessRecords {
     records: RwLock<hashbrown::HashMap<ProcessId, Slot>>,
+    /// How many records were made: a record made again numbers its steps above those of the one before it.
+    made: std::sync::atomic::AtomicU64,
     /// Each client session's numbered live frames, by session id, outside the records: the session's stream door and the
     /// publish path write them, its end takes them (EXEC-DIST-9). Whether a session exists is not read from it.
     live_windows: RwLock<HashMap<String, orbital_core_base::sync::Mutex<super::LiveFrames>>>,
@@ -348,7 +352,15 @@ impl ProcessRecords {
         if let Some(slot) = self.slot(&key.borrowed()) {
             return slot;
         }
-        self.records.write().entry(key.clone()).or_default().clone()
+        let mut records = self.records.write();
+        if let Some(slot) = records.get(&key.borrowed()) {
+            return slot.clone();
+        }
+        let made = self.made.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let slot = Slot::default();
+        slot.write().steps = made << 32;
+        records.insert(key.clone(), slot.clone());
+        slot
     }
 
     /// Takes the record `key` names out of the table when `spent` holds of it, decided under the record's lock.
@@ -500,6 +512,15 @@ impl ProcessRecords {
     /// Commits the replayed step of `commit` to `new_state` at `at_millis` in the record of `process`, unless the trait moved.
     pub(super) fn commit_replayed_in(&self, process: ProcessRef<'_>, commit: &ProvisionalCommit, new_state: &str, at_millis: i64) {
         self.write_commit(process, commit, |held| held.transition_to(new_state, at_millis));
+    }
+
+    /// Counts one more step of `process`, in its own record.
+    pub(super) fn number_step(&self, process: ProcessRef<'_>) -> u64 {
+        self.write_existing(process, |record| {
+            record.steps += 1;
+            record.steps
+        })
+        .unwrap_or(0)
     }
 
     /// Takes the last refused keyed delivery of the record of `process`.

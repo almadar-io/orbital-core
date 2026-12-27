@@ -713,6 +713,8 @@ pub(crate) struct ProvisionalCommit {
     pub(crate) entity_before: SharedEntity,
     /// The process whose record holds the instance: the one the step committed in.
     pub(super) process: Option<ProcessId>,
+    /// The step's number, taken as it committed: its replay reports the same one.
+    pub(super) step: u64,
 }
 
 /// The leg of a server-backed dispatch that delegated nothing: the host holds the circuit state,
