@@ -108,7 +108,7 @@ impl OwnerPool {
         (reply, waiting)
     }
 
-    pub(super) fn runner(&self) -> Option<Arc<dyn OwnerRunner>> {
+    pub(in crate::kernel) fn runner(&self) -> Option<Arc<dyn OwnerRunner>> {
         self.runner.read().upgrade()
     }
 

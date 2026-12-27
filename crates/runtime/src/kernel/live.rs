@@ -776,10 +776,11 @@ impl RuntimeKernel {
         self.judged_answer(response, client, step)
     }
 
-    /// The answer `caller` is told, always judged: a `wire` request's browser view ([`Self::client_view_for`]); the
+    /// An answer with no dispatch behind it, judged where it is; a finished request's leaves by
+    /// [`crate::kernel::Turn::answer_then`]. Always judged: a `wire` request's browser view ([`Self::client_view_for`]); the
     /// program's own request (no client, no session ran it, no client door) judged for the program
     /// (`@user.program`); any other judged for who asked.
-    pub fn answer_for(&self, response: EventResponse, client: Option<&str>, caller: RequestCaller) -> Result<EventResponse, KernelError> {
+    pub(crate) fn answer_for(&self, response: EventResponse, client: Option<&str>, caller: RequestCaller) -> Result<EventResponse, KernelError> {
         self.answer_in(response, client, caller, None)
     }
 

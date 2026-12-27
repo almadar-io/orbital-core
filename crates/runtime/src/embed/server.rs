@@ -656,11 +656,7 @@ impl Core {
             }
         };
         let Some(start) = posting else {
-            if self.kernel.reads_by_membership() {
-                return self.landed_here(ticket, message.is_none(), |then| self.settle(message, Vec::new(), run, None, caller, then));
-            }
-            let response = self.finished(message, &Vec::new(), &run, None).1;
-            return self.told_now(&Vec::new(), response, &run, caller);
+            return self.landed_here(ticket, message.is_none(), |then| self.settle(message, Vec::new(), run, None, caller, then));
         };
         let token = self.kernel.host_token().ok_or_else(|| dispatch_error(DispatchError::Kernel(KernelError::Internal("the embedded server's kernel has no host runner to park a dispatch's host asks under".to_string()))))?;
         let dispatch = ViewerDispatch::new(request.client_id.clone(), None, start).asked_by_host(token).in_locale(request.locale.as_deref());
@@ -1045,34 +1041,20 @@ impl Core {
         (turn, response)
     }
 
-    /// The answer of a run whose rows are judged where they are.
-    fn told_now(&self, outcomes: &DispatchOutcomes, response: EventResponse, run: &RequestRun, caller: RequestCaller) -> Landed {
-        let client = run.request.client_id.as_deref();
-        let stream = self.kernel.request_stream_items(outcomes, &response, client, caller.wire);
-        Ok((self.done(response, client, caller)?, stream))
-    }
-
     fn settle(&self, message: Option<&crate::kernel::Turn<'_>>, outcomes: DispatchOutcomes, run: Box<RequestRun>, tick: Option<TickAsked>, caller: RequestCaller, then: Concluded) {
         let (turn, response) = self.finished(message, &outcomes, &run, tick.as_ref());
-        if !self.kernel.reads_by_membership() {
-            return then(self, self.told_now(&outcomes, response, &run, caller));
-        }
-        let (client, weak) = (run.request.client_id.clone(), self.weakly());
-        turn.judge_then(
-            move |kernel, step| {
-                let client = client.as_deref();
-                let view = kernel.answer_in(response.clone(), client, caller, Some(step))?;
-                let stream = kernel.request_stream_items_in(&outcomes, &response, client, caller.wire, Some(step));
-                Ok((Self::told(kernel, response.clone(), view, caller), stream))
-            },
-            move |judged| {
-                // The request holds its session until its answer is out.
-                let _run = run;
-                let Some(core) = weak.upgrade() else { return };
-                then(&core, judged.map_err(|refused| dispatch_error(DispatchError::Kernel(refused))));
+        let (client, weak, whole) = (run.request.client_id.clone(), self.weakly(), response.clone());
+        let may_wait = self.kernel.reads_by_membership();
+        turn.answer_then(outcomes, response, client, caller, true, move |judged| {
+            // The request holds its session until its answer is out.
+            let _run = run;
+            let Some(core) = weak.upgrade() else { return };
+            let landed = judged.map(|(view, stream)| (Self::told(&core.kernel, whole, view, caller), stream));
+            then(&core, landed.map_err(|refused| dispatch_error(DispatchError::Kernel(refused))));
+            if may_wait {
                 core.tell_ready();
-            },
-        );
+            }
+        });
     }
 
     /// A request's finished answer, whole (the host makes live items from it). It carries what its caller is told

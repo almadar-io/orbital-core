@@ -5,7 +5,7 @@
 use super::here::{Drained, HereQueue};
 use super::serve::{serve_until, OnIdle, Served};
 use crate::kernel::call::Down;
-use crate::kernel::call::{CallSlot, State, Wake};
+use crate::kernel::call::{CallSlot, Callee, State, Wake};
 #[cfg(feature = "std")]
 use crate::kernel::mount_barrier::{MountLineage, Until};
 use crate::kernel::owners::{ChildWait, OwnerPool};
@@ -132,6 +132,18 @@ pub(in crate::kernel) fn wait_for_reply<T>(pool: Option<&Arc<OwnerPool>>, slot: 
 }
 
 /// A host thread's wait for a session's asked-for end (P-058 L8).
+impl RuntimeKernel {
+    /// What `start` tells its callback, waited for as a host waits for a reply: refused inside a turn unless it is
+    /// already there, and the calling-thread scheduler is served meanwhile.
+    pub fn told_to_host<T: Send + 'static>(&self, start: impl FnOnce(Box<dyn FnOnce(T) + Send>)) -> Result<T, KernelError> {
+        let slot = Arc::new(CallSlot::new("a host's wait for an answer".to_string(), None));
+        let told = Callee::new(Arc::clone(&slot), "the answer was dropped before it was told", "telling the answer panicked");
+        start(Box::new(move |answer| told.answer(Ok(answer))));
+        let landed = if slot.ready() { slot.wait() } else { wait_for_reply(Some(self.owner_pool()), &slot)? };
+        landed.map_err(|down| KernelError::Internal(down.to_string()))
+    }
+}
+
 pub(in crate::kernel) fn wait_for_session_end(pool: &Arc<OwnerPool>, ended: &Arc<CallSlot<()>>) -> Result<(), KernelError> {
     wait_in_place_woken(pool, "a session's asked-for end", || ended.ready(), |wake| ended.when_ready(wake), || ended.wait_landed())
 }

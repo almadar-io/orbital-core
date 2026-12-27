@@ -988,10 +988,17 @@ fn held_message_after(sender: &str, between: impl FnOnce(&RuntimeKernel)) -> Str
 
 /// Who the held message ran as, and the tab each `TOLD` it answered with went to.
 fn held_message_told(sender: &str, between: impl FnOnce(&RuntimeKernel)) -> (String, Vec<(crate::effects::LiveTarget, Option<String>)>) {
-    let served = served_deferring_with(releasing_program(), KernelConfig::default(), |kernel| {
-        identity::enable(kernel, &[]);
+    held_message_among(sender, between, |kernel| {
         identity::sign_in_as(kernel, "s1", "alice", json!({}));
         identity::sign_in_as(kernel, "s2", "bob", json!({}));
+    })
+}
+
+/// [`held_message_told`] with whoever `visitors` signs in.
+fn held_message_among(sender: &str, between: impl FnOnce(&RuntimeKernel), visitors: impl FnOnce(&RuntimeKernel)) -> (String, Vec<(crate::effects::LiveTarget, Option<String>)>) {
+    let served = served_deferring_with(releasing_program(), KernelConfig::default(), |kernel| {
+        identity::enable(kernel, &[]);
+        visitors(kernel);
     });
     let send = |session: &str, event: &str| {
         crate::support::door::run_as(&served.kernel.host_turn(Some(session)), Some(session), "Desk", None, event, Value::Null).unwrap();
@@ -1090,4 +1097,11 @@ fn a_message_held_twice_steps_before_the_ones_that_came_after_it() {
     served.sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))));
     until("every held message stepped", || !served.kernel.owner_work_in_flight() && ["in_order", "overtaken"].contains(&state().as_str()));
     assert_eq!(state(), "in_order");
+}
+
+/// Two signed-out visitors, each in a session of their own: the answer to the held message is its sender's alone.
+#[test]
+fn a_held_message_of_one_signed_out_visitor_answers_that_visitor_alone() {
+    let (_, told) = held_message_among("s2", |_| (), |_| ());
+    assert_eq!(told, [(crate::effects::LiveTarget::Origin, Some("s2".to_string()))]);
 }

@@ -5,6 +5,8 @@
 use std::prelude::v1::*;
 
 use super::*;
+use crate::effects::response::EventResponse;
+use crate::kernel::request::RequestCaller;
 use crate::resumable::{
     accept_into, accept_replies, number_requests, DispatchError, DispatchOutcomes, Exchange, IoAnswer, IoReply, IoRequest, Progress,
     Judgement, ReadInstead, ResolveContinuation, ResolveProgress, ServiceRead, StoreLeg,
@@ -62,7 +64,7 @@ impl RuntimeKernel {
         if !requests.is_empty() {
             return match self.judging_sink() {
                 Some(told) => told(continuation, requests),
-                None => refused("no host takes a judgement's asks"),
+                None => self.answer_judgement(continuation, requests),
             };
         }
         let own = self.self_ref.read().clone();
@@ -71,11 +73,43 @@ impl RuntimeKernel {
         };
         call.when_ready(Box::new(move || {
             let Some(kernel) = own.upgrade() else { return };
-            // A process of its own: it only reads, so no work of the program or of a session holds it up (EXEC-CONC-2).
-            let judging = JUDGEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let process = super::process::ProcessId::StoreCall(format!("judging:{judging}").into());
-            kernel.post_process_run(process, Box::new(move |turn| turn.resume_judgement(continuation, Vec::new())));
+            kernel.post_judging(continuation, Vec::new());
         }));
+    }
+
+    /// Goes on with a judgement in a process of its own: it only reads, so no work of the program or of a session holds
+    /// it up (EXEC-CONC-2).
+    fn post_judging(&self, continuation: ResolveContinuation, replies: Vec<IoReply>) {
+        let judging = JUDGEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let process = super::process::ProcessId::StoreCall(format!("judging:{judging}").into());
+        self.post_process_run(process, Box::new(move |turn| turn.resume_judgement(continuation, replies)));
+    }
+
+    /// A judgement's host asks where the runner answers its kernel's own: as the program's work, on the I/O pool, whose
+    /// jobs never wait (a membership read is a row read, and a job of the waiting lane may wait on this judgement). With
+    /// no runner, or no thread for it, the judgement is dropped, which ends it refused.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn answer_judgement(&self, continuation: ResolveContinuation, requests: Vec<crate::resumable::PendingRequest>) {
+        let refused = |why: &str| tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, why, "rows leaving the kernel could not be judged; they are not sent");
+        let own = self.self_ref.read().clone();
+        let (Some(runner), Some(own)) = (self.owner_pool().runner(), own) else {
+            return refused("no host takes a judgement's asks");
+        };
+        let scope = runner.scope(super::process_drive::AskScopeOf::Program);
+        let answered = move || {
+            let Some(kernel) = own.upgrade() else { return };
+            let ask = super::process_drive::Answering::outside();
+            let replies = crate::resumable::answer_batch(&requests, &|request| scope.answer(&kernel, &ask, request));
+            kernel.post_judging(continuation, replies);
+        };
+        if let Err(error) = crate::os_host::workers::Workers::shared().submit(answered) {
+            refused(&error.to_string());
+        }
+    }
+
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    fn answer_judgement(&self, _: ResolveContinuation, _: Vec<crate::resumable::PendingRequest>) {
+        tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, why = "no host takes a judgement's asks", "rows leaving the kernel could not be judged; they are not sent");
     }
 }
 
@@ -139,6 +173,37 @@ impl crate::kernel::Turn<'_> {
             seeds: None,
             instead: Some(Box::new(ReadInstead::Service(ServiceRead { entity: entity.to_string(), viewer: viewer.cloned() }))),
         })
+    }
+
+    /// The one door a finished request's answer leaves the kernel by, on every host: `told` gets what `caller` is told
+    /// and, for `stream`, the run's entries, each row judged for its receiver (EXEC-FIELD-3). It is told before this
+    /// returns, except in a program whose `@read` names `@held`: a membership may be asked of a store that answers
+    /// later (EXEC-STORE-4).
+    pub fn answer_then(
+        &self,
+        outcomes: DispatchOutcomes,
+        response: EventResponse,
+        client: Option<String>,
+        caller: RequestCaller,
+        stream: bool,
+        told: impl FnOnce(Result<(EventResponse, Vec<crate::effects::StreamItem>), KernelError>) + Send + 'static,
+    ) {
+        let entries = move |kernel: &RuntimeKernel, outcomes: &DispatchOutcomes, response: &EventResponse, client: Option<&str>, step: Option<&BindingContext>| match stream {
+            true => kernel.request_stream_items_in(outcomes, response, client, caller.wire, step),
+            false => Vec::new(),
+        };
+        if !self.kernel().reads_by_membership() {
+            let items = entries(self.kernel(), &outcomes, &response, client.as_deref(), None);
+            return told(self.kernel().answer_in(response, client.as_deref(), caller, None).map(|view| (view, items)));
+        }
+        self.judge_then(
+            move |kernel, step| {
+                let client = client.as_deref();
+                let view = kernel.answer_in(response.clone(), client, caller, Some(step))?;
+                Ok((view, entries(kernel, &outcomes, &response, client, Some(step))))
+            },
+            told,
+        );
     }
 
     /// Judges rows about to leave the kernel with `pass` and tells `done`, at once when every membership read is answered
