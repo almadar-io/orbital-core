@@ -1860,6 +1860,7 @@ fn telling_opener_of(guest: OrbitalSchema, program_opener: bool, session: Option
                     on("BEGUN", json!([["set", "@entity.leg", "@payload.value.leg"]])),
                     on("STEP_BARE", json!([["kernel/submit", "@entity.guest", [{ "commit": { "trait": "Writer", "from": "idle", "event": "WRITE", "payload": {} } }], { "key": "step-bare", "emit": { "success": "TOLD", "failure": "REFUSED" } }]])),
                     on("FINISH", json!([["program/dispatch", "Back.Writer.WRITE", {}, { "guest": "@entity.guest", "lolo": "finish", "plain": true, "leg": "@entity.leg" }, { "emit": { "success": "TOLD", "failure": "REFUSED" } }]])),
+                    on("TELL_BARE", json!([["kernel/submit", "@entity.guest", [{ "commit": { "trait": "Teller", "from": "idle", "event": "TELL", "payload": {} } }], { "key": "tell-bare", "emit": { "success": "TOLD", "failure": "REFUSED" } }]])),
                     on("STEP", json!([["kernel/submit", "@entity.guest", [{ "commit": { "trait": "Writer", "from": "idle", "event": "WRITE", "payload": {}, "leg": "@entity.leg" } }], { "key": "step", "emit": { "success": "DONE", "failure": "REFUSED" } }]])),
                     on("STEP_NAMING", json!([["kernel/submit", "@entity.guest", [{ "commit": { "trait": "Writer", "from": "idle", "event": "WRITE", "payload": {}, "leg": "@payload.leg" } }], { "key": "step-naming", "emit": { "success": "TOLD", "failure": "REFUSED" } }]])),
                     on("FINISH_NAMING",json!([["program/dispatch", "Back.Writer.WRITE", {}, { "guest": "@entity.guest", "lolo": "finish", "plain": true, "leg": "@payload.leg" }, { "emit": { "success": "TOLD", "failure": "REFUSED" } }]])),
@@ -2072,6 +2073,38 @@ fn a_signed_out_visitors_leg_less_commit_into_a_hosted_guest_is_refused_the_writ
 #[test]
 fn control_the_guest_programs_own_leg_less_commit_still_writes() {
     assert_eq!(bare_commit_into(program_writer(), Caller::default()), [json!("WROTE")]);
+}
+
+/// The `TOLD` rows' owners a leg-less `kernel/commit` of `Teller.TELL` answers in `seen` and in `payload`, the
+/// opener's session bound to `viewer`.
+fn bare_told(viewer: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let (opener, _handles, _) = telling_opener_of(telling_program(), false, Some("visitor"), viewer, true, false);
+    let caller = Caller::session(Some("visitor"));
+    act_from(&opener, caller, "TELL_BARE", Value::Null);
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let entity = answered_entity(&opener, caller);
+        assert!(entity["refused"].is_null() && std::time::Instant::now() < until, "the step did not land: {entity}");
+        if !entity["got"].is_null() {
+            let emits = entity["got"]["answers"][0]["step"]["emits"].as_array().unwrap_or_else(|| panic!("the commit answered its step: {entity}")).clone();
+            let owners = |key: &str| -> Vec<String> { emits.iter().filter(|e| e["event"] == "TOLD").filter_map(|e| e[key]["row"]["ownerId"].as_str().map(str::to_string)).collect() };
+            return (owners("seen"), owners("payload"));
+        }
+        std::thread::yield_now();
+    }
+}
+
+// G-CROSS-1321: `seen` is what the .lolo kernel answers as the run's emits.
+#[test]
+fn a_bare_commits_emit_is_seen_without_a_row_the_visitor_may_not_read() {
+    let (seen, payload) = bare_told(None);
+    assert_eq!(seen, ["cy"], "only the open row");
+    assert_eq!(payload, ["ana", "bo", "cy"], "the payload the next step reads keeps every row");
+}
+
+#[test]
+fn control_a_bare_commits_emit_is_seen_with_the_rows_its_viewer_reads() {
+    assert_eq!(bare_told(Some("ana")).0, ["ana", "cy"]);
 }
 
 /// The write's completion the guest answers when its `.lolo` kernel runs `WRITE` as one plain leg.

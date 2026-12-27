@@ -102,6 +102,30 @@ impl OpenKeys {
     }
 }
 
+/// The `(trait, row)` notices of a saved row posted and not yet read: one read answers every notice waiting.
+#[derive(Default)]
+pub(super) struct RowNotices(Mutex<hashbrown::HashSet<(String, String)>>);
+
+/// One posted notice; dropped when its process reads the row, or with the message when no mailbox takes it.
+pub(super) struct RowNotice {
+    records: Arc<ProcessRecords>,
+    pub(super) of: (String, String),
+}
+
+impl RowNotice {
+    /// `None` while a notice of `row` for `trait_name` still waits.
+    pub(super) fn post(records: &Arc<ProcessRecords>, trait_name: &str, row: &str) -> Option<Self> {
+        let of = (trait_name.to_string(), row.to_string());
+        records.row_notices.0.lock().insert(of.clone()).then(|| Self { records: Arc::clone(records), of })
+    }
+}
+
+impl Drop for RowNotice {
+    fn drop(&mut self) {
+        self.records.row_notices.0.lock().remove(&self.of);
+    }
+}
+
 /// Whether `process` has a record: a reserved viewer id names none.
 fn has_record(process: &ProcessId) -> bool {
     !matches!(process, ProcessId::Session(viewer) if viewer.is_empty() || &**viewer == PROGRAM_WIRE)

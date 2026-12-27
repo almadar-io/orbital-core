@@ -8,6 +8,15 @@ use orbital_core_eval::evaluator::context::{binding_may_hold_rows, LocalScope};
 /// The bindings of one `let` around a drawing: each name, its expression, and the value the step gave it.
 pub(crate) type LetBindings = Vec<(String, SExpression, Value)>;
 
+/// What a step leaves for whoever shows it on.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Drew {
+    /// Each `render-ui` it ran: what a watching session draws again for its own viewer. Kept only for a shown row.
+    pub(crate) redraws: Vec<Redraw>,
+    /// [`crate::kernel::Turn::saves_refused`]
+    pub(crate) saves_refused: Vec<bool>,
+}
+
 /// One `render-ui` a step ran, as a watching session draws it again for its own viewer: its slot, its unresolved content
 /// and the `let`s around it, outermost first.
 #[derive(Debug, Clone)]
@@ -123,7 +132,7 @@ impl crate::kernel::Turn<'_> {
         let mut sources = render_sources(&effect_results, &scopes);
         // A step nobody asked for draws for no one: the push to each page that has the row open judges it.
         // The row judged is the one drawn, as this step leaves it: its frame is written only after the paint.
-        let hidden = self.asking_session().is_some() && self.row_refused(trait_name, entity_id, &ctx.entity);
+        let hidden = self.asking_session().is_some() && self.row_refused(trait_name, entity_id, &ctx.entity, Some(ctx));
         let mut shared = sources.iter_mut();
         let effect_results = effect_results
             .into_iter()
@@ -400,7 +409,7 @@ impl crate::kernel::Turn<'_> {
         }
         // A row dropped when quiet (EXEC-STEP-1b) holds no frame: the row its step ran on is judged.
         let held = self.held_frame_entity(trait_name, row);
-        self.row_refused(trait_name, row, if held.is_null() { stepped } else { &held })
+        self.row_refused(trait_name, row, if held.is_null() { stepped } else { &held }, None)
     }
 
     /// [`Self::row_hidden`] for a step whose own emits and states are sent: the row that step left is judged, not one a
@@ -409,7 +418,7 @@ impl crate::kernel::Turn<'_> {
         if stepped.is_null() {
             return self.row_hidden(trait_name, row, stepped);
         }
-        self.row_refused(trait_name, row, stepped)
+        self.row_refused(trait_name, row, stepped, None)
     }
 
     /// [`Self::step_row_hidden`], or the row held now where a later step left another: the frames carry its values.
@@ -421,7 +430,7 @@ impl crate::kernel::Turn<'_> {
             return false;
         }
         let held = self.held_frame_entity(trait_name, row);
-        !held.is_null() && held != *stepped && self.row_refused(trait_name, row, &held)
+        !held.is_null() && held != *stepped && self.row_refused(trait_name, row, &held, None)
     }
 
     fn judges_row(&self, trait_name: &str, row: &str) -> bool {
@@ -430,8 +439,8 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Whether the viewer this turn answers may not read `entity` as `trait_name`'s shared row `row`.
-    fn row_refused(&self, trait_name: &str, row: &str, entity: &SharedEntity) -> bool {
-        self.judges_row(trait_name, row) && self.refused_to_viewer(trait_name, row, entity)
+    fn row_refused(&self, trait_name: &str, row: &str, entity: &SharedEntity, step: Option<&BindingContext>) -> bool {
+        self.judges_row(trait_name, row) && self.refused_to_viewer(trait_name, row, entity, step)
     }
 
     /// What `@read` is asked of for `entity` as `trait_name`'s shared row `row`; `None` where it is not judged.
@@ -457,13 +466,37 @@ impl crate::kernel::Turn<'_> {
             && !kernel.program().endpoint_traits.contains(trait_name)
     }
 
-    /// Whether the session this turn runs for may not be given `saved` by its own instance `trait_name`.
-    pub(in crate::kernel) fn session_copy_refused(&self, trait_name: &str, row: &str, saved: &Value) -> bool {
-        self.session_copy_judged(trait_name, row) && self.refused_to_viewer(trait_name, row, &super::live::saved_row(saved))
+    /// Whether the session this turn runs for may not be given `saved` by its own instance `trait_name`: as the step that
+    /// saved it judged (`by_step`), else judged in place.
+    pub(in crate::kernel) fn session_copy_refused(&self, trait_name: &str, row: &str, saved: &Value, by_step: Option<bool>) -> bool {
+        self.session_copy_judged(trait_name, row) && by_step.unwrap_or_else(|| self.refused_to_viewer(trait_name, row, &super::live::saved_row(saved), None))
     }
 
-    /// Whether the viewer this turn answers is refused `entity` of `trait_name`, judged in place.
-    fn refused_to_viewer(&self, trait_name: &str, row: &str, entity: &SharedEntity) -> bool {
+    /// What a step of `trait_name`'s `row` leaves for whoever shows it on; `None` when that is nothing.
+    pub(super) fn drew(&self, (trait_name, row): (&str, &str), drawing: Option<&Drawing>, sources: &[(String, Value, Option<LocalScope>)], saves_refused: Vec<bool>) -> Option<Box<Drew>> {
+        let shown = !sources.is_empty() && self.kernel().a_shown_row(trait_name, row);
+        let redraws = if shown { Drawing::redraws(drawing, sources) } else { Vec::new() };
+        (!redraws.is_empty() || !saves_refused.is_empty()).then(|| Box::new(Drew { redraws, saves_refused }))
+    }
+
+    /// For each row `results` saved by an update, in their order: whether the viewer this step answers may not read it.
+    /// Its page's other parts copy the row only when it may. Judged here where a membership may be asked of a store that
+    /// answers later (EXEC-STORE-4): the step can wait, the seal of its answer cannot. Empty where the seal judges.
+    pub(super) fn saves_refused(&self, results: &[EffectResult], ctx: &BindingContext) -> Vec<bool> {
+        let kernel = self.kernel();
+        if kernel.effect_executor.environment().is_client() || !kernel.reads_by_membership() || self.asking_session().is_none() {
+            return Vec::new();
+        }
+        results
+            .iter()
+            .filter_map(super::view_record::saved_update)
+            .map(|(entity_type, saved)| kernel.judges(entity_type) && self.refused_row(entity_type, saved.clone(), Some(ctx), || (entity_type.to_string(), String::new())))
+            .collect()
+    }
+
+    /// Whether the viewer this turn answers is refused `entity` of `trait_name`: judged as `step`, which may wait for the
+    /// answer, else in place.
+    fn refused_to_viewer(&self, trait_name: &str, row: &str, entity: &SharedEntity, step: Option<&BindingContext>) -> bool {
         if entity.is_null() {
             return false;
         }
@@ -471,11 +504,18 @@ impl crate::kernel::Turn<'_> {
         if !self.kernel().judges(&entity_type) {
             return false;
         }
-        let judged = self.receiving_viewer().and_then(|user| self.judged(self.kernel().read_refuses(&entity_type, entity.to_value(), &user, None)));
+        self.refused_row(&entity_type, entity.to_value(), step, || (trait_name.to_string(), row.to_string()))
+    }
+
+    /// `row` names what is judged in the log. A step parked on the answer judges again when it is replayed.
+    fn refused_row(&self, entity_type: &str, value: Value, step: Option<&BindingContext>, row: impl Fn() -> (String, String)) -> bool {
+        let judged = self.receiving_viewer().and_then(|user| self.judged(self.kernel().read_refuses(entity_type, value, &user, step)));
         match judged {
             Ok(hidden) => hidden,
+            Err(Fault::Suspended) if step.is_some() => true,
             Err(_) => {
-                tracing::error!(target: "almadar:trace:access", trait_name, row, "a row could not be judged; it is withheld");
+                let (of, row) = row();
+                tracing::error!(target: "almadar:trace:access", trait_name = %of, row = %row, "a row could not be judged; it is withheld");
                 true
             }
         }

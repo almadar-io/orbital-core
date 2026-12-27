@@ -940,23 +940,51 @@
     }
 
     #[test]
-    fn a_called_units_render_waits_for_its_reply_and_is_not_mailed() {
-        let out: Arc<orbital_core_base::sync::Mutex<crate::kernel::dispatch_run::CalledOut>> = Arc::default();
-        let stash = Arc::clone(&out);
-        let held = held_during_and_after(&painting(), row(), program(), move |turn| {
-            assert!(turn.scratch().called.set(stash).is_ok());
-            record_main(turn);
-        });
-        assert_eq!(held, (0, 0));
-        assert_eq!(out.lock().writes.len(), 1);
+    fn a_caller_that_owns_the_renders_takes_in_its_callees_mail_before_it_goes_on() {
+        let kernel = painting();
+        kernel.renders.mail(&program(), paint_main(kernel.renders.made_to_send()), || false);
+        assert_eq!(kernel.renders.held_for(&program()), 0, "control: mail is not yet a render");
+        let held = held_during_and_after(&kernel, ProcessId::Program, program(), |turn| turn.take_in_render_mail());
+        assert_eq!(held, (1, 1));
     }
 
     #[test]
-    fn a_caller_that_owns_the_renders_holds_a_replys_render_before_it_goes_on() {
+    fn a_session_caller_takes_in_its_own_mail_and_no_other_sessions() {
         let kernel = painting();
-        let made = kernel.renders.made_to_send();
-        let held = held_during_and_after(&kernel, ProcessId::Program, program(), move |turn| turn.send_render_writes(vec![(program(), paint_main(made))]));
-        assert_eq!(held, (1, 1));
+        let bo = orbital_core_base::session_key::SessionKey::viewer("bo").expect("a viewer id");
+        kernel.renders.mail(&ana(), paint_main(kernel.renders.made_to_send()), || false);
+        kernel.renders.mail(&bo, paint_main(kernel.renders.made_to_send()), || false);
+        let (during, _) = held_during_and_after(&kernel, ProcessId::viewer("ana"), ana(), |turn| turn.take_in_render_mail());
+        assert_eq!((during, kernel.renders.held_for(&bo)), (1, 0));
+    }
+
+    #[test]
+    fn a_paint_mailed_after_its_session_ended_leaves_no_record() {
+        let kernel = painting();
+        kernel.free_session("ana");
+        kernel.settle_host_work();
+        assert!(kernel.sessions.ended_sessions.read().contains_key("ana"), "control: ana's session ended");
+        kernel.program_turn().mail_render(&ana(), paint_main(kernel.renders.made_to_send()));
+        assert_eq!(kernel.records.read(&ana(), |record| record.render_mail.len()), None);
+    }
+
+    #[test]
+    fn control_a_paint_mailed_to_a_live_session_waits_in_its_record() {
+        let kernel = painting();
+        kernel.program_turn().mail_render(&ana(), paint_main(kernel.renders.made_to_send()));
+        assert_eq!(kernel.records.read(&ana(), |record| record.render_mail.len()), Some(1));
+    }
+
+    /// EXEC-CONC-10: a host ends a program once nothing is in flight. A turn a host start is about to park was not counted.
+    #[test]
+    fn a_process_whose_turn_is_starting_is_work_in_flight() {
+        let kernel = painting();
+        assert!(!kernel.owner_work_in_flight(), "control: at rest");
+        let row = ProcessId::row("Page", "r1");
+        let _ = kernel.owner_pool().procs.with_or_new(&row, |proc| proc.starting = 1);
+        assert!(kernel.owner_work_in_flight());
+        kernel.owner_pool().procs.with(&row, |proc| proc.starting = 0);
+        assert!(!kernel.owner_work_in_flight(), "control: at rest again");
     }
 
     /// What the program holds after a paint of `main` arrives that was made before `drop_it`, or after it.
@@ -1067,15 +1095,7 @@
     }
 
     #[test]
-    fn a_called_run_that_fails_still_carries_its_render_writes() {
-        let mut out = crate::kernel::dispatch_run::CalledOut::default();
-        out.writes.push((program(), clear_all(1)));
-        assert!(out.answer(Some(crate::kernel::KernelError::Internal("failed".into()))).is_ok());
-        assert!(out.writes.is_empty());
-    }
-
-    #[test]
-    fn control_a_called_run_that_fails_with_no_render_write_answers_its_error() {
+    fn a_called_run_that_fails_answers_its_error() {
         let mut out = crate::kernel::dispatch_run::CalledOut::default();
         assert!(out.answer(Some(crate::kernel::KernelError::Internal("failed".into()))).is_err());
     }

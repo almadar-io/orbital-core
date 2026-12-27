@@ -66,6 +66,160 @@
         served_on(true, schema(None))
     }
 
+    /// `program` with `Mirror` a row process of its own, which `LOOK` leaves `open`: not quiet, so its instance lives.
+    fn beside(mut program: serde_json::Value) -> serde_json::Value {
+        let mirror = &mut program["orbitals"][0]["traits"][2];
+        mirror["listens"] = json!([{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }]);
+        mirror["stateMachine"]["states"] = json!([{ "name": "idle", "isInitial": true }, { "name": "open" }]);
+        mirror["stateMachine"]["transitions"] = json!([{ "from": "idle", "to": "open", "event": "LOOK" }, { "from": "open", "to": "open", "event": "LOOK" },
+            { "from": "idle", "to": "idle", "event": "WORK" }, { "from": "open", "to": "open", "event": "WORK" },
+            // Its page is sent the fields it reads (EXEC-DIST-8): this arm reads the title.
+            { "from": "open", "to": "open", "event": "SEE", "effects": [["render-ui", "main", { "type": "typography", "content": "@entity.title" }]] }]);
+        program
+    }
+
+    fn store_open_row(kernel: &RuntimeKernel) {
+        let row = from_json_value(&json!({ "id": "k1", "ownerId": "anonymous", "title": "open" })).unwrap();
+        kernel.entity_source().write("Doc", "k1", &row).unwrap();
+    }
+
+    fn save_line(kernel: &RuntimeKernel, owner: &str) {
+        let outcomes = kernel.program_turn().dispatch("Line", Some("k1"), "SAVE", from_json_value(&json!({ "owner": owner })).unwrap()).unwrap();
+        assert!(outcomes.iter().any(|(_, result)| result.executed && result.effect_results.iter().all(|effect| !effect.is_failed())), "{outcomes:?}");
+    }
+
+    /// Row `k1` stored, `Mirror`, a row process of its own, holding it (`held`) or not.
+    fn held_mirror(held: bool) -> Arc<RuntimeKernel> {
+        let kernel = served_on(true, beside(schema(None)));
+        if held {
+            kernel.program_turn().dispatch("Mirror", Some("k1"), "LOOK", Value::Null).unwrap();
+            kernel.settle_host_work();
+        }
+        store_open_row(&kernel);
+        kernel
+    }
+
+    fn saved_beside(held: bool) -> Arc<RuntimeKernel> {
+        let kernel = held_mirror(held);
+        save_line(&kernel, "anonymous");
+        kernel.settle_host_work();
+        kernel
+    }
+
+    fn mirror_reads_secret(kernel: &RuntimeKernel) -> bool {
+        format!("{:?}", kernel.program_turn().snapshot_trait("Mirror", Some("k1")).entity).contains("secret")
+    }
+
+    fn mirror_mail(kernel: &RuntimeKernel) -> usize {
+        kernel.owner_pool().procs.with(&ProcessId::row("Mirror", "k1"), |proc| proc.queue.len()).unwrap_or(0)
+    }
+
+    #[test]
+    fn a_sibling_mid_step_reads_once_its_row_is_let_go_and_waiting_saves_are_one_notice() {
+        let kernel = held_mirror(true);
+        let holding = kernel.owner_pool().hold(ProcessId::row("Mirror", "k1"));
+        save_line(&kernel, "anonymous");
+        save_line(&kernel, "anonymous");
+        kernel.settle_host_work();
+        assert_eq!(mirror_mail(&kernel), 1);
+        assert!(!mirror_reads_secret(&kernel), "a held row's frame was written from outside its turn");
+        drop(holding);
+        kernel.settle_host_work();
+        assert_eq!(mirror_mail(&kernel), 0);
+        assert!(mirror_reads_secret(&kernel));
+        let _holding = kernel.owner_pool().hold(ProcessId::row("Mirror", "k1"));
+        save_line(&kernel, "anonymous");
+        assert_eq!(mirror_mail(&kernel), 1, "control: a save after the read posts a new notice");
+    }
+
+    #[test]
+    fn a_sibling_whose_row_was_deleted_before_it_read_writes_nothing_and_lets_the_row_go() {
+        let kernel = held_mirror(true);
+        let holding = kernel.owner_pool().hold(ProcessId::row("Mirror", "k1"));
+        save_line(&kernel, "anonymous");
+        kernel.entity_source().delete("Doc", "k1").unwrap();
+        drop(holding);
+        kernel.settle_host_work();
+        assert!(!mirror_reads_secret(&kernel));
+        let outcomes = kernel.program_turn().dispatch("Mirror", Some("k1"), "LOOK", Value::Null).unwrap();
+        assert!(outcomes.iter().any(|(_, result)| result.executed), "{outcomes:?}");
+        assert_eq!(mirror_mail(&kernel), 0);
+    }
+
+    /// What `ana`, with only `Mirror`'s row open, is pushed for a program step saving the row as `owner`'s.
+    fn mirror_watched(owner: &str) -> String {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
+        kernel.register_schema(from_json_value(&beside(schema(None))).unwrap()).unwrap();
+        kernel.serve_here();
+        kernel.collect_published_live();
+        kernel.mount_client("ana", "Work", ["Mirror"]);
+        kernel.note_open("ana", "Mirror", "k1");
+        kernel.detached_turn().dispatch("Mirror", Some("k1"), "LOOK", Value::Null).unwrap();
+        kernel.settle_host_work();
+        kernel.take_published_live();
+        store_open_row(&kernel);
+        save_line(&kernel, owner);
+        kernel.settle_host_work();
+        format!("{:?}", kernel.take_published_live().iter().filter_map(|item| item.dispatch.as_ref()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_sibling_rows_watcher_is_pushed_the_row_it_read_again() {
+        let pushed = mirror_watched("anonymous");
+        assert!(pushed.contains("secret") && pushed.contains("Mirror"), "{pushed}");
+        assert!(!pushed.contains("NoMatchingTransition") && pushed.contains("guard_failed: None"), "a row read again ran no step: {pushed}");
+    }
+
+    #[test]
+    fn control_a_sibling_rows_watcher_the_read_refuses_is_pushed_no_field() {
+        let pushed = mirror_watched("zed");
+        assert!(!pushed.contains("secret"), "{pushed}");
+    }
+
+    /// The renders held and the render mail left for `ana` and the program right after `ana`'s dispatch returns, where
+    /// `Line`'s `WORK` draws (`draws`).
+    fn drawn_by_a_call(draws: bool, trait_name: &str, row: Option<&str>, event: &str) -> (usize, usize) {
+        let mut program = schema(None);
+        if draws {
+            program["orbitals"][0]["traits"][1]["stateMachine"]["transitions"][0]["effects"] = json!([["render-ui", "main", { "type": "typography", "content": "@entity.id" }]]);
+        }
+        let kernel = served_on(true, program);
+        kernel.host_turn(Some("ana")).dispatch(trait_name, row, event, from_json_value(&json!({ "key": "k1" })).unwrap()).unwrap();
+        let owners = [orbital_core_base::session_key::SessionKey::viewer("ana").unwrap(), orbital_core_base::session_key::SessionKey::Program];
+        (
+            owners.iter().map(|owner| kernel.renders.held_for(owner)).sum(),
+            owners.iter().map(|owner| kernel.records.read(owner, |record| record.render_mail.len()).unwrap_or(0)).sum(),
+        )
+    }
+
+    #[test]
+    fn a_caller_holds_its_called_seeds_render_when_it_answers() {
+        assert_eq!(drawn_by_a_call(true, "Line", Some("k1"), "WORK"), (1, 0));
+    }
+
+    #[test]
+    fn a_caller_holds_its_cascades_called_render_when_it_answers() {
+        assert_eq!(drawn_by_a_call(true, "Desk", None, "GO"), (1, 0));
+    }
+
+    #[test]
+    fn control_a_called_step_that_draws_nothing_leaves_no_render_and_no_mail() {
+        assert_eq!(drawn_by_a_call(false, "Desk", None, "GO"), (0, 0));
+    }
+
+    #[test]
+    fn a_saved_rows_sibling_process_reads_it_in_its_own_turn() {
+        let kernel = saved_beside(true);
+        let frame = format!("{:?}", kernel.program_turn().snapshot_trait("Mirror", Some("k1")).entity);
+        assert!(frame.contains("secret"), "{frame}");
+    }
+
+    #[test]
+    fn control_a_save_tells_no_sibling_row_that_holds_no_instance() {
+        let kernel = saved_beside(false);
+        assert!(!kernel.owner_pool().procs.has(&ProcessId::row("Mirror", "k1")));
+    }
+
     /// A kernel whose published live items the test takes.
     fn heard(held: Option<serde_json::Value>) -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());

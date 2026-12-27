@@ -204,6 +204,8 @@ pub(super) struct ProcessState {
     pub(super) states: StateMachineManager,
     /// What the process last rendered, freed with it.
     pub(super) renders: crate::render_store::ProcessRenders,
+    /// Render writes other processes sent this one, in the order made, not yet made in `renders`.
+    pub(super) render_mail: Vec<crate::render_store::RenderWrite>,
     /// A session's client view: the frames last sent and their version (K5).
     pub(super) view: super::view_record::ProcessView,
     /// A session's pushes of watched rows that wait on a judgement.
@@ -304,6 +306,8 @@ pub(super) struct ProcessRecords {
     facts: RwLock<FactIndex>,
     /// The keys each process's completions are held behind; its own lock, never a record's.
     pub(super) open_keys: super::keyed_parks::OpenKeys,
+    /// The saved-row notices sibling row processes have not read yet.
+    pub(super) row_notices: super::keyed_parks::RowNotices,
     /// Told of each instance's change of state ([`Self::change_state`]).
     state_entries: super::deadlines::StateEntries,
     /// The guests the kernel holds, each naming its owner: a process that owns one is not idle.
@@ -1435,7 +1439,7 @@ impl ProcessRecords {
 impl ProcessState {
     /// Whether the record holds no table and no instance: a keyed row's process ends with the last thing it held.
     pub(super) fn is_idle(&self) -> bool {
-        self.holds_no_work() && self.states.instances().next().is_none() && self.renders.held() == 0
+        self.holds_no_work() && self.states.instances().next().is_none() && self.renders.held() == 0 && self.render_mail.is_empty()
     }
 
     /// Whether the record holds no open work, whatever instances it keeps.
@@ -1604,6 +1608,27 @@ impl Renders {
             RenderWrite::Host { trait_name, slot, content, at } => self.host_painted_at(owner, &trait_name, &slot, content.as_ref(), at),
             RenderWrite::Forget { traits, at } => self.forget_traits_at(owner, traits.iter().map(String::as_str), at),
             RenderWrite::Clear { at } => self.clear_at(owner, at),
+        }
+    }
+
+    /// Leave `write` for the process that owns `owner`'s renders, unless its session `ended`: asked under the record's
+    /// lock, as an end marks the session before it drops the record (EXEC-DIST-9).
+    pub(super) fn mail(&self, owner: &SessionKey, write: crate::render_store::RenderWrite, ended: impl Fn() -> bool) {
+        self.records.write(owner, |record| {
+            if !ended() {
+                record.render_mail.push(write);
+            }
+        });
+        if ended() {
+            self.records.forget_ended(owner, ended);
+        }
+    }
+
+    /// Make, in `owner`'s process, what was mailed to it.
+    pub(super) fn drain(&self, owner: &SessionKey) {
+        let mail = self.records.write_existing(ProcessRef::of(owner), |record| std::mem::take(&mut record.render_mail));
+        for write in mail.into_iter().flatten() {
+            self.apply(owner, write);
         }
     }
 

@@ -804,6 +804,7 @@ impl crate::kernel::Turn<'_> {
                     self.read_trait_entity(trait_name, entity_type, entity_id)
                         .merged(&captured_entity_data)
                 });
+            let saves_refused = self.saves_refused(&effect_results, &ctx);
             if self.step_io().suspended() {
                 // The transition is committed before its effects' I/O answers: an overlapping dispatch sees the
                 // state it entered. The replay runs the step again from `from` (G-CROSS-259).
@@ -832,8 +833,7 @@ impl crate::kernel::Turn<'_> {
                 "Event processed successfully"
             );
 
-            let drew = (!sources.is_empty() && self.kernel().a_shown_row(trait_name, entity_id))
-                .then(|| Box::new(super::drawing::Drawing::redraws(drawing.as_deref(), &sources)));
+            let drew = self.drew((trait_name, entity_id), drawing.as_deref(), &sources, saves_refused);
             self.record_renders(trait_name, entity_id, sources, &mut effect_results, shown, drawing.as_deref());
 
             Ok(ProcessEventResult {

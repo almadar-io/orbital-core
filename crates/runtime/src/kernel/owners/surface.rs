@@ -170,10 +170,13 @@ impl OwnerPool {
 
     /// Whether any owner has messages waiting or one running, or a scheduler is running a dispatch it was handed
     /// directly (a completion of its row's ask): the program has work no open call shows.
+    ///
+    /// The mailboxes are read one after another: mail that reached an empty one meanwhile is work the walk may have passed.
     fn busy(&self) -> bool {
+        let mailed = self.procs.times_mailed();
         let mut any = false;
-        self.procs.each(|_, proc| any |= proc.queued || !proc.queue.is_empty() || proc.asking > 0 || !proc.parked.is_empty());
-        any || self.viewer_dispatches.open() > 0
+        self.procs.each(|_, proc| any |= proc.busy());
+        any || self.viewer_dispatches.open() > 0 || self.procs.times_mailed() != mailed
     }
 }
 

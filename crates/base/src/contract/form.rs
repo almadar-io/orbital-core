@@ -42,6 +42,10 @@ pub struct FormFieldRuleWire {
     #[serde(default, deserialize_with = "declared", skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional, type = "JsonValue"))]
     pub default_value: Option<Value>,
+    /// The declared type admits empty (`T?`); absent for a field with no declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub nullable: Option<bool>,
 }
 
 fn declared<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
@@ -131,6 +135,8 @@ pub struct FormOutcomesWire {
     pub violations: Vec<FormViolationOutcomeWire>,
     /// Keys of `conditions` that are not met, sorted.
     pub unmet: Vec<String>,
+    /// Declared fields the viewer emptied whose type cannot be empty: a submit of them is refused as a required field's.
+    pub emptied: Vec<String>,
     /// What a submit of these values carries.
     #[cfg_attr(feature = "ts-export", ts(type = "JsonObject"))]
     pub data: ValueMap,

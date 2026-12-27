@@ -530,14 +530,15 @@ fn a_derived_field_reads_the_memberships_no_entity_directive_names() {
 }
 
 #[test]
-fn control_an_entity_with_no_field_rules_reads_no_membership_for_an_update() {
+fn control_an_entity_with_no_field_rules_reads_its_membership_once_for_an_update() {
     let asked = |rule: Option<serde_json::Value>| {
         let data = json!({ "data": { "id": "a", "body": "edited" } });
         let (asked, ..) = waiting_host_over(body_ruled_schema(rule), true, false, Some("ann"), "EDIT", data);
         asked.iter().filter(|entity| *entity == "ChannelMember").count()
     };
-    assert_eq!(asked(None), 0);
-    assert!(asked(Some(held())) > 0);
+    // The one read tells whether the asker's page may copy the saved row (EXEC-DIST-21); a field rule needs its own.
+    assert_eq!(asked(None), 1);
+    assert!(asked(Some(held())) > 1);
 }
 
 const STORE_TEXT: &str = "relation \"chatmessages_v2\" does not exist";

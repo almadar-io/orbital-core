@@ -865,6 +865,81 @@ fn control_a_delivery_the_receiver_handles_steps_at_once() {
     assert_eq!(table(&kernel, "messagesPostponed"), 0);
 }
 
+/// `Line` (route page) hears the browser's `Page`: `idle` -OPEN-> `ready` -WORK-> `done`. `OPEN` shuts `mode`; with
+/// `guarded` the listen admits only while `mode` is what the payload wants.
+fn browser_posting_program(guarded: bool) -> OrbitalSchema {
+    let mut listen = json!({ "event": "WORK", "triggers": "WORK", "source": { "kind": "trait", "trait": "Page" } });
+    if guarded {
+        listen["guard"] = json!(["=", "@entity.mode", "@payload.want"]);
+    }
+    from_json_value(&json!({ "name": "posting", "typeContractVersion": 1, "orbitals": [{
+        "name": "Work",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "mode", "type": "string" }] },
+        "traits": [
+            { "name": "Page", "linkedEntity": "Job", "dispatch": "client",
+              "emits": [{ "event": "WORK", "scope": "external" }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "PRESS", "effects": [["emit", "WORK", {}]] }] } },
+            { "name": "Line", "linkedEntity": "Job",
+              "listens": [listen],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }, { "name": "done" }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "ARM", "effects": [["set", "@entity.mode", "open"]] },
+                  { "from": "idle", "to": "ready", "event": "OPEN", "effects": [["set", "@entity.mode", "shut"]] },
+                  { "from": "ready", "to": "done", "event": "WORK" }] } }],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Page" }, { "ref": "Line" }] }] }] }))
+    .unwrap()
+}
+
+fn line_of_s1(kernel: &RuntimeKernel) -> String {
+    kernel.host_turn(Some("s1")).get_state("Line", None).map(|s| s.current_state).unwrap_or_default()
+}
+
+fn post_work_from_s1(kernel: &Arc<RuntimeKernel>) -> std::thread::JoinHandle<()> {
+    let poster = Arc::clone(kernel);
+    std::thread::spawn(move || {
+        let record: orbital_core_runtime::effects::response::DeliveryRecord =
+            from_json_value(&json!({ "event": "WORK", "payload": { "want": "open" }, "source": { "orbital": "Work", "trait": "Page" } })).unwrap();
+        let start = event_start("Line".to_string(), None, "WORK".to_string(), payload(json!({ "want": "open" })), Some(record), None, None);
+        crate::support::door::run_start(&poster.host_turn(Some("s1")), Some("s1"), start).unwrap();
+    })
+}
+
+// EXEC-QUEUE-14: the delivery a browser posts for a `listens` waits like any other.
+#[test]
+fn a_posted_browser_delivery_its_receiver_cannot_take_yet_is_held_and_then_stepped() {
+    let kernel = served_with(browser_posting_program(false));
+    let posted = post_work_from_s1(&kernel);
+    until("the posted delivery is held", || table(&kernel, "messagesPostponed") == 1);
+    crate::support::door::run_as(&kernel.host_turn(Some("s1")), Some("s1"), "Line", None, "OPEN", Value::Null).unwrap();
+    until("the held delivery stepped", || line_of_s1(&kernel) == "done");
+    posted.join().unwrap();
+}
+
+// EXEC-QUEUE-3: the held delivery's `when` is judged when it is processed, not when it arrived.
+#[test]
+fn a_held_browser_delivery_is_judged_by_its_listens_when_again_as_it_is_processed() {
+    let kernel = served_with(browser_posting_program(true));
+    crate::support::door::run_as(&kernel.host_turn(Some("s1")), Some("s1"), "Line", None, "ARM", Value::Null).unwrap();
+    let posted = post_work_from_s1(&kernel);
+    until("the posted delivery is held", || table(&kernel, "messagesPostponed") == 1);
+    crate::support::door::run_as(&kernel.host_turn(Some("s1")), Some("s1"), "Line", None, "OPEN", Value::Null).unwrap();
+    posted.join().unwrap();
+    settled(&kernel);
+    assert_eq!(line_of_s1(&kernel), "ready");
+}
+
+// Control: the same event with no delivery is the viewer's own call, answered at once and never held.
+#[test]
+fn control_a_viewers_own_call_its_receiver_cannot_take_is_not_held() {
+    let kernel = served_with(browser_posting_program(false));
+    crate::support::door::run_as(&kernel.host_turn(Some("s1")), Some("s1"), "Line", None, "WORK", Value::Null).unwrap();
+    settled(&kernel);
+    assert_eq!(table(&kernel, "messagesPostponed"), 0);
+    crate::support::door::run_as(&kernel.host_turn(Some("s1")), Some("s1"), "Line", None, "OPEN", Value::Null).unwrap();
+    settled(&kernel);
+    assert_eq!(line_of_s1(&kernel), "ready");
+}
+
 // A direct dispatch (a viewer's or host's own event) is a call: no transition answers "not processed" at once and nothing
 // waits for a later state.
 #[test]

@@ -129,25 +129,43 @@ impl crate::kernel::Turn<'_> {
         });
     }
 
-    /// Make `write` in `owner`'s renders: now when this turn's process owns them, with the reply when this is a called
-    /// unit's run (so the caller has it before it goes on), else by message.
+    /// Make `write` in `owner`'s renders: now when this turn's process owns them, else in its render mail with a message
+    /// to take it in, whether or not anyone takes this step's reply.
     pub(super) fn send_render_write(&self, owner: &orbital_core_base::session_key::SessionKey, write: RenderWrite) {
         if self.owns_renders(owner) {
+            self.kernel().renders.drain(owner);
             self.kernel().renders.apply(owner, write);
             return;
         }
-        if let Some(out) = self.scratch().called.get() {
-            out.lock().writes.push((owner.clone(), write));
+        if matches!(owner, orbital_core_base::session_key::SessionKey::Viewer(viewer) if self.kernel().session_ended(viewer.as_str())) {
             return;
         }
-        self.post_render_write(owner, move |turn, owner| turn.kernel().renders.apply(owner, write));
+        self.mail_render(owner, write);
+        self.post_render_write(owner, |turn, owner| turn.kernel().renders.drain(owner));
     }
 
-    /// The render writes a called unit's reply carried: this caller's, or on their way to their owner.
-    pub(super) fn send_render_writes(&self, writes: Vec<(orbital_core_base::session_key::SessionKey, RenderWrite)>) {
-        for (owner, write) in writes {
-            self.send_render_write(&owner, write);
+    pub(super) fn mail_render(&self, owner: &orbital_core_base::session_key::SessionKey, write: RenderWrite) {
+        let kernel = self.kernel();
+        let ended = || owner.viewer_id().is_some_and(|id| kernel.sessions.ended_sessions.read().contains_key(id) || kernel.session_lives.scratch_dropped(id));
+        kernel.renders.mail(owner, write, ended);
+    }
+
+    /// A caller takes in what its callee mailed to the renders this turn's process owns, before it goes on.
+    pub(super) fn take_in_render_mail(&self) {
+        let program = orbital_core_base::session_key::SessionKey::Program;
+        if self.owns_renders(&program) {
+            self.kernel().renders.drain(&program);
         }
+        self.with_render_viewer(|viewer| {
+            if *viewer != program && self.owns_renders(viewer) {
+                self.kernel().renders.drain(viewer);
+            }
+        });
+    }
+
+    /// Whether this kernel repaints what it rendered: a client's, or one running client traits for a browser.
+    pub(super) fn repaints(&self) -> bool {
+        self.kernel().effect_executor.environment().is_client() || self.kernel().runs_client_traits()
     }
 
     /// Repaint every mounted trait whose last `render-ui` reads an entity that has changed since
@@ -160,7 +178,7 @@ impl crate::kernel::Turn<'_> {
     /// A trait changed by several writes appears once; a second call with nothing new is empty.
     pub fn rerender_stale(&self) -> Vec<Rerender> {
         // A kernel that runs client traits for a browser (a hosted guest, EXEC-ENDPOINT-3a) repaints as the client would.
-        if !self.kernel().effect_executor.environment().is_client() && !self.kernel().runs_client_traits() {
+        if !self.repaints() {
             return Vec::new();
         }
         self.kernel().flush_row_writes();

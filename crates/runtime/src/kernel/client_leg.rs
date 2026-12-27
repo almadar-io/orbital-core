@@ -1721,6 +1721,9 @@ impl crate::kernel::Turn<'_> {
         entity_by_trait: Option<&ValueMap>,
         entity_id: Option<&str>,
     ) -> MountPlan {
+        // EXEC-DIST-9: a host that holds the circuit state takes no client's copy of a server-run trait.
+        let holds_state = self.kernel().settings.stateful.load(std::sync::atomic::Ordering::SeqCst);
+        let clients_copy = |name: &str| !holds_state || self.kernel().browser_placed(name);
         let carried: HashSet<String> = traits
             .into_iter()
             .flatten()
@@ -1731,7 +1734,7 @@ impl crate::kernel::Turn<'_> {
                     .flat_map(|rows| rows.keys().map(|k| k.to_string())),
             )
             .filter(|name| {
-                restored.contains(name) && seeds.iter().any(|seed| &seed.r#trait == name)
+                restored.contains(name) && clients_copy(name) && seeds.iter().any(|seed| &seed.r#trait == name)
             })
             .collect();
         let restored_rows: ValueMap = entity_by_trait
@@ -1772,6 +1775,7 @@ impl crate::kernel::Turn<'_> {
                 .flat_map(|rows| rows.iter())
                 .filter(|(name, _)| {
                     !carried.contains(name.as_str())
+                        && (restored.is_empty() || clients_copy(name.as_str()))
                         && !seeds.iter().any(|seed| seed.r#trait == name.as_str())
                         && !browser_seeds.iter().any(|t| t.r#trait == name.as_str())
                         && defs.contains_key(name.as_str())

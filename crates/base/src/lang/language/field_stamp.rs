@@ -1,6 +1,6 @@
 //! The render-ui fields walk, and the entity field stamp built on it. A pattern declaring a
 //! `@fieldsContract` has its `fields` / `columns` entries stamped from the entity definition: `"form"` gives
-//! editable SchemaFields (`name`, `label`, `type`, `required`, `hint`, `values`, `relation`), `"display"` gives
+//! editable SchemaFields (`name`, `label`, `type`, `required`, `nullable`, `hint`, `values`, `relation`), `"display"` gives
 //! read-only meta (`key`, `type`, `values`, `relation`). Authored keys always win.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
@@ -55,6 +55,7 @@ pub fn walk_fields_nodes(node: &mut Value, visit: &mut impl FnMut(&'static str, 
 struct FieldMeta {
     type_name: String,
     required: bool,
+    nullable: bool,
     description: Option<String>,
     values: Option<Vec<String>>,
     relation: Option<(String, Option<String>)>,
@@ -91,6 +92,7 @@ impl FieldMeta {
         Ok(Self {
             type_name: wire_name(name, "type", &field.field_type)?,
             required: field.required.unwrap_or(false),
+            nullable: field.nullable == Some(true),
             description: field.description.clone().filter(|d| !d.is_empty()),
             values: field.values.clone().filter(|v| !v.is_empty()),
             relation,
@@ -238,7 +240,7 @@ impl EntityFieldStamps {
     fn form_entry_changes(&self, entry: &Value, name_keys: &[&str]) -> bool {
         match entry {
             Value::String(name) => self.fields.contains_key(&***name),
-            Value::Object(map) => !map.contains_key("type") && !map.contains_key("inputType") && self.meta_named(map, name_keys).is_some(),
+            Value::Object(map) => (!map.contains_key("nullable") || (!map.contains_key("type") && !map.contains_key("inputType"))) && self.meta_named(map, name_keys).is_some(),
             _ => false,
         }
     }
@@ -302,6 +304,7 @@ impl EntityFieldStamps {
                 map.insert("label".into(), Value::string(name.clone()));
                 map.insert("type".into(), Value::string(meta.type_name.as_str()));
                 map.insert("required".into(), Value::Bool(meta.required));
+                map.insert("nullable".into(), Value::Bool(meta.nullable));
                 if let Some(description) = &meta.description {
                     map.insert("hint".into(), Value::string(description.as_str()));
                 }
@@ -317,12 +320,15 @@ impl EntityFieldStamps {
                 Value::object(map)
             }),
             Value::Object(map) => {
-                if map.contains_key("type") || map.contains_key("inputType") {
-                    return;
-                }
                 let Some(meta) = self.meta_named(map, name_keys) else {
                     return;
                 };
+                if !map.contains_key("nullable") {
+                    map.insert("nullable".into(), Value::Bool(meta.nullable));
+                }
+                if map.contains_key("type") || map.contains_key("inputType") {
+                    return;
+                }
                 map.insert("type".into(), Value::string(meta.type_name.as_str()));
                 if meta.required && !map.contains_key("required") {
                     map.insert("required".into(), Value::Bool(true));
@@ -456,7 +462,7 @@ mod tests {
                 { "name": "title", "type": "string", "required": true, "description": "What to do" },
                 { "name": "status", "type": "string", "values": ["open", "done"] },
                 { "name": "note", "type": "string" },
-                { "name": "owner", "type": "relation", "relation": { "entity": "User", "cardinality": "many-to-one" } }
+                { "name": "owner", "type": "relation", "nullable": true, "relation": { "entity": "User", "cardinality": "many-to-one" } }
             ]
         })))
         .expect("entity parses")
@@ -481,9 +487,9 @@ mod tests {
         assert_eq!(
             out["fields"],
             serde_json::json!([
-                { "name": "title", "label": "title", "type": "string", "required": true, "hint": "What to do" },
-                { "name": "status", "label": "status", "type": "string", "required": false, "values": ["open", "done"] },
-                { "name": "owner", "label": "owner", "type": "relation", "required": false,
+                { "name": "title", "label": "title", "type": "string", "required": true, "nullable": false, "hint": "What to do" },
+                { "name": "status", "label": "status", "type": "string", "required": false, "nullable": false, "values": ["open", "done"] },
+                { "name": "owner", "label": "owner", "type": "relation", "required": false, "nullable": true,
                   "relation": { "entity": "User", "cardinality": "many-to-one" } }
             ])
         );
@@ -512,12 +518,12 @@ mod tests {
     }
 
     #[test]
-    fn form_object_with_a_type_is_untouched() {
-        let entry = serde_json::json!({ "name": "title", "type": "textarea", "label": "Title" });
-        let out = stamped(serde_json::json!({ "type": "form", "fields": [entry.clone()] }));
+    fn form_object_with_a_type_is_told_only_whether_the_field_may_be_empty() {
+        let entry = serde_json::json!({ "name": "title", "type": "textarea", "label": "Title", "nullable": false });
+        let out = stamped(serde_json::json!({ "type": "form", "fields": [{ "name": "title", "type": "textarea", "label": "Title" }] }));
         assert_eq!(out["fields"][0], entry);
-        let by_input = serde_json::json!({ "name": "title", "inputType": "text" });
-        let out = stamped(serde_json::json!({ "type": "form", "fields": [by_input.clone()] }));
+        let by_input = serde_json::json!({ "name": "title", "inputType": "text", "nullable": false });
+        let out = stamped(serde_json::json!({ "type": "form", "fields": [{ "name": "title", "inputType": "text" }] }));
         assert_eq!(out["fields"][0], by_input);
     }
 
@@ -532,11 +538,11 @@ mod tests {
         }));
         assert_eq!(
             out["fields"][0],
-            serde_json::json!({ "name": "title", "label": "Heading", "help": "mine", "required": false, "type": "string" })
+            serde_json::json!({ "name": "title", "label": "Heading", "help": "mine", "required": false, "nullable": false, "type": "string" })
         );
         assert_eq!(
             out["fields"][1],
-            serde_json::json!({ "name": "status", "options": ["x"], "type": "string" })
+            serde_json::json!({ "name": "status", "options": ["x"], "nullable": false, "type": "string" })
         );
     }
 

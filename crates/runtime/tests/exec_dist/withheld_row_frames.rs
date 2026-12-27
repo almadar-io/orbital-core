@@ -92,10 +92,14 @@ fn current_row_pair(first: serde_json::Value, second: serde_json::Value) -> (Emb
 }
 
 fn pair_of(first: serde_json::Value, second: serde_json::Value, shared: bool) -> (EmbeddedServer, EmbeddedKernel) {
-    let server = EmbeddedServer::new(current_row_schema(first.clone(), second.clone(), shared), crate::support::SCHEDULER).unwrap();
+    pair_over(|| current_row_schema(first.clone(), second.clone(), shared))
+}
+
+fn pair_over(schema: impl Fn() -> OrbitalSchema) -> (EmbeddedServer, EmbeddedKernel) {
+    let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.set_stateful(true);
     identity::enable(server.kernel(), &[]);
-    let client = EmbeddedKernel::new(current_row_schema(first, second, shared), "tab", crate::support::SCHEDULER).unwrap();
+    let client = EmbeddedKernel::new(schema(), "tab", crate::support::SCHEDULER).unwrap();
     identity::enable(client.kernel(), &[]);
     let signed_in = identity::sign_in_server(&server, "tab", "u1", json!({}));
     client.apply_server_response(&signed_in, &HashSet::new()).unwrap();
@@ -174,6 +178,22 @@ fn a_refused_row_in_a_shared_entitys_frame_is_withheld() {
     fold(&client, &answer);
     let held = client_holder(&client);
     assert_eq!(held["title"], json!("second"), "the rest of the frame arrived: {held}");
+    assert_eq!(held.get("currentRow"), None, "{held}");
+}
+
+#[test]
+fn a_refused_row_in_a_required_single_row_field_leaves_the_page_and_the_rest_arrives() {
+    let (server, client) = pair_over(|| {
+        let schema = current_row_schema(readable_entry("mine", "shown before"), refused_entry(), false);
+        let mut program = serde_json::to_value(schema).unwrap();
+        program["orbitals"][0]["entity"]["fields"][3]["required"] = json!(true);
+        from_json_value(&program).unwrap()
+    });
+    fold(&client, &mount_holder(&server));
+    assert_eq!(client_holder(&client)["currentRow"]["title"], json!("shown before"), "control: a readable row arrives");
+    fold(&client, &switch_holder(&server));
+    let held = client_holder(&client);
+    assert_eq!(held["title"], json!("second"), "{held}");
     assert_eq!(held.get("currentRow"), None, "{held}");
 }
 

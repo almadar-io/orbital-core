@@ -379,6 +379,12 @@ impl<'a> SiteWalk<'a> {
     }
 }
 
+/// Whether `field` of `entity` is one row: the slot left null when its viewer may not read that row.
+pub(super) fn holds_one_row(program: &super::program_snapshot::ProgramSnapshot, entity: &str, field: &str) -> bool {
+    let sites = program.row_emit_sites.get(ENTITY_SITES).and_then(|by_entity| by_entity.get(entity));
+    sites.into_iter().flatten().any(|site| site.holds == Holds::One && matches!(&*site.path, [Step::Field(name)] if &**name == field))
+}
+
 /// Where a row of `entity` holds further rows.
 fn entity_sites(next: &super::program_snapshot::ProgramSnapshot, entity: &str) -> Result<Vec<RowSite>, KernelError> {
     let mut walk = SiteWalk::new(next, Some(entity), Aliases::default());

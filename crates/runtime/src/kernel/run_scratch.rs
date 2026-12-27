@@ -147,8 +147,6 @@ pub(crate) struct RunScratch {
     steps: std::sync::OnceLock<Arc<orbital_core_eval::evaluator::steps::StepMeter>>,
     /// The islands of the units the run enters, taken beside its meter; the contexts the run builds carry them.
     islands: std::sync::OnceLock<HeldIslands>,
-    /// Set for a called unit's run: where its render writes wait to travel with its reply.
-    pub(super) called: std::sync::OnceLock<Arc<orbital_core_base::sync::Mutex<super::dispatch_run::CalledOut>>>,
 }
 
 impl Drop for RunScratch {

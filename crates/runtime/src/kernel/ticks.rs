@@ -450,6 +450,7 @@ impl crate::kernel::Turn<'_> {
         self.stamp_render_fields(trait_name, &mut effect_results);
         let refused = self.deliver_remote_emits(trait_name, false, &mut effect_results);
         let failure = failure.or(refused);
+        let saves_refused = self.saves_refused(&effect_results, &ctx);
         if self.step_io().suspended() {
             return Err(Fault::Suspended);
         }
@@ -458,8 +459,7 @@ impl crate::kernel::Turn<'_> {
             self.write_trait_frame(trait_name, entity_type, entity_id, &captured_entity_data);
         }
 
-        let drew = (!sources.is_empty() && self.kernel().a_shown_row(trait_name, entity_id))
-            .then(|| Box::new(super::drawing::Drawing::redraws(drawing.as_deref(), &sources)));
+        let drew = self.drew((trait_name, entity_id), drawing.as_deref(), &sources, saves_refused);
         self.record_renders(trait_name, entity_id, sources, &mut effect_results, shown, drawing.as_deref());
 
         // Only an emit's envelope reads the source, so a tick that emits nothing builds none.

@@ -126,3 +126,38 @@ fn a_mount_seeds_no_carried_state_for_a_client_trait_no_route_page_places() {
 fn control_a_mount_seeds_a_browser_placed_traits_carried_state() {
     assert!(mounted_from_approved(BROWSER));
 }
+
+/// Whether a `SHIP` ships the order after a mount that revives an ended session and says `Order` stands in `approved`.
+fn shipped_after_a_revival(holds_state: bool) -> bool {
+    let server = EmbeddedServer::new(schema(program(SERVER)), crate::support::SCHEDULER).unwrap();
+    server.set_stateful(holds_state);
+    let done = |request: EventRequest| match server.start("Main", request) {
+        Ok(ServerProgress::Done(answer)) => answer,
+        _ => panic!("the request is taken and asks no host"),
+    };
+    let mount = |traits: Option<Vec<TraitFrom>>| EventRequest {
+        event: "INIT".into(),
+        client_id: Some("c1".into()),
+        route: Some("/".into()),
+        mount: Some(vec![MountSeed { r#trait: "Order".into(), event: LifecycleEvent::Init }]),
+        traits,
+        ..Default::default()
+    };
+    let stream = server.open_session_stream("c1");
+    // The session must hold `Order`'s state when it ends, or the revival has nothing to restore.
+    done(mount(None));
+    assert!(server.close_session_stream(stream));
+    done(mount(Some(vec![TraitFrom { r#trait: "Order".into(), from: "approved".into(), event: None }])));
+    let ship = EventRequest { event: "SHIP".into(), target_trait: Some("Order".into()), client_id: Some("c1".into()), ..Default::default() };
+    done(ship).emitted_events.iter().any(|emitted| emitted.event == "SHIPPED")
+}
+
+#[test]
+fn a_mount_reviving_an_ended_session_restores_no_server_run_state() {
+    assert!(!shipped_after_a_revival(true), "the client chose the server's state by ending its session");
+}
+
+#[test]
+fn control_a_stateless_hosts_revival_takes_the_clients_state() {
+    assert!(shipped_after_a_revival(false));
+}

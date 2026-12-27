@@ -688,7 +688,7 @@ impl Proc {
     }
 
     /// Whether the process holds mail, runs a message, or has a turn parked, asking or starting: work of its own.
-    fn busy(&self) -> bool {
+    pub(super) fn busy(&self) -> bool {
         self.working() || self.call_open()
     }
 
@@ -769,6 +769,12 @@ impl Procs {
             drop(proc);
             self.forget(id, &slot);
         }
+    }
+
+    /// How many times an empty mailbox got mail. A sender counts it before its own turn ends, so whoever reads that turn as
+    /// ended reads the count too.
+    pub(super) fn times_mailed(&self) -> u64 {
+        self.next_seq.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Every process that holds or runs something, found under the read lock and then locked one at a time.

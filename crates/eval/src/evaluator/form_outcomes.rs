@@ -23,7 +23,11 @@ pub fn form_outcomes(
     let evaluator = Evaluator::new();
     let entity = entity_of(values);
     let ctx = context_of(entity.clone());
-    let mut outcomes = FormOutcomesWire { data: submit_data(rules, values), ..FormOutcomesWire::default() };
+    let mut outcomes = FormOutcomesWire {
+        data: submit_data(rules, values),
+        emptied: emptied_fields(rules, values),
+        ..FormOutcomesWire::default()
+    };
 
     if let Some(changed) = &values.changed {
         for calculation in &rules.hidden_calculations {
@@ -125,6 +129,20 @@ fn submit_data(rules: &FormRulesWire, values: &FormValuesWire) -> ValueMap {
         data.insert(key.clone(), value.clone());
     }
     data
+}
+
+/// A held `null` the bound row did not already hold, in a field whose type cannot be empty.
+fn emptied_fields(rules: &FormRulesWire, values: &FormValuesWire) -> Vec<String> {
+    rules
+        .fields
+        .iter()
+        .filter(|field| {
+            field.nullable == Some(false)
+                && matches!(values.form_values.get(field.name.as_str()), Some(Value::Null))
+                && !matches!(values.initial_values.get(field.name.as_str()), Some(Value::Null))
+        })
+        .map(|field| field.name.clone())
+        .collect()
 }
 
 /// `@entity`: the form's bags, with the host's entity fields spread over them.
@@ -281,6 +299,46 @@ mod tests {
             json!({ "initialValues": { "qty": 5 }, "formValues": { "qty": null } }),
         );
         assert_eq!(answered["data"], json!({ "qty": null }));
+    }
+
+    fn emptied(field: Json, values: Json) -> Json {
+        outcomes(json!({ "fields": [field] }), values)["emptied"].clone()
+    }
+
+    #[test]
+    fn an_emptied_number_that_cannot_be_empty_is_named() {
+        let values = json!({ "initialValues": { "qty": 5 }, "formValues": { "qty": null } });
+        assert_eq!(emptied(json!({ "name": "qty", "nullable": false }), values), json!(["qty"]));
+    }
+
+    #[test]
+    fn an_emptied_relation_that_cannot_be_empty_is_named() {
+        let values = json!({ "initialValues": { "ownerId": "u1" }, "formValues": { "ownerId": null } });
+        assert_eq!(emptied(json!({ "name": "ownerId", "nullable": false }), values), json!(["ownerId"]));
+    }
+
+    #[test]
+    fn control_an_optional_or_undeclared_number_may_be_emptied_and_is_submitted_null() {
+        let values = json!({ "initialValues": { "qty": 5 }, "formValues": { "qty": null } });
+        for field in [json!({ "name": "qty", "nullable": true }), json!({ "name": "qty" })] {
+            let answered = outcomes(json!({ "fields": [field] }), values.clone());
+            assert_eq!(answered["emptied"], json!([]));
+            assert_eq!(answered["data"], json!({ "qty": null }));
+        }
+    }
+
+    #[test]
+    fn control_empty_text_false_an_empty_list_an_untouched_default_and_a_row_null_are_not_emptied() {
+        let field = json!({ "name": "v", "nullable": false, "defaultValue": 0 });
+        for values in [
+            json!({ "formValues": { "v": "" } }),
+            json!({ "formValues": { "v": false } }),
+            json!({ "formValues": { "v": [] } }),
+            json!({}),
+            json!({ "initialValues": { "v": null }, "formValues": { "v": null } }),
+        ] {
+            assert_eq!(emptied(field.clone(), values), json!([]));
+        }
     }
 
     #[test]

@@ -2084,18 +2084,23 @@ impl crate::kernel::Turn<'_> {
         let response = crate::effects::response::EventResponse::from_process_results(&ran, trait_name, event);
         let (rendered, navigations) = super::guests::paints_of(&response, &super::guests::painter_orbitals(self.kernel(), &ran), &embedded);
         if let Value::Object(fields) = &mut answer {
-            let seen = |emit: &Value| -> Value {
-                let Value::Object(emit) = emit else { return emit.clone() };
-                let mut shown = emit.get("payload").cloned();
-                if let Some(Value::String(event)) = emit.get("event") {
-                    self.kernel().redact_sealed_payload(trait_name, event.as_str(), &mut shown);
-                }
-                let mut emit = (**emit).clone();
-                emit.insert("seen".into(), shown.unwrap_or(Value::Null));
-                Value::object(emit)
-            };
             if let Some(Value::Array(emits)) = fields.get("emits") {
-                let emits = emits.view().iter().map(|emit| seen(&emit)).collect::<Vec<Value>>();
+                // The same successful emits in the same order, each with the row facts the read filter reads.
+                let sent = (0..result.effect_results.len()).filter_map(|at| crate::effects::response::emitted_event(&result, at));
+                let seen = |emit: &Value, sent: crate::effects::response::EmittedEvent| -> Result<Value, String> {
+                    let Value::Object(emit) = emit else { return Ok(emit.clone()) };
+                    let mut shown = emit.get("payload").cloned();
+                    self.kernel().redact_sealed_payload(trait_name, &sent.event, &mut shown);
+                    // As a guest's answer is judged: for who asked, never with the program's authority.
+                    let user = self.receiving_viewer().map_err(|fault| fault.into_kernel().to_string())?;
+                    self.kernel()
+                        .strip_payload(sent.source.as_ref(), &sent.event, &mut shown, crate::entity_access::Judge { user: &user, program: false, step: None })
+                        .map_err(|fault| fault.to_string())?;
+                    let mut emit = (**emit).clone();
+                    emit.insert("seen".into(), shown.unwrap_or(Value::Null));
+                    Ok(Value::object(emit))
+                };
+                let emits = emits.view().iter().zip(sent).map(|(emit, sent)| seen(&emit, sent)).collect::<Result<Vec<Value>, String>>()?;
                 fields.insert("emits".into(), Value::array(emits));
             }
             let queue = directed.into_iter().map(|(event, front)| Value::record([("event", Value::string(event)), ("front", Value::Bool(front))]));

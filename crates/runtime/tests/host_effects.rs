@@ -2069,7 +2069,18 @@ mod os_completion {
         }
         assert_eq!(number_of(&wired, "n"), CHAIN_LIMIT as f64);
         assert!(completions > 2000, "each ask completes as a dispatch of its own: {completions}");
-        assert!(wired.handles.completions.live_keys().is_empty());
+        // The last completion is reported before its key is released; the release rings the host's bell.
+        let bell = wired.kernel.host_wake();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let seen = bell.generation();
+            let open = wired.handles.completions.live_keys();
+            if open.is_empty() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "still open: {open:?}");
+            bell.sleep(seen, Some(Duration::from_secs(20)));
+        }
     }
 
     #[test]

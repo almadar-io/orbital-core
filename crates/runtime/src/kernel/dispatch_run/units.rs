@@ -156,15 +156,13 @@ impl RuntimeKernel {
     }
 
     /// What a call's reply gives the unit that popped the delivery: the sender's memory comes back with it.
-    fn called_reply(replied: Result<CalledReply, Fault>, memory: &mut DispatchMemory) -> (Result<UnitReply, UnitFailed>, Vec<String>, RenderWrites) {
+    fn called_reply(replied: Result<CalledReply, Fault>, memory: &mut DispatchMemory) -> (Result<UnitReply, UnitFailed>, Vec<String>) {
         match replied {
-            Ok(CalledReply { reply, memory: lent, removed, writes }) => {
-                if let Some(lent) = lent {
-                    *memory = lent;
-                }
-                (reply, removed, writes)
+            Ok(CalledReply { reply, memory: lent, removed }) => {
+                *memory = lent;
+                (reply, removed)
             }
-            Err(fault) => (Err(UnitFailed { fault, requeue: None }), Vec::new(), Vec::new()),
+            Err(fault) => (Err(UnitFailed { fault, requeue: None }), Vec::new()),
         }
     }
 
@@ -182,8 +180,6 @@ impl RuntimeKernel {
         let mut run = turn.run_of(Vec::new());
         drop(entered);
         run.root_in(context.as_run(true, identity));
-        // The run's scratch is its own and new: nothing set it before.
-        let _ = run.run_scratch().called.set(Arc::clone(&replied));
         run.locale = context.locale().cloned();
         message.hop_unit(&run, &item);
         let span = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "called", trait_name = %item.trait_name, event = %item.event, row = %row);
@@ -268,6 +264,13 @@ impl RuntimeKernel {
     /// store ask's frame (its quiet check finds the delivery queued and keeps it), and the dispatch stays under its caps.
     fn steps_on_after_init(&self, called: &CalledStage, init: &SteppedUnit) -> bool {
         called.room && init.own.is_empty() && init.directives.is_empty() && init.settled.is_empty() && !self.is_retired_store_ask(&called.row)
+    }
+
+    /// Whether a `listens` of `trait_name` that triggers `event` names the posted `delivery`.
+    fn a_listen_names(&self, trait_name: &str, event: &str, delivery: &Value) -> bool {
+        DeliveryRecord::from_value(delivery).is_some_and(|record| {
+            self.program().listeners.any_matching(&record.event, &record.source, |l| l.trait_name == trait_name && l.triggers == event)
+        })
     }
 
     /// Whether the unexecuted `item` is a message from another trait to an instance with no transition for its event in
@@ -860,6 +863,42 @@ impl crate::kernel::Turn<'_> {
                         Some(r) if self.reads_emitting_viewer(scope, event_name, r) => Some(self.arm_user_value(None, None)?),
                         _ => None,
                     };
+                    // EXEC-QUEUE-14: a posted `listens` delivery waits as any other delivery does. EXEC-DIST-17: a host
+                    // holds none for a trait the browser runs.
+                    let unhandled = result.as_ref().filter(|r| !r.executed && tick.is_none() && contained.is_none() && !*isolated);
+                    let holds_here = |_: &&ProcessEventResult| {
+                        (self.kernel().effect_executor.environment().is_client() || !self.kernel().browser_placed(scope))
+                            && self.kernel().a_listen_names(scope, event_name, seed_delivery)
+                    };
+                    if let Some(r) = unhandled.filter(holds_here) {
+                        let asker = unit_scope.asker().or_else(|| unit_scope.session()).cloned();
+                        let waiting = CascadeItem {
+                            trait_name: scope.clone(),
+                            event: event_name.clone(),
+                            payload: Arc::clone(payload),
+                            delivery: Arc::clone(seed_delivery),
+                            source_payload: Arc::clone(payload),
+                            listen_guard: None,
+                            // Its listeners are fanned below, on arrival.
+                            fans_out: false,
+                            repaint: None,
+                            completion: false,
+                            listen_key: None,
+                            row: Some(eid.clone()),
+                            asker_row: asker.is_some().then(|| Arc::from(eid.as_str())),
+                            asker,
+                            own: false,
+                            // The posted `when` is judged again when it is processed (EXEC-QUEUE-3).
+                            seeded: Some(*idx == 0),
+                        };
+                        if self.kernel().is_postponed_delivery(&waiting, r) {
+                            debug!(trait_name = %scope, row = %eid, event = %event_name, state = %r.previous_state, owner = ?self.owner_index(), "delivery:postponed");
+                            let mut held = memory.clone();
+                            held.count_delivery();
+                            held.record_delivery(&remembered, seed_delivery, view.clone());
+                            self.postpone_message(waiting, 0, held);
+                        }
+                    }
                     let followups = match caller_cascades {
                         true => super::StepFollowups::default(),
                         false => self.step_followups(SteppedEvent {
@@ -920,9 +959,9 @@ impl crate::kernel::Turn<'_> {
                         calling.call = Some(pending);
                         return Err(Fault::Suspended);
                     }
-                    let (mut reply, removed, writes) = RuntimeKernel::called_reply(pending.landed(), memory);
+                    let (mut reply, removed) = RuntimeKernel::called_reply(pending.landed(), memory);
                     self.tell_removed_rows(removed);
-                    self.send_render_writes(writes);
+                    self.take_in_render_mail();
                     let mut rest = std::mem::replace(&mut calling.rest, Stage::MakeRows);
                     if let Stage::Scopes { own, fanned, drops, directives, .. } = &mut rest {
                         // The directives order the whole seed's queue, not the callee's share of it.
@@ -1079,9 +1118,9 @@ impl crate::kernel::Turn<'_> {
                 cascade.called = Some(pending);
                 return Err(Fault::Suspended);
             }
-            let (reply, removed, writes) = RuntimeKernel::called_reply((*pending).landed(), memory);
+            let (reply, removed) = RuntimeKernel::called_reply((*pending).landed(), memory);
             self.tell_removed_rows(removed);
-            self.send_render_writes(writes);
+            self.take_in_render_mail();
             return self.apply_unit(eid, cascade, memory, outcomes, reply);
         }
         if let Some(drop) = cascade.drops.front() {
@@ -2105,49 +2144,28 @@ impl CalledUnit {
     }
 }
 
-/// Render writes of processes that do not own them, each with the owner, in the order they were made.
-type RenderWrites = Vec<(orbital_core_base::session_key::SessionKey, crate::render_store::RenderWrite)>;
-
-/// A called unit's answer in the making: the render writes its run has made so far, then its reply.
+/// A called unit's answer in the making.
 #[derive(Default)]
 pub(crate) struct CalledOut {
     pub(crate) reply: Option<CalledReply>,
-    pub(crate) writes: RenderWrites,
 }
 
 /// What a called unit did, and the sender's memory, which went with it.
 pub(crate) struct CalledReply {
     reply: Result<UnitReply, UnitFailed>,
-    /// `None` for a run that ended in a kernel error: the memory went with it.
-    memory: Option<DispatchMemory>,
+    memory: DispatchMemory,
     /// The frames of the rows the callee dropped, for the caller's session to tell its client (EXEC-DIST-7).
     removed: Vec<String>,
-    writes: RenderWrites,
 }
 
 impl CalledOut {
-    /// What the call is answered with once the run has ended, `failed` when it ended in a kernel error. The render
-    /// writes the run made go with either.
+    /// What the call is answered with once the run has ended, `failed` when it ended in a kernel error.
     pub(crate) fn answer(&mut self, failed: Option<KernelError>) -> Result<CalledReply, KernelError> {
-        let mut writes = std::mem::take(&mut self.writes);
-        let error = match (failed, self.reply.take()) {
-            (None, Some(mut reply)) => {
-                reply.writes.append(&mut writes);
-                return Ok(reply);
-            }
-            (None, None) => KernelError::Internal("the called unit ended without a reply".to_string()),
-            (Some(error), reply) => {
-                if let Some(mut reply) = reply {
-                    reply.writes.append(&mut writes);
-                    writes = reply.writes;
-                }
-                error
-            }
-        };
-        if writes.is_empty() {
-            return Err(error);
+        match (failed, self.reply.take()) {
+            (None, Some(reply)) => Ok(reply),
+            (None, None) => Err(KernelError::Internal("the called unit ended without a reply".to_string())),
+            (Some(error), _) => Err(error),
         }
-        Ok(CalledReply { reply: Err(UnitFailed { fault: Fault::Kernel(error), requeue: None }), memory: None, removed: Vec::new(), writes })
     }
 }
 
@@ -2180,9 +2198,7 @@ pub(super) struct CalledStage {
 
 impl CalledStage {
     fn reply(&mut self, reply: Result<UnitReply, UnitFailed>, removed: Vec<String>) {
-        let mut out = self.replied.lock();
-        let writes = std::mem::take(&mut out.writes);
-        out.reply = Some(CalledReply { reply, memory: Some(self.chain_memory.lend()), removed, writes });
+        self.replied.lock().reply = Some(CalledReply { reply, memory: self.chain_memory.lend(), removed });
     }
 }
 

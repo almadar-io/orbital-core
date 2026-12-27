@@ -1707,7 +1707,6 @@ impl crate::kernel::Turn<'_> {
                 trace
             })
             .collect();
-        drop(program);
         (observer.completed)(crate::dispatch_trace::DispatchTraceRecord {
             dispatch_id: run.origin.seq,
             seeds: seeds.clone(),

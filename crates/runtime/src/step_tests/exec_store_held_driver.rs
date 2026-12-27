@@ -5,12 +5,15 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::effects::response::{EventRequest, RequestPlace};
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
-use orbital_core_runtime::entity_source::EntitySource;
 use orbital_core_runtime::resumable::{IoAnswer, IoReply, IoRequest, PendingRequest};
 use serde_json::{json, Value as Json};
 use std::collections::HashMap;
 
 fn program() -> OrbitalSchema {
+    program_with(|_| {})
+}
+
+fn program_with(change: impl FnOnce(&mut Json)) -> OrbitalSchema {
     let fields = |names: &[&str]| names.iter().map(|n| json!({ "name": n, "type": "string" })).collect::<Vec<_>>();
     let held = |field: &str| json!(["array/includes", "@held.ChannelMember.channel", ["object/get", "@entity", field]]);
     let signed_in = json!(["!=", "@user.id", "anonymous"]);
@@ -90,7 +93,7 @@ fn program() -> OrbitalSchema {
     let mirror = json!({ "name": "Mirror", "linkedEntity": "Note",
         "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [arm("LOOK", json!([])), arm("SHOW", json!([["render-ui", "main", { "type": "typography", "content": "@entity.title" }]]))] } });
 
-    from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [
+    let mut app = json!({ "name": "App", "typeContractVersion": 1, "orbitals": [
         { "name": "Main", "entity": message, "auxiliaryEntities": [channel, member, note], "traits": [chat, watcher, slow, desk, line, mirror],
           "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Slow" }] }, { "name": "Home", "path": "/", "traits": [{ "ref": "Watcher" }, { "ref": "Desk" }, { "ref": "Line" }, { "ref": "Mirror" }] }] },
 
@@ -99,8 +102,9 @@ fn program() -> OrbitalSchema {
               "access_waivers": { "create_anyone": true }, "update_policy": true, "delete_policy": true, "fields": fields(&["id", "key"]) },
           "traits": [driver],
           "pages": [{ "name": "RowsBoot", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] }
-    ] }))
-    .unwrap()
+    ] });
+    change(&mut app);
+    from_json_value(&app).unwrap()
 }
 
 struct Chat {
@@ -111,7 +115,11 @@ struct Chat {
 impl Chat {
     /// `ann` belongs to `c1`; `bob` belongs to nothing.
     fn new() -> Chat {
-        let server = EmbeddedServer::new(program(), crate::support::SCHEDULER).unwrap();
+        Chat::over(program())
+    }
+
+    fn over(app: OrbitalSchema) -> Chat {
+        let server = EmbeddedServer::new(app, crate::support::SCHEDULER).unwrap();
         identity::enable(server.kernel(), &[]);
         for who in ["ann", "bob"] {
             crate::support::mount_session(&server, "Main", who);
@@ -134,7 +142,18 @@ impl Chat {
                 let mut outcomes = Vec::new();
                 for op in args["batch"]["ops"].as_array().unwrap() {
                     let table = args["collections"][op["entityType"].as_str().unwrap()].as_str().unwrap().to_string();
-                    self.tables.entry(table).or_default().push(op["data"].clone());
+                    let stored = self.tables.entry(table).or_default();
+                    if op["kind"] == "update" {
+                        let id = op.get("id").unwrap_or(&op["data"]["id"]).clone();
+                        let row = stored.iter_mut().find(|row| row["id"] == id).expect("the updated row is stored");
+                        let before = row.clone();
+                        for (field, value) in op["data"].as_object().unwrap() {
+                            row[field.as_str()] = value.clone();
+                        }
+                        outcomes.push(json!({ "kind": "updated", "row": row, "before": before }));
+                        continue;
+                    }
+                    stored.push(op["data"].clone());
                     outcomes.push(json!({ "kind": "created", "row": op["data"] }));
                 }
                 json!({ "outcomes": outcomes })
@@ -157,9 +176,13 @@ impl Chat {
 
     /// The whole answer `who` is told, as text; `Err` is the refusal the host would turn into a 500.
     fn post(&mut self, who: &str, event: &str, payload: Json) -> Result<String, String> {
+        self.post_to("Chat", who, event, payload)
+    }
+
+    fn post_to(&mut self, target: &str, who: &str, event: &str, payload: Json) -> Result<String, String> {
         let request = EventRequest {
             event: event.to_string(),
-            target_trait: Some("Chat".to_string()),
+            target_trait: Some(target.to_string()),
             client_id: Some(who.to_string()),
             payload: Some(from_json_value::<Value>(&payload).unwrap()),
             ..Default::default()
@@ -276,6 +299,39 @@ fn control_a_non_member_reads_no_row_on_its_open_stream() {
     assert!(!read.contains("\"x1\"") && read.contains("LATER"), "{read}");
 }
 
+/// What `who` is answered for `Feed`, its page's other part over the message `Chat` edits, and what `Feed` then holds.
+fn edited_beside(who: &str) -> (String, String) {
+    let mut chat = Chat::over(program_with(|app| {
+        let main = &mut app["orbitals"][0];
+        main["entity"]["update_policy"] = json!(true);
+        main["entity"]["access_waivers"] = json!({ "update_anyone": true });
+        main["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap().push(json!({ "from": "idle", "to": "idle", "event": "EDIT",
+            "effects": [["persist", "update", "ChatMessage", { "id": "x0", "channel": "c1", "sender": "ann", "content": "edited" }]] }));
+        main["traits"].as_array_mut().unwrap().push(json!({ "name": "Feed", "linkedEntity": "ChatMessage",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "SHOW", "effects": [["set", "@entity.id", "x0"]] }] } }));
+        main["pages"][1]["traits"].as_array_mut().unwrap().push(json!({ "ref": "Feed" }));
+    }));
+    chat.post_to("Feed", who, "SHOW", json!({})).unwrap();
+    let told = chat.post(who, "EDIT", json!({})).unwrap();
+    assert_eq!(chat.tables["chatmessages"][0]["content"], "edited", "control: the row was saved");
+    let held = format!("{:?}", chat.server.kernel().host_turn(Some(who)).snapshot_trait("Feed", None).entity);
+    (told, held)
+}
+
+/// EXEC-DIST-21, EXEC-STORE-4: whether a page's other part may copy the saved row is asked in the step that saved it. Asked
+/// at the seal, a store that answers later could not be read: the part lost its row (a chat page on Postgres, 2026-12-28).
+#[test]
+fn a_members_other_part_keeps_the_row_a_step_saved_when_the_read_waits_for_the_store() {
+    let (told, held) = edited_beside("ann");
+    assert!(held.contains("edited"), "{held} / {told}");
+}
+
+#[test]
+fn control_a_non_members_other_part_keeps_nothing_of_the_saved_row() {
+    let (told, held) = edited_beside("bob");
+    assert!(!held.contains("edited"), "{held} / {told}");
+}
+
 /// What `who`, with row `k1` of `Line` open, reads on its stream after a program step writes the row.
 fn watched(who: &str) -> String {
     let mut chat = Chat::new();
@@ -335,6 +391,47 @@ fn a_watching_members_sibling_keeps_a_saved_row_whose_read_waits_for_the_store()
 #[test]
 fn control_a_watching_non_members_sibling_is_pushed_nothing_of_the_saved_row() {
     let read = mirrored("bob");
+    assert!(!read.contains("news"), "{read}");
+}
+
+/// [`program`] with `Note` kept by the store driver and `Mirror` a row process of its own.
+fn stored_sibling_row_program() -> OrbitalSchema {
+    program_with(|app| {
+        let note = &mut app["orbitals"][0]["auxiliaryEntities"][2];
+        note["persistence"] = json!("persistent");
+        note["store"] = json!("Rows");
+        note["collection"] = json!("notes");
+        let mirror = &mut app["orbitals"][0]["traits"][5];
+        mirror["listens"] = json!([{ "event": "WORK", "triggers": "LOOK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }]);
+    })
+}
+
+/// What `who`, with only `Mirror`'s row open, reads on its stream after a step saves the row the driver keeps.
+fn stored_sibling_pushed(who: &str) -> String {
+    let mut chat = Chat::over(stored_sibling_row_program());
+    chat.tables.insert("notes".to_string(), vec![json!({ "id": "k1", "channel": "c1", "title": "open" })]);
+    let stream = chat.server.open_live_stream(who, None).unwrap();
+    chat.server.kernel().mount_client(who, "Main", ["Mirror"]);
+    chat.server.kernel().note_open_for_test(who, "Mirror", "k1");
+    for (trait_name, event) in [("Mirror", "LOOK"), ("Line", "SAVE")] {
+        read_out(&chat.server, stream);
+        let request = EventRequest { event: event.to_string(), target_trait: Some(trait_name.to_string()), entity_id: Some("k1".to_string()), ..Default::default() };
+        let started = chat.server.start("Main", request).expect("the step starts");
+        chat.drive(started, false);
+    }
+    assert_eq!(chat.tables["notes"][0]["title"], "news", "control: the driver saved the row");
+    pushed_to(&mut chat, stream)
+}
+
+#[test]
+fn a_sibling_row_whose_store_answers_later_pushes_its_watcher_the_saved_row() {
+    let read = stored_sibling_pushed("ann");
+    assert!(read.contains("news") && read.contains("Mirror"), "{read}");
+}
+
+#[test]
+fn control_a_sibling_row_pushes_a_watcher_its_read_refuses_no_saved_field() {
+    let read = stored_sibling_pushed("bob");
     assert!(!read.contains("news"), "{read}");
 }
 

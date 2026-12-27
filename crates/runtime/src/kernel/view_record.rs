@@ -689,9 +689,9 @@ impl crate::kernel::Turn<'_> {
             return writes;
         }
         let (mut written, mut gone) = self.step_writes(outcomes, true);
-        self.sibling_writes(outcomes, |_, _| true, |sibling, row, saved| self.session_copy_refused(sibling, row, saved), |sibling, row, saved| {
+        self.sibling_writes(outcomes, |_, _| true, |sibling, row, saved, by_step| self.session_copy_refused(sibling, row, saved, by_step), |sibling, row, saved| {
             let key = self.kernel().row_frame_key(sibling, row);
-            let Some(saved) = saved.filter(|_| !self.row_hidden(sibling, row, &SharedEntity::null())) else {
+            let Some(saved) = saved.filter(|saved| !self.kernel().a_scheduled_row(sibling, row) || !self.step_row_hidden(sibling, row, &super::live::saved_row(saved))) else {
                 if !gone.contains(&key) {
                     gone.push(key);
                 }
@@ -778,10 +778,9 @@ impl crate::kernel::Turn<'_> {
     /// Bring the frames of the sibling instances `of` picks up to each row `outcomes` saved by an update, and hand each
     /// one refreshed to `wrote` with the saved row. An instance `refused` that row keeps no frame of it and is handed
     /// to `wrote` with none (EXEC-DIST-21).
-    pub(super) fn sibling_writes(&self, outcomes: &[(String, ProcessEventResult)], of: impl Fn(&str, &str) -> bool, refused_to: impl Fn(&str, &str, &Value) -> bool, mut wrote: impl FnMut(&str, &str, Option<&Value>)) {
-        for (row_key, entity_type, saved) in self.saved_updates(outcomes) {
-            let Some(row) = saved.as_object() else { continue };
-            let Some(id): Option<Value> = row.get("id").cloned() else { continue };
+    pub(super) fn sibling_writes(&self, outcomes: &[(String, ProcessEventResult)], of: impl Fn(&str, &str) -> bool, refused_to: impl Fn(&str, &str, &Value, Option<bool>) -> bool, mut wrote: impl FnMut(&str, &str, Option<&Value>)) {
+        for SavedUpdate { writer, row_key, entity_type, saved, refused: by_step } in self.saved_updates(outcomes) {
+            let Some(id): Option<Value> = saved.as_object().and_then(|row| row.get("id")).cloned() else { continue };
             let defs = self.program().trait_definitions.clone();
             for (sibling, def) in defs.iter() {
                 if def.linked_entity.as_deref() != Some(entity_type) || self.kernel().program_wide(sibling) {
@@ -799,27 +798,16 @@ impl crate::kernel::Turn<'_> {
                 }
                 let shared = self.kernel().entity_is_shared(entity_type);
                 // Asked first: an entity no viewer is refused copies no row to judge.
-                let refused = self.kernel().judges(entity_type) && refused_to(sibling, row_key, saved);
-                let holds = {
-                    let mut slot: (String, String) = (String::new(), String::new());
-                    super::frames::frame_slot_into(&mut slot, sibling, entity_type, row_key, shared);
-                    let (key, eid) = (&slot.0, &slot.1);
-                    self.with_frames_mut(sibling, row_key, |frames| {
-                        let mut next = match frames.get_at(key, eid) {
-                            Some(held) if held.get("id").is_some_and(|held_id| *held_id != id) => return false,
-                            Some(held) => held.clone(),
-                            None => SharedEntity::empty_object(),
-                        };
-                        if refused {
-                            frames.remove_at(key, eid);
-                            return true;
-                        }
-                        for (k, v) in row.iter() {
-                            next.set_field(k.clone(), v.clone());
-                        }
-                        frames.insert_at(key, eid, next);
-                        true
+                let refused = self.kernel().judges(entity_type) && refused_to(sibling, row_key, saved, by_step);
+                let holds = if self.kernel().told_by_notice(writer, sibling, row_key) {
+                    // Its own process writes it when told; what the asker is sent is the row as saved.
+                    self.with_frames(sibling, row_key, |frames| {
+                        let mut slot: (String, String) = (String::new(), String::new());
+                        super::frames::frame_slot_into(&mut slot, sibling, entity_type, row_key, shared);
+                        frames.get_at(&slot.0, &slot.1).and_then(|held| held.get("id")).is_none_or(|held| *held == id)
                     })
+                } else {
+                    self.refresh_frame(sibling, entity_type, row_key, &id, saved, refused)
                 };
                 if !holds {
                     continue;
@@ -829,25 +817,127 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    /// The rows `outcomes` saved by an update, which siblings copy: the writer's row key, the entity type, the row.
-    pub(super) fn saved_updates<'o>(&self, outcomes: &'o [(String, ProcessEventResult)]) -> Vec<(&'o str, &'o str, &'o Value)> {
+    /// The rows `outcomes` saved by an update, which siblings copy.
+    pub(super) fn saved_updates<'o>(&self, outcomes: &'o [(String, ProcessEventResult)]) -> Vec<SavedUpdate<'o>> {
         let mut saved = Vec::new();
         for (writer, outcome) in outcomes {
             if !outcome.executed || self.kernel().program_wide(writer) {
                 continue;
             }
-            for result in &outcome.effect_results {
-                let orbital_core_base::effect_types::Effect::Persist { operation: orbital_core_base::effect_types::PersistOperation::Update, entity_type, .. } = &result.effect else { continue };
-                if result.is_failed() {
-                    continue;
-                }
-                let Some(row) = result.return_value.as_ref() else { continue };
-                if row.as_object().and_then(|fields| fields.get("id")).is_some_and(|id| !id.is_null()) {
-                    saved.push((outcome.entity_id.as_str(), entity_type.as_str(), row));
-                }
+            let judged = outcome.drew.as_deref().map(|drew| drew.saves_refused.as_slice()).unwrap_or_default();
+            for (at, (entity_type, row)) in outcome.effect_results.iter().filter_map(saved_update).enumerate() {
+                saved.push(SavedUpdate { writer, row_key: &outcome.entity_id, entity_type, saved: row, refused: judged.get(at).copied() });
             }
         }
         saved
+    }
+
+    /// Copy `saved` into `trait_name`'s frame of `row_key`, or drop that frame when `refused`; false when the frame holds
+    /// another row.
+    fn refresh_frame(&self, trait_name: &str, entity_type: &str, row_key: &str, id: &Value, saved: &Value, refused: bool) -> bool {
+        let mut slot: (String, String) = (String::new(), String::new());
+        super::frames::frame_slot_into(&mut slot, trait_name, entity_type, row_key, self.kernel().entity_is_shared(entity_type));
+        let (key, eid) = (&slot.0, &slot.1);
+        self.with_frames_mut(trait_name, row_key, |frames| {
+            let mut next = match frames.get_at(key, eid) {
+                Some(held) if held.get("id").is_some_and(|held_id| held_id != id) => return false,
+                Some(held) => held.clone(),
+                None => SharedEntity::empty_object(),
+            };
+            if refused {
+                frames.remove_at(key, eid);
+                return true;
+            }
+            for (k, v) in saved.as_object().into_iter().flat_map(|row| row.iter()) {
+                next.set_field(k.clone(), v.clone());
+            }
+            frames.insert_at(key, eid, next);
+            true
+        })
+    }
+
+    fn holds_row_instance(&self, trait_name: &str, row: &str) -> bool {
+        self.kernel()
+            .with_instance_record(trait_name, row, None, |process| self.kernel().records.holds_state(process, trait_name, row))
+            .unwrap_or(false)
+    }
+
+    /// Tell each sibling row process that holds a row `writer`'s step saved: it reads the row in its own turn
+    /// ([`Self::reread_row`]), so nobody else writes its frame (EXEC-DIST-21).
+    pub(super) fn tell_row_siblings(&self, writer: &str, outcome: &ProcessEventResult) {
+        if !outcome.executed || self.kernel().program_wide(writer) {
+            return;
+        }
+        let row_key = outcome.entity_id.as_str();
+        for (entity_type, saved) in outcome.effect_results.iter().filter_map(saved_update) {
+            let Some(id) = saved.as_object().and_then(|row| row.get("id")) else { continue };
+            let defs = self.program().trait_definitions.clone();
+            for (sibling, def) in defs.iter() {
+                if def.linked_entity.as_deref() != Some(entity_type)
+                    || self.kernel().program_wide(sibling)
+                    || !self.kernel().told_by_notice(writer, sibling, row_key)
+                    || !self.holds_row_instance(sibling, row_key)
+                {
+                    continue;
+                }
+                let Some(notice) = super::keyed_parks::RowNotice::post(&self.kernel().records, sibling, row_key) else { continue };
+                let process = super::process::ProcessId::Row(self.kernel().row_owner(sibling), row_key.into());
+                let id = id.clone();
+                self.kernel().post_process_run(process, Box::new(move |turn| turn.reread_row(notice, id)));
+            }
+        }
+    }
+
+    /// A sibling told its row was saved reads it in its own turn and holds the row until its frame has it: a store that
+    /// answers later (EXEC-STORE-4) leaves no step of the row between the read and the write.
+    fn reread_row(&self, notice: super::keyed_parks::RowNotice, id: Value) {
+        let (trait_name, row) = notice.of.clone();
+        // Dropped before the read: a later save posts a new notice.
+        drop(notice);
+        if !self.holds_row_instance(&trait_name, &row) {
+            return;
+        }
+        let Some(own) = self.kernel().self_ref.read().clone() else { return };
+        let Some(asked) = id.as_str().map(str::to_string) else { return };
+        let entity_type = self.kernel().linked_entity_of(&trait_name).unwrap_or_else(|| trait_name.clone());
+        let held = self.hold_parked_turn(None, Some((trait_name.clone(), row.clone())), None);
+        let process = self.running_process();
+        self.judge_then(
+            move |kernel: &RuntimeKernel, step: &orbital_core_eval::evaluator::context::BindingContext| {
+                use crate::effects::executor::PersistenceHandler;
+                let found = match step.step_role().ledger.as_deref().and_then(|ledger| kernel.rows.stepped(ledger)) {
+                    Some(rows) => PersistenceHandler::find(&*rows, &entity_type, &asked),
+                    None => PersistenceHandler::find(&*kernel.rows, &entity_type, &asked),
+                };
+                found.map_err(super::KernelError::Internal)
+            },
+            move |read| {
+                let Some(kernel) = own.upgrade() else { return };
+                kernel.post_judgement(process, Box::new(move |turn| {
+                    turn.apply_reread(&trait_name, &row, &id, read);
+                    drop(held);
+                }));
+            },
+        );
+    }
+
+    fn apply_reread(&self, trait_name: &str, row: &str, id: &Value, read: Result<Option<Value>, super::KernelError>) {
+        let saved = match read {
+            Ok(Some(saved)) => saved,
+            // Deleted since: its drop takes the frame.
+            Ok(None) => return,
+            Err(error) => {
+                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name, row, %error, "a saved row could not be read again");
+                return;
+            }
+        };
+        if !self.holds_row_instance(trait_name, row) {
+            return;
+        }
+        let entity_type = self.kernel().linked_entity_of(trait_name).unwrap_or_else(|| trait_name.to_string());
+        if self.refresh_frame(trait_name, &entity_type, row, id, &saved, false) {
+            self.tell_reread_row(trait_name, row, &saved);
+        }
     }
 
     /// `writes` without the frames and states of the shared rows this turn's viewer may not read; a page that holds one
@@ -956,6 +1046,36 @@ impl crate::kernel::Turn<'_> {
         let mut response = EventResponse::from_process_results(outcomes, seed_trait, event);
         self.seal_outcomes(&mut response, outcomes, None, false);
         response
+    }
+}
+
+/// A row a step saved by an update.
+pub(super) struct SavedUpdate<'o> {
+    pub(super) writer: &'o str,
+    pub(super) row_key: &'o str,
+    pub(super) entity_type: &'o str,
+    pub(super) saved: &'o Value,
+    /// Whether the viewer the step answered may not read it; `None` when the step did not judge it.
+    pub(super) refused: Option<bool>,
+}
+
+/// The entity and row `result` saved by an update, which siblings copy.
+pub(super) fn saved_update(result: &crate::kernel::EffectResult) -> Option<(&str, &Value)> {
+    let orbital_core_base::effect_types::Effect::Persist { operation: orbital_core_base::effect_types::PersistOperation::Update, entity_type, .. } = &result.effect else { return None };
+    if result.is_failed() {
+        return None;
+    }
+    let row = result.return_value.as_ref()?;
+    row.as_object()?.get("id").filter(|id| !id.is_null())?;
+    Some((entity_type.as_str(), row))
+}
+
+impl RuntimeKernel {
+    /// Whether `sibling`'s row is a process other than the one `writer`'s step on `row` runs in, so it hears of a save by
+    /// message.
+    pub(super) fn told_by_notice(&self, writer: &str, sibling: &str, row: &str) -> bool {
+        // The writer first: comparing its owner with itself would allocate on every save.
+        sibling != writer && self.a_scheduled_row(sibling, row) && !(self.a_scheduled_row(writer, row) && self.row_owner(writer) == self.row_owner(sibling))
     }
 }
 
@@ -1250,8 +1370,8 @@ impl RuntimeKernel {
         Ok(())
     }
 
-    /// The fields of `entity_type` a host's frame of `fields` leaves with no value: null in a field declared optional and
-    /// not nullable, which holds a value or nothing.
+    /// The fields of `entity_type` a host's frame of `fields` leaves with no value: null in a field not declared nullable
+    /// that is optional, which holds a value or nothing, or is one row, which its viewer may be refused.
     pub(super) fn fields_unset_by(&self, entity_type: &str, fields: &ValueMap) -> Vec<String> {
         if !fields.values().any(Value::is_null) {
             return Vec::new();
@@ -1265,10 +1385,12 @@ impl RuntimeKernel {
         definition
             .fields
             .iter()
-            .filter(|f| f.required != Some(true) && f.nullable != Some(true))
-            .filter_map(|f| f.name.as_deref())
-            .filter(|name| fields.get(*name).is_some_and(Value::is_null))
-            .map(str::to_string)
+            .filter(|f| f.nullable != Some(true))
+            .filter_map(|f| Some((f.name.as_deref()?, f.required == Some(true))))
+            .filter(|(name, required)| {
+                fields.get(*name).is_some_and(Value::is_null) && (!required || super::row_gate::holds_one_row(program, entity_type, name))
+            })
+            .map(|(name, _)| name.to_string())
             .collect()
     }
 

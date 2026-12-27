@@ -169,11 +169,7 @@ impl RuntimeKernel {
         let _door = self.host_drain();
         let stepping = self.host_turn(None);
         let news = Arc::new(RowNews { event: ran.event.to_string(), payload: ran.payload.clone(), steps: fired.into_iter().map(|step| stepping.watched_step(step)).collect() });
-        for viewer in viewers {
-            let Some(session) = super::dispatch_scope::table_key(Some(&viewer)) else { continue };
-            let news = Arc::clone(&news);
-            stepping.post_render_write(&session, move |turn, session| turn.judge_watched(session.clone(), viewer, news));
-        }
+        stepping.push_row_news(viewers, news);
     }
 
     /// The route row that emitted `emitted`: its trait and key. None for any other emit.
@@ -366,6 +362,7 @@ impl crate::kernel::Turn<'_> {
     /// The process that stepped a shown row tells its watchers as the step commits, so they hear the row's steps in the
     /// order it made them (EXEC-DIST-9). Nothing for a step a session asked for.
     pub(super) fn tell_row_watchers(&self, trait_name: &str, event: &str, payload: &Value, result: &ProcessEventResult) {
+        self.tell_row_siblings(trait_name, result);
         if !result.executed || !result.ran_as.is_none() || !self.kernel().a_shown_row(trait_name, &result.entity_id) {
             return;
         }
@@ -380,13 +377,70 @@ impl crate::kernel::Turn<'_> {
         self.kernel().send_to_watchers(&ran, &[(trait_name.to_string(), result.clone().released())]);
     }
 
+    /// Sends `news` of a row to each of `viewers`, which judges and publishes it in its own turn.
+    fn push_row_news(&self, viewers: impl IntoIterator<Item = Arc<str>>, news: Arc<RowNews>) {
+        for viewer in viewers {
+            let Some(session) = super::dispatch_scope::table_key(Some(&viewer)) else { continue };
+            let news = Arc::clone(&news);
+            self.post_render_write(&session, move |turn, session| turn.judge_watched(session.clone(), viewer, news));
+        }
+    }
+
+    /// This row process read `saved` again: the sessions with its row open are told what it now holds.
+    pub(super) fn tell_reread_row(&self, trait_name: &str, row: &str, saved: &Value) {
+        let kernel = self.kernel();
+        if !kernel.a_shown_row(trait_name, row) || kernel.owner_runner.read().is_none() {
+            return;
+        }
+        let viewers = kernel.watchers_of(trait_name, row);
+        if viewers.is_empty() {
+            return;
+        }
+        let state = self.snapshot_trait(trait_name, Some(row)).state;
+        let held = saved_row(saved);
+        let mut fields: IndexMap<String, ValueMap> = IndexMap::default();
+        fields.entry(kernel.row_frame_key(trait_name, row)).or_default().extend(held.fields().into_iter().flatten().map(|(k, v)| (k.clone(), (**v).clone())));
+        let result = ProcessEventResult {
+            ran_as: self.run_viewer(),
+            step: 0,
+            cost: None,
+            notices: Vec::new(),
+            event: None,
+            executed: false,
+            previous_state: state.clone(),
+            new_state: state,
+            effects_executed: 0,
+            effect_results: Vec::new(),
+            entity_data: held,
+            linked_entity: kernel.linked_entity_of(trait_name).unwrap_or_else(|| trait_name.to_string()),
+            payload: Arc::new(Value::Null),
+            entry: None,
+            fired_arm: None,
+            transition_index: None,
+            entity_id: row.to_string(),
+            state_entity_id: row.to_string(),
+            guards: Vec::new(),
+            effect_runs: Vec::new(),
+            cascade_dropped: Vec::new(),
+            cascade_cut: None,
+            consumed_emits: Vec::new(),
+            emit_source: kernel.emit_source_on(trait_name, row),
+            failure: None,
+            written: SharedEntity::null(),
+            callsite_payload: None,
+            drew: None,
+        };
+        let told = WatchedStep { step: (trait_name.to_string(), result), fields, gone: Vec::new(), siblings: Vec::new() };
+        self.push_row_news(viewers, Arc::new(RowNews { event: String::new(), payload: Value::Null, steps: vec![told] }));
+    }
+
     /// What the stepping process reports of `step`, its values the ones the step wrote and no later ones.
     fn watched_step(&self, step: &(String, ProcessEventResult)) -> WatchedStep {
         let outcomes = std::slice::from_ref(step);
         let (fields, gone) = self.step_writes(outcomes, false);
         let mut siblings = Vec::new();
         let kernel = self.kernel();
-        self.sibling_writes(outcomes, |sibling, row| kernel.a_scheduled_row(sibling, row), |sibling, row, saved| self.session_copy_refused(sibling, row, saved), |sibling, _, saved| siblings.extend(saved.map(|saved| (sibling.to_string(), saved_row(saved)))));
+        self.sibling_writes(outcomes, |sibling, row| kernel.a_scheduled_row(sibling, row) && !kernel.told_by_notice(&step.0, sibling, row), |sibling, row, saved, by_step| self.session_copy_refused(sibling, row, saved, by_step), |sibling, _, saved| siblings.extend(saved.map(|saved| (sibling.to_string(), saved_row(saved)))));
         WatchedStep { step: step.clone(), fields, gone, siblings }
     }
 
@@ -436,7 +490,7 @@ impl crate::kernel::Turn<'_> {
             saves: self
                 .saved_updates(std::slice::from_ref(&told.step))
                 .into_iter()
-                .map(|(_, entity_type, saved)| (entity_type.to_string(), saved_row(saved).to_value()))
+                .map(|update| (update.entity_type.to_string(), saved_row(update.saved).to_value()))
                 .collect(),
         }
     }
@@ -485,6 +539,10 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let mut seen = EventResponse::from_process_results(&readable, trait_name, &news.event);
+        if news.event.is_empty() {
+            // A row read again ran no step ([`Self::tell_reread_row`]): no event was refused.
+            (seen.guard_failed, seen.rejections) = (None, None);
+        }
         kernel.stamp_emitted_sources(&mut seen);
         // Saved rows reach every page as `persisted` items; the dispatch does not raise them a second time.
         seen.emitted_events = unpersisted(std::mem::take(&mut seen.emitted_events));
@@ -531,7 +589,7 @@ impl crate::kernel::Turn<'_> {
         }
         ctx.set_config(self.config_for(&def, &user, Some(&reader)));
         ctx.set_entity_shared(result.entity_data.clone());
-        let drew = result.drew.as_deref().map(Vec::as_slice).unwrap_or_default();
+        let drew = result.drew.as_deref().map(|drew| drew.redraws.as_slice()).unwrap_or_default();
         let (drawing, scopes) = self.watched_drawing(trait_name, result.event.as_deref().unwrap_or(event), reader, &ctx, drew)?;
         let unresolved = drew.iter().map(|redraw| EffectResult::executed(Effect::RenderUi { slot: redraw.slot.clone(), content: redraw.content.clone() })).collect();
         let Painted { drawn, sources, mut effect_results } = self.paint((trait_name, event, row), unresolved, scopes, Some(&drawing), &ctx)?;
@@ -561,7 +619,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         // A save no judgement found readable is refused.
-        let refused_copy = |name: &str, row: &str, saved: &Value| {
+        let refused_copy = |name: &str, row: &str, saved: &Value, _: Option<bool>| {
             self.session_copy_judged(name, row) && !self.asked_of(name, &saved_row(saved)).is_some_and(|asked| judged.iter().any(|judged| judged.readable_saves.contains(&asked)))
         };
         self.sibling_writes(outcomes, |name, row| !kernel.a_scheduled_row(name, row), refused_copy, |name, row, saved| sibling(name, row, saved.map(saved_row).as_ref()));
