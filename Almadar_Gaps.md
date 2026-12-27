@@ -1190,7 +1190,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 - **G-ORBITAL-CORE-743** [architectural] — A request a server's front door refuses (401, 502, 503) before the app sees it leaves its number open in the app's order (EXEC-CONC-8). The page then reports the number as lost, which needs a free connection; when requests waiting behind it hold every connection of the browser, the page stands still until one times out. Owner: orbital-core runtime (`client/client_kernel/legs.rs`, `kernel/request_order.rs`) with almadar-std (`net/atoms/std-app-route.lolo`, `cli/atoms/std-program-host.lolo`). By reading; the 409 case of the same class was seen on /chat and is fixed (almadar-std 3f02e0425). Prevention rung: none in validate; a port test with every connection held.
   Severity: medium. Root cause: one-off. Pillar: 2. Evidence: latent. Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-748`
+Next code: `G-ORBITAL-CORE-753` (748 to 751 are taken by drafts that land with their fixes)
 
 - **G-ORBITAL-CORE-733** [mechanical] — A slot named only by `expects entity`, run alone, has no declared defaults at run time, so an `@intrinsic` field declared `= {}` reads null. Owner: orbital-core runtime. The compiler carries the field into the promised shape (`orbital-compiler/src/phases/inline/entity.rs`, `merge_into_expected_entity_shape`), but `entity_defaults` is filled only from inline entity refs (`kernel/registration.rs`), so `unframed_entity_under` finds none for the stand-in (`kernel/frames.rs`). Symptom: std-record-detail's model sends `DETAIL_SCENE` with `row: null` into `loadedRow`, which is refused. Reproduction: run `friday-content-studio.lolo` alone and send PiecePanelModel INIT; runtime and persistent entities give `{}` (2026-12-26; a composed app is not shown to hit it). Prevention rung: (3) verifiers: a golden on a stand-in entity that reads an intrinsic default.
   Pillar: none. Severity: medium.
@@ -1963,5 +1963,10 @@ Next code: `G-ORBITAL-CORE-748`
   Pillar: 3. Severity: medium.
   Root cause: one-off.
   Evidence: latent.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-752** [mechanical] — A compiled program stays "current" after a symlinked library folder's target changes: `read_set::stamp` uses `symlink_metadata`, so the folder is stamped as the link, and a file added, renamed or a dangling target appearing behind it is not seen. By the same stamps, a lookup that failed for a passing reason (too many open files) is kept by `LiveFailure` (orbital-lolo `check/registry.rs`) while the folders are unchanged, until a restart or an edit. Owner: orbital-core (`crates/base/src/read_set.rs`). Reproduce (not run): link a library folder, resolve a program, add a file in the target, resolve again. The symlink hole predates a66bb9ca. Fix shape: stamp the canonical folder in the walk; do not keep a failure that came from the filesystem. Prevention rung: (3) a read-set test over a linked folder.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
   Validate-preventable: no.
 
