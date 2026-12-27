@@ -626,7 +626,10 @@ impl crate::kernel::Turn<'_> {
     ) -> Vec<(String, FrameWrite)> {
         if whole_frames {
             let mut whole: IndexMap<String, ValueMap> = IndexMap::default();
-            for (trait_name, outcome) in outcomes {
+            // A client is sent the frames of the traits its page declares; a boot trait's are the program's (EXEC-DIST-8, -9).
+            let viewer = self.thread_session().is_some();
+            let programs = |trait_name: &str| viewer && self.kernel().program_wide(trait_name);
+            for (trait_name, outcome) in outcomes.iter().filter(|(trait_name, _)| !programs(trait_name)) {
                 if let Some(fields) = outcome
                     .entity_data
                     .fields()
