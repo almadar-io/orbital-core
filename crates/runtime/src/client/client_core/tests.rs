@@ -423,7 +423,7 @@ fn an_answer_the_last_viewers_client_asked_for_reaches_nobody() {
     let answer = late(&core);
     core.post(ClientIn::HostAsked { op: "auth/sign-out".into(), succeeded: true });
     core.run_blocking();
-    let posted = |core: &ClientCore| core.driver.as_ref().unwrap().post(ClientIn::Wake);
+    let posted = |core: &ClientCore| core.driver.as_ref().unwrap().post(ClientIn::Wake { picture: true });
     let before = posted(&core);
     core.answer(answer);
     assert_eq!(posted(&core), before + 1, "the late answer was posted to the next viewer's client");
@@ -1060,7 +1060,7 @@ fn split_frame_processes_the_local_tick_before_settlement() {
     let ticks = serde_json::json!([{ "name": "f", "interval": "frame", "effects": [["log", "tick"]] }]);
     let mut core = kernel_core(ticks);
     assert_eq!(core.next_wake_in_ms(), Some(0), "the frame tick is due");
-    core.post(ClientIn::Wake);
+    core.post(ClientIn::Wake { picture: true });
     let calls = core.run();
     assert!(calls.is_empty(), "a local tick has no server leg");
     core.run_blocking();

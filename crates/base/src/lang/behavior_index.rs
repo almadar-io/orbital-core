@@ -61,8 +61,12 @@ pub struct IndexedFile {
 }
 
 impl IndexedFile {
-    /// The first directory, or `ui/<domain>` under the `ui` substrate.
+    /// The folder path above the tier directory; under no tier, the first directory, or `ui/<domain>` in the `ui` substrate.
     pub fn topic(&self) -> String {
+        let above_tier = self.tiered_topic();
+        if !above_tier.is_empty() {
+            return above_tier.join("/");
+        }
         match (self.dirs.first(), self.dirs.get(1)) {
             (Some(head), Some(next)) if head == "ui" => format!("ui/{next}"),
             (Some(head), _) => head.clone(),
@@ -424,7 +428,11 @@ mod tests {
     }
 
     #[test]
-    fn topic_is_the_first_directory_and_ui_takes_its_domain() {
+    fn topic_is_the_folder_path_above_the_tier() {
+        assert_eq!(file(&["game", "sim", "spice-row", "organisms"]).topic(), "game/sim/spice-row");
+        assert_eq!(file(&["game", "sim", "spice-row", "tests", "organisms"]).topic(), "game/sim/spice-row/tests");
+        assert_eq!(file(&["ui", "game", "hud", "atoms"]).topic(), "ui/game/hud");
+        assert_eq!(file(&["spec", "game"]).topic(), "spec");
         assert_eq!(file(&["app", "organisms"]).topic(), "app");
         assert_eq!(file(&["ui", "core", "atoms"]).topic(), "ui/core");
         assert_eq!(file(&["ui"]).topic(), "ui");

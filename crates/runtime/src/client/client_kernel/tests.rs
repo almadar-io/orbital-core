@@ -1244,7 +1244,7 @@ fn resyncs_on_overlapping_frame_legs(older: usize) -> usize {
     }
     let mut legs = Vec::new();
     for now_ms in [0, 16] {
-        port.post(ClientIn::Wake);
+        port.post(ClientIn::Wake { picture: true });
         port.run(now_ms);
         legs.extend(taken(&port).into_iter().filter_map(|out| if let ClientOut::Post { ask, leg, .. } = out { Some((ask, *leg)) } else { None }));
     }
@@ -1666,8 +1666,8 @@ fn a_port_message_reads_from_its_kind_tagged_json() {
     assert_eq!(read, ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None });
     let answer: ClientIn = serde_json::from_str(r#"{"kind":"answer","ask":3,"answer":{"kind":"unreachable","message":"x"}}"#).unwrap();
     assert_eq!(answer, ClientIn::Answer { ask: 3, answer: LegAnswer::Unreachable { message: "x".into() } });
-    let wake = serde_json::to_value(ClientOut::NextWake { in_ms: Some(5) }).unwrap();
-    assert_eq!(wake, serde_json::json!({ "kind": "nextWake", "inMs": 5 }));
+    let wake = serde_json::to_value(ClientOut::NextWake { in_ms: Some(5), picture: false }).unwrap();
+    assert_eq!(wake, serde_json::json!({ "kind": "nextWake", "inMs": 5, "picture": false }));
 }
 
 fn registered_port() -> ClientPort {
@@ -1703,7 +1703,7 @@ fn opens(outs: &[ClientOut]) -> Vec<Option<String>> {
 }
 
 fn next_wake(outs: &[ClientOut]) -> Option<Option<u64>> {
-    outs.iter().rev().find_map(|out| if let ClientOut::NextWake { in_ms } = out { Some(*in_ms) } else { None })
+    outs.iter().rev().find_map(|out| if let ClientOut::NextWake { in_ms, .. } = out { Some(*in_ms) } else { None })
 }
 
 fn failed_dispatch_frame() -> String {
@@ -1797,7 +1797,7 @@ fn a_paused_port_names_no_tick_wake_and_a_resumed_one_does() {
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Ticker".into(), "Listener".into()] });
     port.post(ClientIn::Dispatch { trait_name: "Ticker".into(), entity_id: None, event: "INIT".into(), payload: None });
-    port.post(ClientIn::Wake);
+    port.post(ClientIn::Wake { picture: true });
     port.run(0);
     let armed = next_wake(&taken(&port)).flatten();
     assert!(armed.is_some(), "control: a running clock names its next tick");
@@ -1817,7 +1817,7 @@ fn ticking_port(tick: &str) -> ClientPort {
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Ticker".into(), "Listener".into()] });
     port.post(ClientIn::Dispatch { trait_name: "Ticker".into(), entity_id: None, event: "INIT".into(), payload: None });
-    port.post(ClientIn::Wake);
+    port.post(ClientIn::Wake { picture: true });
     port.run(0);
     taken(&port);
     port
@@ -2430,7 +2430,7 @@ fn a_ported_dispatchs_local_paint_carries_the_hops_it_ran() {
 }
 
 fn wakes(outs: &[ClientOut]) -> Vec<Option<u64>> {
-    outs.iter().filter_map(|out| if let ClientOut::NextWake { in_ms } = out { Some(*in_ms) } else { None }).collect()
+    outs.iter().filter_map(|out| if let ClientOut::NextWake { in_ms, .. } = out { Some(*in_ms) } else { None }).collect()
 }
 
 /// P-058 step 11 (Track B's ask l): a tick of a trait not on the page never asks for a wake, and every wake names the
@@ -2441,17 +2441,112 @@ fn a_ported_tick_mounted_after_the_clock_started_is_woken_at_its_beat() {
     let port = ClientPort::new(schema, "port-test").unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Enter { route: None, mount_key: "a".into(), traits: vec!["Listener".into()] });
-    port.post(ClientIn::Wake);
+    port.post(ClientIn::Wake { picture: true });
     port.run(0);
     let before = wakes(&taken(&port));
     assert!(!before.contains(&Some(0)), "control: a tick off the page asks for no wake now: {before:?}");
     port.post(ClientIn::Enter { route: None, mount_key: "b".into(), traits: vec!["Ticker".into(), "Listener".into()] });
-    port.post(ClientIn::Wake);
+    port.post(ClientIn::Wake { picture: true });
     port.run(0);
-    port.post(ClientIn::Wake);
+    port.post(ClientIn::Wake { picture: true });
     port.run(0);
     let named = wakes(&taken(&port));
     assert_eq!(named.last(), Some(&Some(1_000)), "the mounted tick is named at its beat: {named:?}");
+}
+
+/// A registered page of one `Drawer` whose ticks count into its row: `draw` every frame and `beat` every 100 ms, those of
+/// them `named`.
+fn drawn_port(named: &[&str], while_visible: bool) -> ClientPort {
+    let ticks: Vec<serde_json::Value> = [("draw", serde_json::json!("frame")), ("beat", serde_json::json!(100))]
+        .into_iter()
+        .filter(|(name, _)| named.contains(name))
+        .map(|(name, interval)| {
+            let field = format!("@entity.{name}");
+            serde_json::json!({ "name": name, "interval": interval, "whileVisible": while_visible, "effects": [["set", field, ["+", field, 1]]] })
+        })
+        .collect();
+    let schema = from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Count", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" },
+                { "name": "draw", "type": "number", "default": 0 },
+                { "name": "beat", "type": "number", "default": 0 }
+            ] },
+            "traits": [{
+                "name": "Drawer", "linkedEntity": "Count", "dispatch": "client",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] },
+                "ticks": ticks
+            }]
+        }]
+    }))
+    .unwrap();
+    let port = ClientPort::new(schema, "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Drawer".into()] });
+    port.post(ClientIn::Dispatch { trait_name: "Drawer".into(), entity_id: None, event: "INIT".into(), payload: None });
+    port.run(0);
+    port
+}
+
+fn named_wakes(outs: &[ClientOut]) -> Vec<(Option<u64>, bool)> {
+    outs.iter().filter_map(|out| if let ClientOut::NextWake { in_ms, picture } = out { Some((*in_ms, *picture)) } else { None }).collect()
+}
+
+/// How often `draw` and `beat` ran in a wake at `now_ms`, and the wakes it named.
+fn woken(port: &ClientPort, picture: bool, now_ms: u64) -> ([f64; 2], Vec<(Option<u64>, bool)>) {
+    let counts = || {
+        let row = serde_json::to_value(port.kernel().snapshot_trait("Drawer", None).entity).unwrap();
+        ["draw", "beat"].map(|name| row[name].as_f64().unwrap_or(0.0))
+    };
+    taken(port);
+    let before = counts();
+    port.post(ClientIn::Wake { picture });
+    port.run(now_ms);
+    let after = counts();
+    ([after[0] - before[0], after[1] - before[1]], named_wakes(&taken(port)))
+}
+
+/// EXEC-TICK-11: a `"frame"` tick asks for the next picture, never for a wake now, and asks again after each.
+#[test]
+fn a_frame_tick_waits_for_each_picture_the_host_draws() {
+    let port = drawn_port(&["draw"], false);
+    assert_eq!(named_wakes(&taken(&port)).last(), Some(&(None, true)), "nothing timed is due, a picture is waited for");
+    for now in [16, 33, 50] {
+        assert_eq!(woken(&port, true, now), ([1.0, 0.0], vec![(None, true)]), "one run and one new ask at {now}");
+    }
+}
+
+/// EXEC-TICK-11: a timed wake between two pictures runs the timed tick alone, and a picture before the timed instant the
+/// `"frame"` tick alone.
+#[test]
+fn a_timed_wake_runs_no_frame_tick_and_a_picture_runs_no_early_interval_tick() {
+    let port = drawn_port(&["draw", "beat"], false);
+    woken(&port, false, 0);
+    assert_eq!(woken(&port, true, 40), ([1.0, 0.0], vec![(Some(60), true)]));
+    assert_eq!(woken(&port, false, 100), ([0.0, 1.0], vec![(Some(100), true)]));
+}
+
+/// Control: a page whose ticks are all timed waits for no picture, and a picture runs none of them early.
+#[test]
+fn control_an_interval_tick_waits_for_no_picture() {
+    let port = drawn_port(&["beat"], false);
+    woken(&port, false, 0);
+    assert_eq!(woken(&port, true, 40), ([0.0, 0.0], vec![(Some(60), false)]));
+    assert_eq!(woken(&port, false, 100), ([0.0, 1.0], vec![(Some(100), false)]));
+}
+
+/// Control: a hidden page's `[visible]` `"frame"` tick asks for no picture, and asks again once the page is back.
+#[test]
+fn control_a_hidden_pages_visible_frame_tick_waits_for_no_picture() {
+    let port = drawn_port(&["draw"], true);
+    taken(&port);
+    port.post(ClientIn::Presence { away: true });
+    port.run(10);
+    assert!(!named_wakes(&taken(&port)).last().unwrap().1, "a hidden page asks for no picture");
+    port.post(ClientIn::Presence { away: false });
+    port.run(20);
+    assert!(named_wakes(&taken(&port)).last().unwrap().1, "back on screen it asks again");
 }
 
 /// A client `Editor` whose `autosave` tick runs `effects` beside a browser-stored `Notes`.
@@ -2484,7 +2579,7 @@ fn woken_posts(effects: serde_json::Value) -> Vec<(String, crate::effects::respo
     let port = ClientPort::new(browser_store_ticker(effects), "port-test").unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Editor".into()] });
-    port.post(ClientIn::Wake);
+    port.post(ClientIn::Wake { picture: true });
     port.run(0);
     taken(&port)
         .into_iter()
@@ -3087,7 +3182,7 @@ fn a_client_with_no_credential_mounts_as_the_visitor_at_once() {
 
 /// The wait the port last named in its outs, if it named one.
 fn wake_named(outs: &[ClientOut]) -> Option<Option<u64>> {
-    outs.iter().rev().find_map(|out| if let ClientOut::NextWake { in_ms } = out { Some(*in_ms) } else { None })
+    outs.iter().rev().find_map(|out| if let ClientOut::NextWake { in_ms, .. } = out { Some(*in_ms) } else { None })
 }
 
 /// G-CROSS-1302: a page asked for while the host still reads its kept store waits for the answer, then opens; the
@@ -5020,7 +5115,7 @@ fn traced_hops(outs: &[ClientOut]) -> Vec<&crate::kernel::TraceHop> {
 fn a_program_that_asks_for_a_trace_posts_its_hops_when_due() {
     let (early, client_ref, due) = clicked_on_the_port(traced(books_schema()));
     assert!(traced_hops(&early).is_empty(), "{early:?}");
-    assert!(early.iter().any(|out| matches!(out, ClientOut::NextWake { in_ms: Some(100) })), "{early:?}");
+    assert!(early.iter().any(|out| matches!(out, ClientOut::NextWake { in_ms: Some(100), .. })), "{early:?}");
     assert!(client_ref.is_some());
     let hops = traced_hops(&due);
     for kind in [HopKind::Door, HopKind::Ask, HopKind::Answer, HopKind::Applied, HopKind::PaintAsked] {
@@ -5098,7 +5193,7 @@ fn traced_ticker_of(schema: OrbitalSchema) -> ClientPort {
 
 /// One woken tick at `now_ms`, and everything posted until its trace is due.
 fn woken_and_flushed(port: &ClientPort, now_ms: u64) -> Vec<ClientOut> {
-    port.post(ClientIn::Wake);
+    port.post(ClientIn::Wake { picture: true });
     port.run(now_ms);
     let mut outs = taken(port);
     port.run(now_ms + 100);
@@ -5221,7 +5316,7 @@ fn parked_fold() -> ParkedFold {
     }));
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: ["Saver", "Host", "Logger", "Clicker"].map(String::from).to_vec() });
-    port.post(ClientIn::Wake);
+    port.post(ClientIn::Wake { picture: false });
     port.run(0);
     assert_eq!(wakes(&taken(&port)).last(), Some(&Some(1_000)), "control: the page's beat is named");
     let save = || ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None };
@@ -5311,7 +5406,7 @@ fn a_click_during_a_parked_fold_is_handled_after_it() {
 fn a_tick_due_during_a_parked_fold_names_no_wake_until_it_lands() {
     let parked = parked_fold();
     for now in [5_000, 5_001, 9_000] {
-        parked.port.post(ClientIn::Wake);
+        parked.port.post(ClientIn::Wake { picture: false });
         parked.port.run(now);
         assert!(wakes(&taken(&parked.port)).iter().all(Option::is_none), "at {now} ms");
     }

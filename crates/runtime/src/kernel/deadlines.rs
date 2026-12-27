@@ -610,12 +610,13 @@ impl RuntimeKernel {
     /// [`Self::due_tick_names`] names by the kernel's clock. `calendar` is read only when a cron tick reaches its check.
     pub fn due_ticks_at(&self, now_ms: u64, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> DueTicks {
         self.free_quiet_sessions();
-        self.ticks_due(now_ms, calendar)
+        self.ticks_due(now_ms, true, calendar)
     }
 
     /// [`Self::due_ticks_at`] without the quiet sessions' expiry: a browser's frame, whose one session its page ends.
-    pub(crate) fn ticks_due(&self, now_ms: u64, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> DueTicks {
-        let (mut due, deadlines) = self.due_selection(now_ms, || self.clock_now(), calendar, None);
+    /// `picture`: the pass is made for a picture the host draws, so its `"frame"` ticks run (EXEC-TICK-11).
+    pub(crate) fn ticks_due(&self, now_ms: u64, picture: bool, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> DueTicks {
+        let (mut due, deadlines) = self.due_selection(now_ms, picture, || self.clock_now(), calendar, None);
         due.extend(deadlines.into_iter().map(|(trait_name, tick)| TickRef { trait_name, tick: tick.spelled() }));
         due
     }
@@ -634,8 +635,13 @@ impl RuntimeKernel {
     /// kernel does not run, that has no process to step ([`Self::clock_tick_held`]) or none in a state it runs in
     /// ([`Self::tick_in_state`]) names no wake.
     pub(crate) fn next_tick_in_ms(&self, now_ms: u64) -> Option<u64> {
+        self.next_tick(now_ms).next_pass_in_ms()
+    }
+
+    /// [`Self::next_tick_in_ms`] for a host that draws pictures: a waiting `"frame"` tick apart from the timed ones.
+    pub(crate) fn next_tick(&self, now_ms: u64) -> crate::tick_clock::NextDue {
         let mut clock = self.deadlines.clock();
-        let ticks = clock.next_due_among(
+        let mut next = clock.next_due_among(
             now_ms,
             || crate::tick_clock::Calendar::at(self.clock_now() as i64),
             |trait_name, tick| self.clock_tick_held(trait_name, tick),
@@ -643,7 +649,8 @@ impl RuntimeKernel {
             |trait_name, tick| self.due_tick_held(trait_name, tick),
         );
         let deadline = (!clock.is_paused()).then(|| self.next_deadline_in_ms()).flatten();
-        ticks.into_iter().chain(deadline).min()
+        next.in_ms = next.in_ms.into_iter().chain(deadline).min();
+        next
     }
 
     /// Whether an interval or cron tick has a process to step: it runs here, and a session trait's has a holding session.
@@ -923,11 +930,11 @@ impl RuntimeKernel {
     /// The one decision of which ticks are due at monotonic `now_ms` and, for deadline rows, at epoch `deadline_now`: the
     /// interval and cron ticks (their phase advanced), and apart from them each deadline tick with a due row, none while
     /// the clock is paused. `viewer` names the session an interval pass runs in, an ended one stepping nothing.
-    fn due_selection(&self, now_ms: u64, deadline_now: impl FnOnce() -> f64, calendar: impl FnMut() -> crate::tick_clock::Calendar, viewer: Option<&str>) -> (DueTicks, std::collections::BTreeSet<super::dispatch_scope::TickKey>) {
+    fn due_selection(&self, now_ms: u64, picture: bool, deadline_now: impl FnOnce() -> f64, calendar: impl FnMut() -> crate::tick_clock::Calendar, viewer: Option<&str>) -> (DueTicks, std::collections::BTreeSet<super::dispatch_scope::TickKey>) {
         let ended = viewer.is_some_and(|name| self.session_ended(name));
         let (mut interval, paused) = {
             let mut clock = self.deadlines.clock();
-            (clock.due_among(now_ms, calendar, |trait_name, tick| self.tick_runs(trait_name, tick), |trait_name, tick| self.tick_in_state(trait_name, tick, viewer)), clock.is_paused())
+            (clock.due_among(now_ms, picture, calendar, |trait_name, tick| self.tick_runs(trait_name, tick), |trait_name, tick| self.tick_in_state(trait_name, tick, viewer)), clock.is_paused())
         };
         let mut deadlines = if paused || !self.records.any_armed() { Default::default() } else { self.records.due_deadline_ticks(deadline_now()) };
         if ended {
@@ -940,7 +947,7 @@ impl RuntimeKernel {
 
     /// The ticks [`Self::due_selection`] picks, each to be taken with [`Self::take_due_tick`] as it runs.
     pub(super) fn due_tick_names(&self, now_ms: u64, deadline_now: f64, calendar: impl FnMut() -> crate::tick_clock::Calendar, viewer: Option<&str>) -> impl Iterator<Item = DueName> {
-        let (interval, deadlines) = self.due_selection(now_ms, || deadline_now, calendar, viewer);
+        let (interval, deadlines) = self.due_selection(now_ms, true, || deadline_now, calendar, viewer);
         let interval = interval.into_iter().map(|TickRef { trait_name, tick }| DueName { interval: true, trait_name, tick: DeadlineKey::Declared(tick) });
         interval.chain(deadlines.into_iter().map(|(trait_name, tick)| DueName { interval: false, trait_name, tick }))
     }
@@ -1551,7 +1558,7 @@ mod clock_tests {
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
                 "ticks": [{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [["log", "tick"]] }] }] }] });
         kernel.register_schema(orbital_core_base::json_value::from_json_value(&program).unwrap()).unwrap();
-        assert!(kernel.ticks_due(0, noon).is_empty(), "the first pass only captures the clock");
+        assert!(kernel.ticks_due(0, true, noon).is_empty(), "the first pass only captures the clock");
         (kernel, unreadable)
     }
 
@@ -1559,7 +1566,7 @@ mod clock_tests {
     fn a_tick_pass_with_nothing_armed_reads_no_clock() {
         let (kernel, unreadable) = unreadable_clock();
         unreadable.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(kernel.ticks_due(1000, noon).len(), 1);
+        assert_eq!(kernel.ticks_due(1000, true, noon).len(), 1);
     }
 
     #[test]
@@ -1567,7 +1574,7 @@ mod clock_tests {
         let (kernel, unreadable) = unreadable_clock();
         kernel.arm_event(None, "k", "Pulse", "DONE", 1.0).unwrap();
         unreadable.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.ticks_due(1000, noon))).is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.ticks_due(1000, true, noon))).is_err());
     }
 
     // EXEC-CONC-2: a paused clock selects no deadline tick, and keeps the row for the resume.

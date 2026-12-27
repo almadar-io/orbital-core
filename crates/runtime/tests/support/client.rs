@@ -194,7 +194,7 @@ impl Client {
     /// Move the host's clock to `now_ms` and run what is due then, as the port's wake does.
     pub fn begin_wake(&self, now_ms: u64) -> u64 {
         *self.now_ms.lock() = now_ms;
-        self.post(ClientIn::Wake)
+        self.post(ClientIn::Wake { picture: true })
     }
 
     pub fn wake(&self, now_ms: u64) -> Result<Settled, Failure> {

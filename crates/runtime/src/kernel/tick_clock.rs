@@ -31,6 +31,22 @@ pub struct TickRef {
 
 pub type DueTicks = Vec<TickRef>;
 
+/// When a clock wants its next pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NextDue {
+    /// Milliseconds until the next instant of an interval, cron or deadline tick; `None` while none is ever due.
+    pub in_ms: Option<u64>,
+    /// A `"frame"` tick waits for the next picture its host draws (EXEC-TICK-11).
+    pub picture: bool,
+}
+
+impl NextDue {
+    /// The wait of a host that draws no pictures: a `"frame"` tick is due on its next pass.
+    pub fn next_pass_in_ms(self) -> Option<u64> {
+        if self.picture { Some(0) } else { self.in_ms }
+    }
+}
+
 /// One calendar moment, in the viewer's local time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Calendar {
@@ -396,7 +412,7 @@ impl TickClock {
     /// been captured by a pass, the rest of its phase for an interval, the rest of its once-a-second check for a cron;
     /// `None` when paused or nothing is declared. A pass earlier than this fires nothing, so a host need not wake sooner.
     pub fn next_due_in_ms(&mut self, now_ms: u64) -> Option<u64> {
-        self.next_due_among(now_ms, Calendar::local_now, |_, _| true, |_, _| true, |_, _| false)
+        self.next_due_among(now_ms, Calendar::local_now, |_, _| true, |_, _| true, |_, _| false).next_pass_in_ms()
     }
 
     /// [`Self::next_due_in_ms`] over the ticks that `runs` admits only, as [`Self::due_among`] passes them: a tick that
@@ -411,12 +427,13 @@ impl TickClock {
         runs: impl Fn(&str, &str) -> bool,
         in_state: impl Fn(&str, &str) -> bool,
         held: impl Fn(&str, &str) -> bool,
-    ) -> Option<u64> {
+    ) -> NextDue {
+        let mut next = NextDue { in_ms: None, picture: false };
         if self.paused {
-            return None;
+            return next;
         }
         let (away, off_screen) = (self.away, &self.off_screen);
-        self.entries
+        let waiting = self.entries
             .iter_mut()
             .filter(|entry| runs(entry.trait_name.as_str(), entry.tick_name.as_str()) && entry.visible(away, off_screen))
             .filter(|entry| !(matches!(entry.schedule, Schedule::EveryPass) && held(entry.trait_name.as_str(), entry.tick_name.as_str())))
@@ -431,9 +448,16 @@ impl TickClock {
                         entry.advance(now_ms, &mut calendar);
                     }
                 }
-                Some(entry.due_in(now_ms).1)
-            })
-            .min()
+                Some((matches!(entry.schedule, Schedule::EveryPass), entry.due_in(now_ms).1))
+            });
+        for (picture, in_ms) in waiting {
+            if picture {
+                next.picture = true;
+            } else {
+                next.in_ms = Some(next.in_ms.map_or(in_ms, |least| least.min(in_ms)));
+            }
+        }
+        next
     }
 
     /// Whether `tick_name` of `trait_name` fires on every pass (`"frame"` or interval 0).
@@ -475,16 +499,18 @@ impl TickClock {
         now_ms: u64,
         calendar: impl FnMut() -> Calendar,
     ) -> DueTicks {
-        self.due_among(now_ms, calendar, |_, _| true, |_, _| true)
+        self.due_among(now_ms, true, calendar, |_, _| true, |_, _| true)
     }
 
     /// [`Self::due`] over the ticks that `runs` admits only. A tick it does not (its trait is unmounted) neither fires
     /// nor accumulates; its timestamp is cleared, so a remount only captures it on the next pass. A `[visible]` tick off
     /// screen does not fire and keeps its grid, and so does one that `in_state` does not hold of: an instant of its grid
     /// that comes while no instance is in a state it runs in is dropped (EXEC-TICK-1).
+    /// A `"frame"` tick fires only on a pass made for a `picture` (EXEC-TICK-11).
     pub fn due_among(
         &mut self,
         now_ms: u64,
+        picture: bool,
         mut calendar: impl FnMut() -> Calendar,
         runs: impl Fn(&str, &str) -> bool,
         in_state: impl Fn(&str, &str) -> bool,
@@ -498,7 +524,7 @@ impl TickClock {
                 entry.last_ms = None;
                 continue;
             }
-            if !entry.visible(self.away, &self.off_screen) {
+            if !entry.visible(self.away, &self.off_screen) || (!picture && matches!(entry.schedule, Schedule::EveryPass)) {
                 continue;
             }
             entry.rejoin(now_ms);
@@ -875,7 +901,7 @@ mod tests {
         for in_state in [false, true] {
             let mut c = clock(json!([{ "name": "beat", "interval": "* * * * *", "effects": [["log", "tick"]] }]));
             c.due(0, || cal(1, 0));
-            let at_minute = c.due_among(1_000, || cal(1, 0), |_, _| true, |_, _| in_state);
+            let at_minute = c.due_among(1_000, true, || cal(1, 0), |_, _| true, |_, _| in_state);
             assert_eq!(names(at_minute).len(), usize::from(in_state));
             assert!(c.due(2_000, || cal(1, 0)).is_empty(), "the same minute never fires later");
         }

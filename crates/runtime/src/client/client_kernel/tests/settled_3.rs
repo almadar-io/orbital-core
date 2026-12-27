@@ -61,7 +61,7 @@ fn a_server_fetch_mount_returns_the_client_listeners_render_and_state() {
 #[test]
 fn a_mount_with_no_server_backed_seed_posts_nothing() {
     let (kernel, server) = mount_kernel(false);
-    kernel.post(ClientIn::Wake);
+    kernel.post(ClientIn::Wake { picture: true });
     kernel.answer_all();
     let begun = kernel.begin_mount(None, &[seed("Title", "INIT")], Value::Null);
     assert!(kernel.asked().is_empty());

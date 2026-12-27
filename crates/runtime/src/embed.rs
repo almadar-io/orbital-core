@@ -1505,12 +1505,12 @@ impl EmbeddedKernel {
         turn.frames_since(since).ok_or_else(|| "this kernel keeps no frame record".to_string())
     }
 
-    /// One host frame of the tick clock at monotonic `now_ms`: every due tick runs at most once.
+    /// One frame a host draws, at monotonic `now_ms`: every due tick runs at most once, the `"frame"` ones each time.
     /// `None` when nothing fired and nothing failed.
     pub fn frame(&self, now_ms: u64) -> Result<Option<FrameWire>, String> {
         let _call = self.kernel.host_drain();
         Ok(self
-            .frame_with(now_ms, |orbital, dispatch| self.dispatch_wire(orbital, dispatch), |wire| &mut wire.response)?
+            .frame_with(now_ms, true, |orbital, dispatch| self.dispatch_wire(orbital, dispatch), |wire| &mut wire.response)?
             .map(|parts| FrameWire {
                 fired: parts.fired,
                 response: parts.response,
@@ -1532,21 +1532,27 @@ impl EmbeddedKernel {
         self.kernel.next_tick_in_ms(now_ms)
     }
 
+    /// [`Self::next_wake_in_ms`] for a host that draws pictures (EXEC-TICK-11).
+    pub fn next_wake(&self, now_ms: u64) -> crate::tick_clock::NextDue {
+        self.kernel.next_tick(now_ms)
+    }
+
     /// [`Self::frame`] for the client role: the emit cascades stay [`ClientDispatch`]es, which the client kernel posts
     /// and folds itself (no wire flight is opened).
-    pub fn frame_client(&self, now_ms: u64) -> Result<Option<FrameParts<(String, ClientDispatch)>>, String> {
+    pub fn frame_client(&self, now_ms: u64, picture: bool) -> Result<Option<FrameParts<(String, ClientDispatch)>>, String> {
         let _call = self.kernel.host_drain();
-        self.frame_with(now_ms, |orbital, dispatch| Ok((orbital.to_string(), dispatch)), |(_, dispatch)| &mut dispatch.response)
+        self.frame_with(now_ms, picture, |orbital, dispatch| Ok((orbital.to_string(), dispatch)), |(_, dispatch)| &mut dispatch.response)
     }
 
     fn frame_with<D>(
         &self,
         now_ms: u64,
+        picture: bool,
         mut wrap: impl FnMut(&str, ClientDispatch) -> Result<D, String>,
         response_of: impl Fn(&mut D) -> &mut EventResponse,
     ) -> Result<Option<FrameParts<D>>, String> {
         let turn = self.kernel.program_turn();
-        let due = self.kernel.ticks_due(now_ms, || Calendar::at(self.kernel.clock_now() as i64));
+        let due = self.kernel.ticks_due(now_ms, picture, || Calendar::at(self.kernel.clock_now() as i64));
         if due.is_empty() {
             return Ok(None);
         }

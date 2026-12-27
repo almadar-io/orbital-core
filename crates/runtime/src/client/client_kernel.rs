@@ -537,11 +537,11 @@ impl ClientKernel {
     }
 
     /// Run the local half of one frame; its responses are ready to paint immediately.
-    pub fn begin_frame(&self, now_ms: u64) -> Result<Option<BegunFrame>, BridgeError> {
+    pub fn begin_frame(&self, now_ms: u64, picture: bool) -> Result<Option<BegunFrame>, BridgeError> {
         let _ordered = self.begin_order.lock();
         let Some(parts) = self
             .embedded
-            .frame_client(now_ms)
+            .frame_client(now_ms, picture)
             .map_err(BridgeError::Server)?
         else {
             return Ok(None);

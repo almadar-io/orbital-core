@@ -113,8 +113,9 @@ pub enum ClientIn {
     },
     /// The answer to [`ClientOut::Post`] `ask`.
     Answer { ask: u64, answer: LegAnswer },
-    /// The instant the kernel named in [`ClientOut::NextWake`] came: its due ticks run.
-    Wake,
+    /// The instant the kernel named in [`ClientOut::NextWake`] came: its due ticks run. `picture`: the host is about to
+    /// draw one, so the `"frame"` ticks run too (EXEC-TICK-11).
+    Wake { picture: bool },
     /// What the host's views hold: `frames` while one paints ticks, `feed` while one hears a live stream the host can
     /// open. A held stream is asked for again whenever it drops.
     Views { frames: bool, feed: bool },
@@ -349,10 +350,12 @@ pub enum ClientOut {
         item: Option<FeedFolded>,
     },
     /// How many milliseconds after the last [`ClientPort::run`]'s instant to post [`ClientIn::Wake`]; `None` while
-    /// nothing is ever due.
+    /// nothing timed is ever due. `picture`: a `"frame"` tick waits, so post one as the host draws its next picture too,
+    /// whichever comes first (EXEC-TICK-11).
     NextWake {
         #[serde(rename = "inMs")]
         in_ms: Option<u64>,
+        picture: bool,
     },
     /// Open the live stream, resuming after `since` when the host numbered frames before; answer with
     /// [`ClientIn::FeedOpened`] or [`ClientIn::FeedClosed`].
@@ -389,7 +392,7 @@ pub enum ClientOut {
 impl ClientIn {
     /// Whether this input needs a turn of the program, or changes the page a parked fold's answer is for.
     fn waits_for_fold(&self) -> bool {
-        self.waits_for_kept() || matches!(self, ClientIn::Wake | ClientIn::LazyRead { .. })
+        self.waits_for_kept() || matches!(self, ClientIn::Wake { .. } | ClientIn::LazyRead { .. })
     }
 
     /// Whether this input reads or changes what the kept store seeds (the page, the identity, the locale, the trail).
@@ -415,7 +418,7 @@ impl ClientIn {
             | ClientIn::Emit { .. } => true,
             ClientIn::Registered { .. }
             | ClientIn::Answer { .. }
-            | ClientIn::Wake
+            | ClientIn::Wake { .. }
             | ClientIn::Views { .. }
             | ClientIn::FeedOpened
             | ClientIn::FeedClosed { .. }
@@ -819,8 +822,8 @@ struct PortState {
     revivals: ByResidence<Option<Revival>>,
     /// Lazy orbitals whose file a prefetch asked for and the host has not answered.
     prefetching: std::collections::HashSet<String>,
-    /// The instant last named in [`ClientOut::NextWake`], on the host's monotonic clock.
-    wake: Option<Option<u64>>,
+    /// The instant last named in [`ClientOut::NextWake`], on the host's monotonic clock, and whether it named a picture.
+    wake: Option<(Option<u64>, bool)>,
     feed: FeedState,
     due: Deadlines<FeedDue>,
     kept: Kept,
@@ -1707,7 +1710,7 @@ impl ClientPort {
             ClientIn::NavLabel { label } => self.label_page(input, label),
             ClientIn::NavItems { items } => self.label_nav_items(input, &items),
             ClientIn::Back => self.back(input),
-            ClientIn::Wake => self.wake(input, now_ms),
+            ClientIn::Wake { picture } => self.wake(input, picture, now_ms),
             ClientIn::Enter { route, mount_key, traits } => match self.kernel.embedded.enter(route.as_deref(), &mount_key, traits) {
                 Ok(entered) => {
                     let left = entered.left.iter().flat_map(|left| left.traits.iter().cloned()).collect();
@@ -1949,9 +1952,9 @@ impl ClientPort {
         }
     }
 
-    fn wake(&self, input: u64, now_ms: u64) {
+    fn wake(&self, input: u64, picture: bool, now_ms: u64) {
         self.state.lock().wake = None;
-        match self.kernel.begin_frame(now_ms) {
+        match self.kernel.begin_frame(now_ms, picture) {
             Ok(Some(begun)) => {
                 self.out(ClientOut::Local { input, responses: begun.local().to_vec(), awaiting: begun.awaiting() });
                 self.note_beyond(input, beyond_of(|topology| begun.awaiting_beyond(topology)));
@@ -2603,17 +2606,20 @@ impl ClientPort {
     /// Tell the host when to wake the kernel next, when that instant changed: the kernel's own ticks and deadlines, and
     /// the stream's.
     fn name_next_wake(&self, now_ms: u64) {
+        let next = self.kernel.embedded.next_wake(now_ms);
         // A parked fold holds every wake back, so a due tick names none: the host's answer runs the port again.
         let held = self.kernel.fold_parked();
-        let ticks = if held { None } else { self.kernel.embedded.next_wake_in_ms(now_ms).map(|wait| now_ms.saturating_add(wait)) };
+        let picture = next.picture && !held;
+        let ticks = next.in_ms.filter(|_| !held).map(|wait| now_ms.saturating_add(wait));
         let mut state = self.state.lock();
         let kept = state.kept_wait.map(|(_, until)| until);
         let traced = state.trace.as_ref().and_then(|trace| trace.due);
         let at = [ticks, state.due.next_due_ms(), kept, traced].into_iter().flatten().min();
         let in_ms = at.map(|at| at.saturating_sub(now_ms));
-        if state.wake != Some(at) {
-            state.wake = Some(at);
-            state.outbox.push_back(ClientOut::NextWake { in_ms });
+        let named = (at, picture);
+        if state.wake != Some(named) {
+            state.wake = Some(named);
+            state.outbox.push_back(ClientOut::NextWake { in_ms, picture });
         }
     }
 }
@@ -2713,7 +2719,7 @@ mod tests {
         port.post(ClientIn::FeedClosed { refused: false });
         port.run(100);
         let dropped = outs(&port);
-        assert!(dropped.iter().any(|out| matches!(out, ClientOut::NextWake { in_ms: Some(FEED_REOPEN_MS) })), "{dropped:?}");
+        assert!(dropped.iter().any(|out| matches!(out, ClientOut::NextWake { in_ms: Some(FEED_REOPEN_MS), .. })), "{dropped:?}");
         port.run(100 + FEED_REOPEN_MS);
         let due = outs(&port);
         assert!(due.iter().any(|out| matches!(out, ClientOut::OpenFeed { .. })), "{due:?}");

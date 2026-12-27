@@ -535,7 +535,7 @@ impl ClientCore {
             return false;
         }
         self.next_wake_ms = None;
-        self.post(ClientIn::Wake).is_some()
+        self.post(ClientIn::Wake { picture: true }).is_some()
     }
 
     /// Paint one out of the port.
@@ -650,7 +650,9 @@ impl ClientCore {
                 self.trail = trail;
                 self.painted = true;
             }
-            ClientOut::NextWake { in_ms } => self.next_wake_ms = in_ms.map(|ms| now_ms.saturating_add(ms)),
+            ClientOut::NextWake { in_ms, picture } => {
+                self.next_wake_ms = if picture { Some(now_ms) } else { in_ms.map(|ms| now_ms.saturating_add(ms)) };
+            }
             ClientOut::Entered { .. } => {}
             other => tracing::debug!(target: "almadar::client", out = ?other, "port out with nothing to paint"),
         }
