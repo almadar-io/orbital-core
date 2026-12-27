@@ -75,8 +75,7 @@ impl Snapshots {
 impl RuntimeKernel {
     /// Copy every record, each in a turn of its owner (EXEC-CONC-7); called in the program's turn, `done` runs in one.
     pub(crate) fn seal(self: &Arc<Self>, rows: RowsCopy, done: Box<dyn FnOnce(Sealed) + Send>) {
-        let mut keys = Vec::new();
-        self.records.each(|key, _| keys.push(key.clone()));
+        let keys = self.records.keys();
         let records = Arc::new(Mutex::new(Vec::new()));
         let copied = Arc::clone(&records);
         let copy = move |kernel: &RuntimeKernel, key: &ProcessId| {
@@ -102,12 +101,12 @@ impl RuntimeKernel {
         let held: HashMap<ProcessId, usize> = sealed.records.iter().enumerate().map(|(at, copy)| (copy.key.clone(), at)).collect();
         let mut keys: Vec<ProcessId> = held.keys().cloned().collect();
         let mut live = HashSet::new();
-        self.records.each(|key, _| {
+        for key in self.records.keys() {
             live.insert(key.clone());
-            if !held.contains_key(key) {
-                keys.push(key.clone());
+            if !held.contains_key(&key) {
+                keys.push(key);
             }
-        });
+        }
         let restore = move |kernel: &RuntimeKernel, key: &ProcessId| {
             if !kernel.ended_before_restore(key, live.contains(key)) {
                 kernel.restore_record(key, held.get(key).map(|at| &sealed.records[*at]));

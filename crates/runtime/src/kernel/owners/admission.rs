@@ -359,6 +359,12 @@ impl OwnerPool {
             // A call is always admitted, held or not: the turn holding its owner may be waiting on its caller (P-058 L1).
             // Only one to an instance a parked called unit holds waits (P-058 L2).
             OwnerMessage::Call(unit, _) => !asking && !proc.instances.iter().any(|held| *held.trait_name == *self.row_owner(unit.trait_name()) && held.row == unit.row()),
+            // A program's own dispatch to this row, asked by the work the held row waits on, is that work's call to it.
+            OwnerMessage::Dispatch(sent) if hold && !asking && proc.waits_on(&sent.dispatch.origin) => {
+                sent.dispatch.target.as_ref().is_some_and(|(trait_name, row)| {
+                    !proc.instances.iter().any(|held| *held.trait_name == *self.row_owner(trait_name) && held.row == **row)
+                })
+            }
             // A held process runs only what its parked turn names: its rest, a call, an answering dispatch. The rest waits.
             OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. } | OwnerMessage::Completion(_) | OwnerMessage::DueTick { .. } | OwnerMessage::EndSession { .. } | OwnerMessage::Dispatch(_) | OwnerMessage::Pass(_) | OwnerMessage::HostRun { .. } | OwnerMessage::Answer { .. } => !asking && !hold,
         }

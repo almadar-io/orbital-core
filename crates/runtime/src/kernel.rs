@@ -281,6 +281,9 @@ struct CascadeItem {
     asker_row: Option<Arc<str>>,
     /// The emitter's own arm for its emit: it steps the instance that emitted, in the session that step ran in.
     own: bool,
+    /// A dispatch's seed sent to its owner, which judges and makes it there; `true` for the request's own target, whose
+    /// posted `when` is judged (EXEC-STEP-1a).
+    seeded: Option<bool>,
 }
 
 /// The most deliveries one instance keeps postponed; a later one drops the oldest.
@@ -856,7 +859,8 @@ impl RuntimeKernel {
         );
         let entity_source: Arc<dyn EntitySource> = io.clone();
         let deadlines: Arc<deadlines::Deadlines> = Arc::default();
-        let records = Arc::new(dispatch_scope::ProcessRecords::noting(deadlines::StateEntries::of(&program, &deadlines)));
+        let guests: Arc<guests::GuestTable> = Arc::default();
+        let records = Arc::new(dispatch_scope::ProcessRecords::noting(deadlines::StateEntries::of(&program, &deadlines), Arc::clone(&guests)));
         let entity_handler = Arc::new(EntitySourceHandler {
             source: entity_source.clone(),
             io: io.clone(),
@@ -917,7 +921,6 @@ impl RuntimeKernel {
         let mem: Arc<RwLock<mem_table::MemTable>> = Arc::default();
         let view_records: Arc<view_record::ViewRecords> = Arc::default();
         let mount_ledger: Arc<RwLock<mount_ledger::MountLedger>> = Arc::default();
-        let guests: Arc<guests::GuestTable> = Arc::default();
         let introspect = Arc::new(kernel_introspect::KernelState::new(Arc::clone(&io), Arc::clone(&program), Arc::downgrade(&guests)));
         let renders = Arc::new(dispatch_scope::Renders::new(Arc::clone(&records)));
         let self_ref: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>> = Arc::default();

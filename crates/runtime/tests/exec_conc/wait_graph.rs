@@ -797,3 +797,47 @@ fn control_a_tick_waiting_on_a_tick_that_waits_on_nothing_is_not_refused_for_it(
         assert!(pulse.contains("Pulse.beat: self-wait") && !pulse.contains("Echo.ring"), "{pulse}");
     });
 }
+
+/// `Desk` is one process of the program; asked, it dispatches `PING` at the row it is told and answers once that ran.
+/// `Node` rows and the session trait `Front` ask it.
+fn called_back() -> Served {
+    let ask = |key: &str| json!([["emit", "ASK", { "key": key }]]);
+    let [ok, no] = answered_routes("idle");
+    let heard = |source: &str| json!({ "event": "ASK", "triggers": "ASK", "source": { "kind": "trait", "trait": source } });
+    let machine = |events: Json, transitions: Json| json!({ "states": [{ "name": "idle", "isInitial": true }], "events": events, "transitions": transitions });
+    let input = |name: &str| json!({ "key": name, "name": name, "input": true, "payloadSchema": key_schema() });
+    let node = json!({ "name": "Node", "linkedEntity": "Job", "listens": keyed_listen("PING"),
+        "emits": [{ "event": "ASK", "scope": "external", "payloadSchema": key_schema() }],
+        "stateMachine": machine(json!([input("PING")]), json!([
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [["set", "@entity.peer", "went"], ["emit", "ASK", { "key": "@entity.id" }]] },
+            { "from": "idle", "to": "idle", "event": "PING", "effects": [["set", "@entity.note", "pinged"]] }])) });
+    let desk = json!({ "name": "Desk", "linkedEntity": "Log", "listens": [heard("Node"), heard("Front")],
+        "stateMachine": machine(json!([]), json!([
+            { "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", "Work.Node.PING", { "key": "@payload.key" }, routes()]] }, ok, no])) });
+    let front = json!({ "name": "Front", "linkedEntity": "Seat", "emits": [{ "event": "ASK", "scope": "external", "payloadSchema": key_schema() }],
+        "stateMachine": machine(json!([]), json!([{ "from": "idle", "to": "idle", "event": "GO", "effects": ask("k9") }])) });
+    let plain = |name: &str| json!({ "name": name, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "note", "type": "string", "default": "" }] });
+    serve(program(vec![json!({ "name": "Work", "entity": job(), "auxiliaryEntities": [plain("Log"), plain("Seat")], "traits": [node, desk, front],
+        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Node" }, { "ref": "Desk" }] }, { "name": "Home", "path": "/", "traits": [{ "ref": "Front" }] }] })]))
+}
+
+/// A row that waits on the program is dispatched back to by it: admitted beside the wait, as a call is (EXEC-CONC-13).
+#[test]
+fn a_dispatch_back_to_the_row_that_waits_on_its_asker_runs() {
+    bounded(|| {
+        let served = called_back();
+        answered(&post(&served, "Node", Some("k1"), "GO", json!({ "key": "k1" })), "k1's GO");
+        assert_eq!((note(&served, "Desk", None), note(&served, "Node", Some("k1"))), ("ok".to_string(), "pinged".to_string()));
+    });
+}
+
+/// A viewer's session waits on the program, which dispatches to a program row for that viewer: the row's own message, never
+/// the waiting session's.
+#[test]
+fn a_dispatch_to_a_row_for_a_viewer_whose_session_waits_runs_in_the_row() {
+    bounded(|| {
+        let served = called_back();
+        crate::support::door::run_as(&served.kernel.program_turn(), Some("ann"), "Front", None, "GO", payload(json!({}))).expect("ann's GO");
+        assert_eq!((note(&served, "Desk", None), note(&served, "Node", Some("k9"))), ("ok".to_string(), "pinged".to_string()));
+    });
+}

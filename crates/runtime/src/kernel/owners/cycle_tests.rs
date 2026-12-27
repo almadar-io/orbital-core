@@ -133,6 +133,13 @@ fn mailbox(pool: &OwnerPool, process: ProcessId, serves: Option<&str>, firing: O
     mailbox
 }
 
+/// The turn of `mailbox`'s message, in the session its process is.
+fn turn_in<'k>(kernel: &'k RuntimeKernel, mailbox: Mailbox) -> crate::kernel::Turn<'k> {
+    let ProcessId::Session(session) = &mailbox.process else { return kernel.mailbox_turn(mailbox) };
+    let in_session = kernel.host_turn(Some(&**session));
+    kernel.mailbox_turn(mailbox).carrying(in_session)
+}
+
 /// The record of the turn that would run the first message of `id`'s mailbox, and that message.
 fn taken(pool: &OwnerPool, id: &ProcessId) -> (Mailbox, Queued) {
     let message = pool.procs.with(id, |proc| proc.take(0)).flatten().expect("a message is queued");
@@ -418,7 +425,7 @@ fn work_of_the_leader_at_a_caller_of_the_follower(same_read: bool, blocked: bool
         tags.origin = tags.origin.also(Work::Call(Arc::clone(&call)));
         let follower = {
             let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
-            match kernel.mailbox_turn(asking).start_dispatch("Beat", None, if same_read { "READ" } else { "READ_OTHER" }, Value::Null, None, None) {
+            match turn_in(&kernel, asking).start_dispatch("Beat", None, if same_read { "READ" } else { "READ_OTHER" }, Value::Null, None, None) {
                 Ok(Progress::Await { continuation, .. }) => continuation,
                 other => panic!("the read did not park on its store call: {other:?}"),
             }
@@ -1254,7 +1261,7 @@ fn reach_of_a_row_held_on_a_following_read(serves_leader: bool) -> String {
         hold_mailbox(&pool, &driver);
         let follower = {
             let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
-            match kernel.mailbox_turn(mailbox(&pool, viewer(), None, None)).start_dispatch("Beat", None, "READ", Value::Null, None, None) {
+            match turn_in(&kernel, mailbox(&pool, viewer(), None, None)).start_dispatch("Beat", None, "READ", Value::Null, None, None) {
                 Ok(Progress::Await { continuation, .. }) => continuation,
                 other => panic!("the read did not park on its store call: {other:?}"),
             }
@@ -1305,7 +1312,7 @@ fn follows_a_read_that_waits(own: bool) -> bool {
         frame_call.chain().expect("the read is open").publish(u64::MAX, vec![frame_work(waited)].into());
         let second = {
             let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
-            match kernel.mailbox_turn(mailbox(&pool, viewer(), Some("outer"), None)).start_dispatch("Beat", None, "READ", Value::Null, None, None) {
+            match turn_in(&kernel, mailbox(&pool, viewer(), Some("outer"), None)).start_dispatch("Beat", None, "READ", Value::Null, None, None) {
                 Ok(Progress::Await { continuation, .. }) => continuation,
                 other => panic!("the read did not park on its store call: {other:?}"),
             }
@@ -1358,7 +1365,7 @@ fn work_upstream_of_the_leader_is_refused_at_a_holder_of_its_follower(brought: &
         frame_call.chain().expect("the read is open").publish(u64::MAX, vec![frame_work("upstream")].into());
         let follower = {
             let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
-            match kernel.mailbox_turn(mailbox(&pool, viewer(), None, None)).start_dispatch("Beat", None, "READ", Value::Null, None, None) {
+            match turn_in(&kernel, mailbox(&pool, viewer(), None, None)).start_dispatch("Beat", None, "READ", Value::Null, None, None) {
                 Ok(Progress::Await { continuation, .. }) => continuation,
                 other => panic!("the read did not park on its store call: {other:?}"),
             }

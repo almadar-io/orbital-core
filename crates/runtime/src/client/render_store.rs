@@ -242,11 +242,31 @@ pub(crate) struct SharedRenders {
     /// A render source's marker verdict and the entity fields it names, per array allocation: the source does not change
     /// while it is held, and a repaint asks of every node in it.
     source_facts: orbital_core_base::sync::RwLock<orbital_core_base::value::ByAllocation<ArrayData, SourceFacts>>,
+    /// The kernel's row writes: each written entity type with the count at its last write. A process hears them in its
+    /// own turn ([`ProcessRenders::hear`]), so no writer reaches into its renders.
+    rows: orbital_core_base::sync::RwLock<BTreeMap<String, u64>>,
+    /// The count of the last write, stored under `rows`' write lock.
+    rows_version: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     scans: std::sync::atomic::AtomicUsize,
 }
 
 impl SharedRenders {
+    /// A kernel write to each of `entity_types`.
+    pub(crate) fn note_rows_changed(&self, entity_types: &BTreeSet<String>) {
+        let mut rows = self.rows.write();
+        let version = self.rows_version.load(std::sync::atomic::Ordering::SeqCst) + 1;
+        for entity_type in entity_types {
+            match rows.get_mut(entity_type) {
+                Some(at) => *at = version,
+                None => {
+                    rows.insert(entity_type.clone(), version);
+                }
+            }
+        }
+        self.rows_version.store(version, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn note(&self, trait_name: &str, slot: &str, source: &Value, resolved: &Value) {
         let unchanged = self.last.read().get(trait_name).and_then(|slots| slots.get(slot)).is_some_and(|(s, r)| same_allocation(s, source) && same_allocation(r, resolved));
         if !unchanged {
@@ -298,6 +318,8 @@ pub(crate) struct ProcessRenders {
     maps: BTreeMap<(Instance, String), SharedMapMemo>,
     /// While a repaint holds this process's instances and maps outside the record: the entity types written meanwhile.
     missed: Option<BTreeSet<String>>,
+    /// The count of the last kernel row write this process heard.
+    heard: u64,
 }
 
 impl ProcessRenders {
@@ -398,6 +420,7 @@ impl ProcessRenders {
         if renders.is_empty() {
             return;
         }
+        self.hear(shared);
         // A kept render repaints in later steps: the ledger of the step that painted it has ended.
         let flushed = {
             let mut kept = flushed.clone();
@@ -498,11 +521,6 @@ impl ProcessRenders {
         self.instances.values().map(Vec::len).sum()
     }
 
-    /// Whether any instance holds a render.
-    pub(crate) fn holds_instances(&self) -> bool {
-        !self.instances.is_empty()
-    }
-
     /// Whether `trait_name` shows a `guest-view` on any slot, without allocating.
     pub(crate) fn shows_guest_view(&self, trait_name: &str) -> bool {
         self.guest_view_traits.contains(trait_name)
@@ -596,19 +614,34 @@ impl ProcessRenders {
     /// A kernel write to each of `entity_types`: the slots holding a row-set reference to one of them repaint
     /// on the next [`Self::stale`], though the reference itself is unchanged, so a renderer re-resolves it.
     pub(crate) fn mark_rows_changed(&mut self, entity_types: &BTreeSet<String>) {
+        self.mark(entity_types.iter(), |entity_type| entity_types.contains(entity_type));
+    }
+
+    /// Marks what the kernel wrote since this process last heard.
+    pub(crate) fn hear(&mut self, shared: &SharedRenders) {
+        if shared.rows_version.load(std::sync::atomic::Ordering::SeqCst) == self.heard {
+            return;
+        }
+        let rows = shared.rows.read();
+        let heard = std::mem::replace(&mut self.heard, shared.rows_version.load(std::sync::atomic::Ordering::SeqCst));
+        let since = rows.iter().filter(move |(_, at)| **at > heard).map(|(entity_type, _)| entity_type);
+        self.mark(since, |entity_type| rows.get(entity_type).is_some_and(|at| *at > heard));
+    }
+
+    fn mark<'a>(&mut self, types: impl Iterator<Item = &'a String> + Clone, written: impl Fn(&str) -> bool) {
         if let Some(missed) = &mut self.missed {
-            missed.extend(entity_types.iter().cloned());
+            missed.extend(types.clone().cloned());
         }
         for ((_, held_under), slots) in &mut self.instances {
             self.rows_written
                 .entry(held_under.clone())
                 .or_default()
-                .extend(entity_types.iter().cloned());
+                .extend(types.clone().cloned());
             for slot in slots.iter_mut() {
                 if slot
                     .row_sets
                     .iter()
-                    .any(|r| entity_types.contains(&r.entity_type))
+                    .any(|r| written(&r.entity_type))
                 {
                     slot.rows_dirty = true;
                 }
@@ -974,6 +1007,20 @@ mod tests {
     }
 
     type Mine = fn(&str) -> Option<String>;
+
+    #[test]
+    fn a_process_hears_a_row_write_once_in_its_own_turn() {
+        let mut store = RenderStore::default();
+        let drawn = val(json!(["x"]));
+        store.record(&program(), "List", "r1", vec![("main".to_string(), drawn.clone(), drawn, None)], &ctx(json!({}), json!({})));
+        store.shared.note_rows_changed(&BTreeSet::from(["Task".to_string()]));
+        let all: Mine = |held| Some(held.to_string());
+        assert!(store.part.take_rows_written(all).is_empty(), "the writer marked nothing in the process");
+        store.part.hear(&store.shared);
+        assert_eq!(store.part.take_rows_written(all), BTreeMap::from([("r1".to_string(), BTreeSet::from(["Task".to_string()]))]));
+        store.part.hear(&store.shared);
+        assert!(store.part.take_rows_written(all).is_empty(), "a write already heard was heard again");
+    }
 
     fn held(held: &str) -> Option<String> {
         Some(held.to_string())

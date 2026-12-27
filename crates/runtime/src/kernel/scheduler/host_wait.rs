@@ -164,6 +164,13 @@ fn wait_in_place(pool: Option<&OwnerPool>, what: &str, ready: impl Fn() -> bool,
     Ok(())
 }
 
+/// What a host sent answers in `slot`: its thread runs what is runnable here and never waits for an owner that is parked
+/// or held, so `None` is work that is sent and still to run.
+pub(in crate::kernel) fn run_sent<T>(pool: &OwnerPool, slot: &CallSlot<T>) -> Result<Option<Result<T, Down>>, KernelError> {
+    drain_here_until(pool, || slot.ready())?;
+    Ok(slot.take())
+}
+
 /// A wake of `pool`'s calling-thread queue: registered on whatever a drain awaits, so a fill off any turn is heard.
 pub(crate) fn queue_wake(pool: &Arc<OwnerPool>) -> Wake {
     let pool = Arc::downgrade(pool);

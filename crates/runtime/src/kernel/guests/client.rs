@@ -465,7 +465,6 @@ impl crate::kernel::Turn<'_> {
         let draw_seed = draw_seed_option(options.and_then(|o| o.get("drawSeed")).filter(|v| !matches!(v, Value::Null)))?;
         let guest_seq = Arc::clone(&self.kernel().guest_seq);
         let guests = Arc::clone(&self.kernel().guests);
-        let lives = Arc::clone(&self.kernel().session_lives);
         let opener_session = self.thread_session().map(|session| session.to_string());
         let owner = self.guest_owner();
         let opener = self
@@ -504,7 +503,6 @@ impl crate::kernel::Turn<'_> {
                         }
                     }
                     let session = client_guest_session(embedded, &kernel, holds, opener_session, owner, &embeds, &seeds);
-                    lives.link_guest(&session.owner, &handle);
                     guests.write().insert(handle.clone(), session);
                     let mut answer = guest_answer(
                         &kernel,

@@ -54,6 +54,7 @@ impl SentUnit {
             asker: None,
             asker_row: None,
             own: false,
+            seeded: None,
         };
         let at = row.map(|row| Box::new((trait_name.to_string(), row.to_string())));
         SentUnit { item, at, steps: 0, memory: Default::default(), context, ticket: None }
@@ -78,6 +79,7 @@ impl SentUnit {
             asker: None,
             asker_row: None,
             own: false,
+            seeded: None,
         };
         SentUnit { item, at: Some(Box::new((trait_name.to_string(), row.to_string()))), steps: 0, memory: Default::default(), context: Arc::default(), ticket: None }
     }

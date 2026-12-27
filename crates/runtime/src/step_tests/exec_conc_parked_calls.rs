@@ -2408,3 +2408,233 @@ mod own_legs {
         assert_eq!(client.snapshot_trait("Ui", None).state, "idle");
     }
 }
+
+// EXEC-STEP-1b, EXEC-DIST-7: a keyed row another owner called judges and drops itself in its own turn, before it
+// replies; its instance stays held while the delete waits on the store. The rows are store-bound, so every create,
+// update and delete of one is an op the store driver is asked for, and a delete can be left waiting on the host.
+
+/// A viewer's `View` sends to the keyed row `Line` on `@payload.key`: `PING` does nothing, `MARK` sets `sum`, `NOPE`
+/// is refused by its listen guard (`n` is never 99), `REPORT` sends `sum` back. `PING_MARK_ROW` sends `PING` and then
+/// `MARK` in one step. The `Rows` driver asks the host `read` and `write`; a write the host answers with `hold` waits on
+/// a keyed `os/wait` before it reports the row deleted.
+fn dropped_rows_program() -> OrbitalSchema {
+    let key = json!([{ "name": "key", "type": "string" }]);
+    let keyed_n = json!([{ "name": "key", "type": "string" }, { "name": "n", "type": "number" }]);
+    let source = json!({ "kind": "orbital", "orbital": "Ui", "trait": "View" });
+    let hears = |event: &str| json!({ "event": event, "triggers": event, "key": "@payload.key", "source": source });
+    let mut nope = hears("NOPE");
+    nope["guard"] = json!(["=", "@payload.n", 99]);
+    let on = |event: &str, effects: serde_json::Value| json!({ "from": "idle", "to": "idle", "event": event, "effects": effects });
+    let ready = |event: &str, effects: serde_json::Value| json!({ "from": "ready", "to": "ready", "event": event, "effects": effects });
+    let asks = |method: &str, args: serde_json::Value, then: &str| json!(["call-service", "rows", method, args, { "emit": { "success": then } }]);
+    let keep = json!(["set", "@entity.key", "@payload.key"]);
+    let mut wrote = ready("WROTE", json!([["emit", "ROWS_WRITTEN", { "key": "@entity.key", "outcomes": "@payload.value.outcomes" }]]));
+    wrote["guard"] = json!(["!=", "@payload.value.hold", true]);
+    let mut held = ready("WROTE", json!([["os/wait", 7, { "key": "@entity.key", "emit": { "success": "WAITED" } }]]));
+    held["guard"] = json!(["=", "@payload.value.hold", true]);
+    let events: Vec<serde_json::Value> = ["ROW_READ", "ROWS_WRITE", "FOUND", "WROTE", "WAITED"].iter().map(|e| json!({ "key": e, "name": e })).collect();
+    from_json_value(&json!({ "name": "dropped-called-rows", "typeContractVersion": 1, "orbitals": [
+        { "name": "Ui",
+          "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "number", "default": 0 }] },
+          "traits": [{ "name": "View", "linkedEntity": "Note",
+              "emits": [
+                  { "event": "PING", "scope": "external", "payloadSchema": key },
+                  { "event": "MARK", "scope": "external", "payloadSchema": keyed_n },
+                  { "event": "NOPE", "scope": "external", "payloadSchema": keyed_n },
+                  { "event": "REPORT", "scope": "external", "payloadSchema": key }],
+              "listens": [{ "event": "DONE", "triggers": "SAW", "source": { "kind": "orbital", "orbital": "Back", "trait": "Line" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  on("READ", json!([])),
+                  on("PING_ROW", json!([["emit", "PING", { "key": "@payload.key" }]])),
+                  on("MARK_ROW", json!([["emit", "MARK", { "key": "@payload.key", "n": "@payload.n" }]])),
+                  on("PING_MARK_ROW", json!([["emit", "PING", { "key": "@payload.key" }], ["emit", "MARK", { "key": "@payload.key", "n": "@payload.n" }]])),
+                  on("NOPE_ROW", json!([["emit", "NOPE", { "key": "@payload.key", "n": "@payload.n" }]])),
+                  on("REPORT_ROW", json!([["emit", "REPORT", { "key": "@payload.key" }]])),
+                  on("SAW", json!([["set", "@entity.seen", "@payload.sum"]]))] } }],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
+        { "name": "Back",
+          "entity": { "name": "Job", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "store": "Rows",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "sum", "type": "number", "default": 0 }] },
+          "traits": [{ "name": "Line", "linkedEntity": "Job",
+              "emits": [{ "event": "DONE", "scope": "external", "payloadSchema": [{ "name": "sum", "type": "number" }] }],
+              "listens": [hears("PING"), hears("MARK"), nope, hears("REPORT")],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  on("PING", json!([])),
+                  on("MARK", json!([["set", "@entity.sum", "@payload.n"]])),
+                  on("NOPE", json!([])),
+                  on("REPORT", json!([["emit", "DONE", { "sum": "@entity.sum" }]]))] } }],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] }] },
+        { "name": "Rows",
+          "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "key", "type": "string" }] },
+          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "events": events, "transitions": [
+                  ready("ROW_READ", json!([keep, asks("read", json!({ "id": "@payload.id" }), "FOUND")])),
+                  ready("FOUND", json!([["emit", "ROW_FOUND", { "key": "@entity.key", "row": "@payload.value.row" }]])),
+                  ready("ROWS_WRITE", json!([keep, asks("write", json!({ "batch": "@payload.batch" }), "WROTE")])),
+                  wrote,
+                  held,
+                  ready("WAITED", json!([["emit", "ROWS_WRITTEN", { "key": "@payload.key", "outcomes": [{ "kind": "deleted" }] }]]))] } }],
+          "pages": [{ "name": "RowsBoot", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] }
+    ] }))
+    .unwrap()
+}
+
+struct DroppedRows {
+    kernel: Arc<RuntimeKernel>,
+    sink: Arc<KernelCompletionSink>,
+    /// Each write op the store was asked for, in order.
+    ops: Arc<Mutex<Vec<String>>>,
+    /// The driver's deferred waits.
+    asked: Arc<Mutex<Vec<(String, CallSite)>>>,
+    /// Armed: the next delete waits until its `os/wait` is completed.
+    hold_delete: Arc<AtomicBool>,
+    _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
+}
+
+fn dropped_rows_served() -> DroppedRows {
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let config = orbital_core_runtime::config::KernelConfig {
+        service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
+        ..Default::default()
+    };
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
+    kernel.register_schema(dropped_rows_program()).unwrap();
+    let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+    let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
+        store,
+        Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
+        orbital_core_runtime::os_host::OsGrants::default(),
+        handles.clone(),
+    ));
+    let ops: Arc<Mutex<Vec<String>>> = Arc::default();
+    let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
+    let hold_delete = Arc::new(AtomicBool::new(false));
+    let answer: Arc<dyn CompletionAnswerer> = {
+        let (ops, asked, hold_delete) = (Arc::clone(&ops), Arc::clone(&asked), Arc::clone(&hold_delete));
+        let rows: Mutex<std::collections::BTreeMap<String, serde_json::Value>> = Mutex::default();
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
+            IoRequest::CallService { key: None, method, args, .. } => {
+                let args = value_to_json(args);
+                let out = match method.as_str() {
+                    "read" => json!({ "row": rows.lock().unwrap().get(args["id"].as_str().unwrap()) }),
+                    "write" => {
+                        let mut rows = rows.lock().unwrap();
+                        let (mut outcomes, mut hold) = (Vec::new(), false);
+                        for op in args["batch"]["ops"].as_array().unwrap() {
+                            let kind = op["kind"].as_str().unwrap();
+                            ops.lock().unwrap().push(kind.to_string());
+                            outcomes.push(match kind {
+                                "create" => {
+                                    rows.insert(op["data"]["id"].as_str().unwrap().to_string(), op["data"].clone());
+                                    json!({ "kind": "created", "row": op["data"] })
+                                }
+                                "delete" => {
+                                    rows.remove(op["id"].as_str().unwrap());
+                                    hold |= hold_delete.swap(false, Ordering::SeqCst);
+                                    json!({ "kind": "deleted" })
+                                }
+                                other => panic!("an unexpected write op {other}: {op}"),
+                            });
+                        }
+                        json!({ "outcomes": outcomes, "hold": hold })
+                    }
+                    other => panic!("an unexpected call: {other}"),
+                };
+                IoAnswer::Service(Ok(payload(out)))
+            }
+            IoRequest::Os { key: Some(key), site: Some(site), .. } => {
+                asked.lock().unwrap().push((key.clone(), site.clone()));
+                IoAnswer::ServiceDeferred
+            }
+            other => native.answer(ask, other),
+        })
+    };
+    let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
+    let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));
+    handles.completions.set_sink(sink.clone());
+    DroppedRows { kernel, sink, ops, asked, hold_delete, _handles: handles }
+}
+
+impl DroppedRows {
+    fn ops(&self) -> Vec<String> {
+        self.ops.lock().unwrap().clone()
+    }
+
+    fn send(&self, viewer: &str, event: &'static str, body: serde_json::Value) -> DispatchOutcomes {
+        ended(&begin_call(&self.kernel, viewer, event, body), event)
+    }
+
+    /// The `sum` the row `key` holds now, as it reports it itself. A row that was dropped reports the default.
+    fn sum_of(&self, key: &str) -> Option<f64> {
+        let outcomes = self.send("reporter", "REPORT_ROW", json!({ "key": key }));
+        outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).find_map(|er| match &er.effect {
+            Effect::Emit { event, payload } if event == "DONE" => serde_json::to_value(payload).ok()?.get("sum")?.as_f64(),
+            _ => None,
+        })
+    }
+
+    fn settled(&self, after: &str) {
+        no_call_left(&self.kernel, after);
+        nothing_left(&self.kernel, after);
+    }
+}
+
+/// EXEC-DIST-7: the frame the row leaves is the caller's to tell, of whatever session its step worked in.
+#[test]
+fn a_quiet_called_row_is_dropped_and_its_callers_session_is_told_of_the_removed_frame() {
+    let served = dropped_rows_served();
+    served.send("caller", "PING_ROW", json!({ "key": "k1" }));
+    assert_eq!(served.ops(), ["create", "delete"], "the quiet row was not dropped once, after its step");
+    assert_eq!(table(&served.kernel, "removedRows"), 1, "nobody was told");
+    served.kernel.program_turn().response_for(&[], "View", "READ");
+    assert_eq!(table(&served.kernel, "removedRows"), 1, "the program's own answer took it");
+    served.kernel.host_turn(Some("caller")).response_for(&[], "View", "READ");
+    assert_eq!(table(&served.kernel, "removedRows"), 0, "the caller's next answer does not tell it");
+    served.settled("the quiet row was dropped");
+}
+
+#[test]
+fn a_message_for_a_called_row_whose_delete_waits_steps_a_fresh_row_after_the_delete() {
+    let served = dropped_rows_served();
+    served.hold_delete.store(true, Ordering::SeqCst);
+    let first = begin_call(&served.kernel, "dropper", "PING_ROW", json!({ "key": "k3" }));
+    until("the row's delete waits on the host", || served.asked.lock().unwrap().len() == 1);
+    assert_eq!(served.ops(), ["create", "delete"]);
+    let second = begin_call(&served.kernel, "marker", "MARK_ROW", json!({ "key": "k3", "n": 7 }));
+    let early: Mutex<Option<Begun>> = Mutex::new(None);
+    until("the second message waits or has run", || {
+        let mut early = early.lock().unwrap();
+        if early.is_none() {
+            *early = second.try_recv().ok();
+        }
+        early.is_some() || table(&served.kernel, "parkedOwnerCalls") == 2
+    });
+    assert!(early.into_inner().unwrap().is_none(), "a message for a row whose delete waits was stepped before the delete ended");
+    assert!(first.try_recv().is_err(), "the caller was answered before its row's delete ended");
+    let (key, site) = served.asked.lock().unwrap()[0].clone();
+    let sink = Arc::clone(&served.sink);
+    std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))))).join().unwrap();
+    ended(&first, "the dropping call");
+    ended(&second, "the marking call");
+    assert_eq!(served.ops(), ["create", "delete", "create"], "the second message did not make a fresh row after the delete");
+    assert_eq!(served.sum_of("k3"), Some(7.0), "the second message stepped the row that was being deleted: its state is gone");
+    served.settled("the delete ended and the queued message ran");
+}
+
+#[test]
+fn a_called_row_whose_listen_guard_said_no_is_dropped_when_quiet() {
+    let served = dropped_rows_served();
+    let outcomes = served.send("caller", "NOPE_ROW", json!({ "key": "k4", "n": 1 }));
+    assert!(!call_steps(&outcomes).iter().any(|(t, event, _, fired, _)| t == "Line" && event == "NOPE" && *fired), "the guard did not block: {:?}", call_steps(&outcomes));
+    assert_eq!(served.ops(), ["create", "delete"], "the refused row was left behind");
+    served.settled("the refused row was dropped");
+}
+
+#[test]
+fn control_a_called_row_that_is_not_quiet_stays() {
+    let served = dropped_rows_served();
+    served.send("caller", "MARK_ROW", json!({ "key": "k5", "n": 7 }));
+    assert_eq!(served.ops(), ["create"], "a row holding state was dropped");
+    assert_eq!(served.sum_of("k5"), Some(7.0), "the row lost its state");
+    served.settled("the row was marked");
+}

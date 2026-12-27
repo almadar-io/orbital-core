@@ -799,6 +799,51 @@ mod keyed_completion {
         );
     }
 
+    fn tab_request(event: &str, payload: Json, delivery: Option<Json>) -> orbital_core_runtime::effects::response::EventRequest {
+        orbital_core_runtime::effects::response::EventRequest {
+            event: event.to_string(),
+            target_trait: Some("PerKey".to_string()),
+            entity_id: Some("Z".to_string()),
+            payload: Some(val(payload)),
+            delivery: delivery.map(|d| from_json_value(&d).unwrap()),
+            client_id: Some(TAB.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_direct_seed_of_an_absent_keyed_row_keeps_the_row_it_makes() {
+        let server = mounted(schema(per_payload_key(), false));
+        done(server.start("SlotOrbital", tab_request("SEND", json!({ "key": "Z", "n": 5 }), None)).unwrap());
+        assert_eq!(held(&server, "Z").as_deref(), Some("busy"));
+        assert_eq!(slot_rows(&server), ["Z"], "the row is not judged between ROW_INIT and its seed");
+    }
+
+    fn posted_guarded(n: i64) -> EmbeddedServer {
+        let mut p = schema(per_payload_key(), false);
+        p["orbitals"][0]["traits"][0]["dispatch"] = json!("client");
+        let edge = &mut p["orbitals"][1]["traits"][0]["listens"][0];
+        edge.as_object_mut().unwrap().remove("key");
+        edge["guard"] = json!(["=", "@payload.n", 1]);
+        let server = mounted(p);
+        let payload = json!({ "key": "Z", "n": n });
+        let record = json!({ "event": "SEND", "payload": payload.clone(), "source": { "orbital": "CallerOrbital", "trait": "Caller" } });
+        done(server.start("SlotOrbital", tab_request("SEND", payload, Some(record))).unwrap());
+        server
+    }
+
+    #[test]
+    fn a_posted_when_is_judged_by_the_owner_the_seed_goes_to() {
+        let server = posted_guarded(2);
+        assert_eq!(held(&server, "Z"), None);
+        assert!(slot_rows(&server).is_empty(), "a refused request makes nothing");
+    }
+
+    #[test]
+    fn control_a_posted_when_that_passes_steps_at_the_owner() {
+        assert_eq!(held(&posted_guarded(1), "Z").as_deref(), Some("busy"));
+    }
+
     fn ticking_program() -> Json {
         let mut p = schema(per_payload_key(), true);
         let slot = &mut p["orbitals"][1]["traits"][0];
@@ -1310,6 +1355,59 @@ mod keyed_completion {
         let ops = replied.frames.expect("the drop is reported").ops;
         assert_eq!(frame(&ops).as_deref(), Some("PerKey\u{1e}A"), "{ops:?}");
     }
+
+    #[test]
+    fn a_held_rows_seed_at_its_owner_does_not_remake_its_deleted_row() {
+        let server = mounted(schema(per_payload_key(), true));
+        done(server.start("SlotOrbital", tab_request("SEND", json!({ "key": "Z", "n": 5 }), None)).unwrap());
+        server.kernel().entity_source().delete("Slot", "Z").unwrap();
+        let again = done(server.start("SlotOrbital", tab_request("AGAIN", json!({}), None)).unwrap());
+        assert!(again.emitted_events.iter().any(|e| e.event == "AGAINED"), "the held instance still steps");
+        assert!(again.emitted_events.iter().all(|e| e.event != "INITED"), "a held instance is not made again");
+        assert!(slot_rows(&server).is_empty());
+    }
+
+    #[test]
+    fn control_an_unheld_rows_seed_at_its_owner_makes_the_row_and_runs_init() {
+        let server = mounted(schema(per_payload_key(), true));
+        let sent = done(server.start("SlotOrbital", tab_request("SEND", json!({ "key": "Z", "n": 5 }), None)).unwrap());
+        assert!(sent.emitted_events.iter().any(|e| e.event == "INITED"));
+        assert_eq!(slot_rows(&server), ["Z"]);
+    }
+
+    /// The Slot rows left after a tab's `PerKey` row `Z` goes with its session, `Holder` of the program holding `Z` or not.
+    fn rows_after_the_tab_ends(program_holds: bool) -> Vec<String> {
+        let mut program = schema(per_payload_key(), false);
+        program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "from": "idle", "to": "idle", "event": "SAY_HOLD", "effects": [["emit", "HOLD", { "key": "@payload.key" }]] }));
+        program["orbitals"][1]["traits"].as_array_mut().unwrap().push(json!({
+            "name": "Holder", "linkedEntity": "Slot",
+            "listens": [listen("HOLD", "HOLD", "Caller", per_payload_key())],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "held" }],
+                "transitions": [{ "from": "idle", "to": "held", "event": "HOLD", "effects": [["set", "@entity.val", 9]] }] }
+        }));
+        let server = EmbeddedServer::new(support_schema(program)).unwrap();
+        let stream = server.open_session_stream(TAB);
+        crate::support::mount_session(&server, "CallerOrbital", TAB);
+        if program_holds {
+            crate::support::door::run(&server.kernel().program_turn(), "Caller", None, "SAY_HOLD", val(json!({ "key": "Z" }))).unwrap();
+        }
+        done(server.start("CallerOrbital", caller_request("GO", json!({ "key": "Z", "n": 1 }))).unwrap());
+        assert!(server.close_session_stream(stream));
+        slot_rows(&server)
+    }
+
+    #[test]
+    fn a_sessions_end_keeps_the_row_another_linked_trait_still_holds() {
+        assert_eq!(rows_after_the_tab_ends(true), ["Z"]);
+    }
+
+    #[test]
+    fn control_a_sessions_end_deletes_the_row_only_it_held() {
+        assert!(rows_after_the_tab_ends(false).is_empty());
+    }
 }
 
 // G-ORBITAL-CORE-217: a delivery from a keyed row to a listener with no `per` clause steps the listener's singleton
@@ -1571,4 +1669,51 @@ fn a_keyed_input_dispatched_by_address_against_a_pausing_host_replays_its_row_ch
 fn control_a_keyed_input_with_no_init_arm_dispatched_by_address_against_a_pausing_host_answers_on_its_row() {
     let emitted = run_against_a_pausing_host(false).unwrap();
     assert_eq!(named(&emitted, "DONE"), [json!({ "key": "u1|call-1" })], "{emitted:?}");
+}
+
+/// The Slot program with a second keyed trait `Holder` on the same entity: HOLD moves its row to `held`, PEEK reads it.
+fn two_keyed_traits_kernel() -> (std::sync::Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
+    let mut program = schema(per_payload_key(), false);
+    let caller = program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap();
+    for (event, told) in [("SAY_HOLD", "HOLD"), ("SAY_PEEK", "PEEK")] {
+        caller.push(json!({ "from": "idle", "to": "idle", "event": event, "effects": [["emit", told, { "key": "@payload.key" }]] }));
+    }
+    program["orbitals"][1]["traits"].as_array_mut().unwrap().push(json!({
+        "name": "Holder", "linkedEntity": "Slot",
+        "listens": [listen("HOLD", "HOLD", "Caller", per_payload_key()), listen("PEEK", "PEEK", "Caller", per_payload_key())],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "held" }], "transitions": [
+            { "from": "idle", "to": "held", "event": "HOLD", "effects": [["set", "@entity.val", 9]] },
+            { "from": "held", "to": "held", "event": "PEEK", "effects": [["emit", "PEEKED", { "key": "@entity.id", "val": "@entity.val" }]] }
+        ] }
+    }));
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let k = crate::support::TestKernel::server().source(cache.clone() as Arc<dyn EntitySource>).build(program);
+    (k, cache)
+}
+
+fn caller_says(k: &RuntimeKernel, event: &str, key: &str) -> Vec<(String, Json)> {
+    emits(&run(&k.program_turn(), "Caller", None, event, val(json!({ "key": key }))).unwrap())
+}
+
+#[test]
+fn a_quiet_traits_drop_keeps_the_row_another_trait_still_holds() {
+    let (k, cache) = two_keyed_traits_kernel();
+    caller_says(&k, "SAY_HOLD", "k1");
+    go(&k, json!("k1"), 1);
+    back(&k, json!("k1"));
+    assert_eq!(state(&k, Some("k1")), None, "PerKey went quiet and was dropped");
+    assert_eq!(k.program_turn().get_state("Holder", Some("k1")).map(|s| s.current_state).as_deref(), Some("held"));
+    assert_eq!(rows(&cache), ["k1"], "Holder's row was deleted under it");
+    let peeked = caller_says(&k, "SAY_PEEK", "k1");
+    assert_eq!(named(&peeked, "PEEKED"), [json!({ "key": "k1", "val": 9 })], "{peeked:?}");
+}
+
+#[test]
+fn control_the_only_quiet_traits_drop_deletes_the_row() {
+    let (k, cache) = two_keyed_traits_kernel();
+    go(&k, json!("k1"), 1);
+    assert_eq!(rows(&cache), ["k1"]);
+    back(&k, json!("k1"));
+    assert_eq!(state(&k, Some("k1")), None);
+    assert_eq!(rows(&cache), Vec::<String>::new());
 }

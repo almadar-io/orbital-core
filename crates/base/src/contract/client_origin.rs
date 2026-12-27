@@ -556,14 +556,28 @@ pub fn client_origin(
     // host's cascade, so they are never followed here.
     let mut admission = Admission::new(traits);
     let legs = admission.admit_steps(traits, &collected, &client_traits);
-    admission.admit_controls(traits, &collected);
+    let mut pressed = admission.admit_controls(traits, &collected);
     let browser_ticks = admission.admit_ticks(traits, residence, routed, &collected);
-    admission.admit_legs(traits, &collected, &client_traits, client_ticks.iter().chain(&browser_ticks), legs);
+    let mut declared: Vec<(String, String)> = Vec::new();
     // A declared input is a client's only where a route page places its trait; on a boot or endpoint page the program
     // alone sends it.
     for (trait_name, event) in inputs.into_iter().filter(|(trait_name, _)| routed.contains(trait_name)) {
         admission.admit(&trait_name, &event, Origin::Input);
+        declared.push((trait_name, event));
     }
+    for (trait_name, event) in declared {
+        pressed.entry(trait_name).or_default().emits.push(event);
+    }
+    // A browser part hands an event it is given to that event's listeners, whether or not it has an arm for it
+    // (EXEC-DIST-8), so what a client may give it is heard as what it emits.
+    pressed.retain(|name, _| client_traits.contains(name));
+    traits.iter().filter(|def| !browser_only(def)).for_each(|def| drop(pressed.remove(&def.name)));
+    // A credentialed step's leg is refused and a bus-excluded event is never handed on: neither reaches a listener.
+    pressed.iter_mut().for_each(|(name, part)| {
+        part.emits.retain(|event| !crate::events::is_bus_excluded_event(event) && !admission.credentialed.contains(&(name.clone(), event.clone())))
+    });
+    let heard = client_ticks.iter().chain(&browser_ticks).map(|(name, part)| (name, part)).chain(&pressed);
+    admission.admit_legs(traits, &collected, &client_traits, heard, legs);
 
     let reads = browser_reads(traits, residence, &collected, &client_ticks, &reachable);
     let (pattern_events, pattern_listeners) = pattern_facts_of(traits);
@@ -607,6 +621,11 @@ pub fn steps_needing_server<'a>(traits: &[&TraitDefinition], residence: &Residen
 
 fn client_run(def: &TraitDefinition) -> bool {
     def.dispatch_mode(None, &Residence::none()) != DispatchMode::PersistedAwaited
+}
+
+/// Whether the browser alone steps `def`: a `[client]` trait.
+fn browser_only(def: &TraitDefinition) -> bool {
+    def.dispatch_mode(None, &Residence::none()) == DispatchMode::HybridClientOnly
 }
 
 /// A listen: `listener` hears `event` from `source` (`None` hears no trait) and runs `triggers`.
@@ -832,7 +851,9 @@ impl Admission {
     /// A control's event the trait has no arm for is published to its listeners, so the trait that renders the
     /// control (or, with a bound tree, any listen heard from it) takes it from a client.
     /// An embedded `@trait` child's controls post to the trait that embeds it, at any depth.
-    fn admit_controls(&mut self, traits: &[&TraitDefinition], collected: &Collected) {
+    /// Answers the controls each trait takes.
+    fn admit_controls(&mut self, traits: &[&TraitDefinition], collected: &Collected) -> HashMap<String, Part> {
+        let mut pressed: HashMap<String, Part> = HashMap::new();
         let mut publishers: HashSet<String> = collected.every_event.clone();
         for def in traits {
             let mut seen: HashSet<String> = HashSet::new();
@@ -843,11 +864,13 @@ impl Admission {
                 }
                 for event in collected.ui_of.get(&name).into_iter().flatten() {
                     self.admit(&def.name, event, Origin::Control);
+                    pressed.entry(def.name.clone()).or_default().emits.push(event.clone());
                 }
                 if collected.every_event.contains(&name) {
                     publishers.insert(def.name.clone());
                     for (event, _) in collected.steps.get(&def.name).into_iter().flatten() {
                         self.admit(&def.name, event, Origin::Control);
+                        pressed.entry(def.name.clone()).or_default().emits.push(event.clone());
                     }
                 }
                 stack.extend(collected.embeds_of.get(&name).into_iter().flatten().cloned());
@@ -857,9 +880,11 @@ impl Admission {
             for emitter in &publishers {
                 if !matches!(listen.source, None | Some(ListenSource::Any)) && listen_source_matches(listen.source.as_ref(), emitter) {
                     self.admit(emitter, &listen.event, Origin::Control);
+                    pressed.entry(emitter.clone()).or_default().emits.push(listen.event.clone());
                 }
             }
         }
+        pressed
     }
 
     /// G-CROSS-979: the browser fires every routed trait's tick that is not `[background]` (a server-awaited one
@@ -895,18 +920,18 @@ impl Admission {
         traits: &[&TraitDefinition],
         collected: &Collected,
         client_traits: &HashSet<String>,
-        ticks: impl Iterator<Item = &'p (String, Part)>,
+        heard: impl Iterator<Item = (&'p String, &'p Part)>,
         mut legs: Vec<(String, String)>,
     ) {
-        for (emitter, part) in ticks {
-            self.hear(emitter, part, collected, client_traits, &mut legs);
-        }
         // Only a `[client]` emitter's listeners are legs a client sends (EXEC-DIST-2).
         let client_only: HashSet<&str> = traits
             .iter()
-            .filter(|d| d.dispatch_mode(None, &Residence::none()) == DispatchMode::HybridClientOnly)
+            .filter(|d| browser_only(d))
             .map(|d| d.name.as_str())
             .collect();
+        for (emitter, part) in heard {
+            self.hear(emitter, part, collected, client_traits, &mut legs);
+        }
         while let Some((trait_name, event)) = legs.pop() {
             if !client_only.contains(trait_name.as_str()) {
                 continue;
@@ -1227,5 +1252,50 @@ mod tests {
         let reads = reads_of(vec![def(serde_json::json!({ "name": "Stage", "dispatch": "client", "stateMachine": machine(serde_json::json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [["set", "@entity.note", "payload"]] }])) }))]);
         assert!(reads["Stage"].keeps("note"));
+    }
+
+    fn listener_of(form_effects: serde_json::Value, tree: serde_json::Value, source: serde_json::Value, heard: &str) -> Option<Origin> {
+        let traits = [
+            def(serde_json::json!({ "name": "Form", "dispatch": "client", "stateMachine": machine(serde_json::json!([
+                { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", tree]] },
+                { "from": "idle", "to": "idle", "event": "SAVE", "effects": form_effects }])) })),
+            def(serde_json::json!({ "name": "Uploader",
+                "listens": [{ "event": heard, "triggers": "UPLOAD", "source": source }],
+                "stateMachine": machine(serde_json::json!([{ "from": "idle", "to": "idle", "event": "UPLOAD", "effects": [] }])) })),
+        ];
+        let refs: Vec<&TraitDefinition> = traits.iter().collect();
+        let routed: HashSet<String> = ["Form", "Uploader"].into_iter().map(str::to_string).collect();
+        client_origin(&refs, &Residence::none(), &routed, []).origin("Uploader", "UPLOAD")
+    }
+
+    fn save_button() -> serde_json::Value {
+        serde_json::json!({ "type": "button", "label": "Save", "action": "SAVE" })
+    }
+
+    fn from_form() -> serde_json::Value {
+        serde_json::json!({ "kind": "trait", "trait": "Form" })
+    }
+
+    #[test]
+    fn a_press_whose_step_takes_a_credential_opens_no_listener() {
+        let sign = serde_json::json!([["ed25519/sign", "@config.signingKey", "payload"]]);
+        assert_eq!(listener_of(sign, save_button(), from_form(), "SAVE"), None);
+    }
+
+    #[test]
+    fn control_a_press_whose_step_takes_no_credential_opens_its_listener() {
+        assert_eq!(listener_of(serde_json::json!([]), save_button(), from_form(), "SAVE"), Some(Origin::Leg));
+    }
+
+    #[test]
+    fn a_wildcard_listener_takes_an_arm_event_a_run_time_screen_may_raise() {
+        let any = serde_json::json!({ "kind": "any" });
+        assert_eq!(listener_of(serde_json::json!([]), serde_json::json!("@entity.screen"), any, "SAVE"), Some(Origin::Leg));
+    }
+
+    #[test]
+    fn control_a_wildcard_listener_of_an_event_the_run_time_screen_has_no_arm_for_stays_internal() {
+        let any = serde_json::json!({ "kind": "any" });
+        assert_eq!(listener_of(serde_json::json!([]), serde_json::json!("@entity.screen"), any, "SETTLED"), None);
     }
 }

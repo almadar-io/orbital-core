@@ -33,7 +33,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use super::{ClientFire, RUNTIME_SINGLETON, SessionPending, TraitSnapshot, agent_ports, awaiting_sidecar_refusal, deadlines, dispatch_scope, guest_hosting, owners, page_circuit, resumable, schedule, session_life, viewer_dispatch};
+use super::{ClientFire, RUNTIME_SINGLETON, SessionPending, TraitSnapshot, agent_ports, awaiting_sidecar_refusal, deadlines, dispatch_scope, guest_hosting, owners, page_circuit, resumable, schedule, viewer_dispatch};
 
 mod answer;
 mod client;
@@ -593,7 +593,6 @@ struct GuestBuild {
     opener_session: Option<String>,
     owner: super::dispatch_scope::ProcessId,
     guests: Arc<GuestTable>,
-    lives: Arc<super::session_life::SessionLives>,
     settler: Option<Arc<dyn Fn() + Send + Sync>>,
     trace: Option<ProgramTrace>,
 }
@@ -623,7 +622,6 @@ struct GuestBoot {
     opener_session: Option<String>,
     owner: super::dispatch_scope::ProcessId,
     guests: Arc<GuestTable>,
-    lives: Arc<super::session_life::SessionLives>,
     settler: Option<Arc<dyn Fn() + Send + Sync>>,
     hops: Option<GuestHopSlot>,
 }
@@ -646,7 +644,6 @@ struct OpenedGuest {
     opener_session: Option<String>,
     owner: super::dispatch_scope::ProcessId,
     guests: Arc<GuestTable>,
-    lives: Arc<super::session_life::SessionLives>,
     settler: Option<Arc<dyn Fn() + Send + Sync>>,
     arenas: Vec<(i64, Value)>,
     seeds: Vec<MountSeed>,

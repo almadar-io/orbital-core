@@ -57,7 +57,8 @@ impl Turn<'_> {
             let start = event_start(own.trait_name.clone(), Some(row.clone()), own.event.clone(), own.payload.clone(), None, None, None);
             let dispatch = ViewerDispatch::new(asker.client().or(asker.session()).map(str::to_string), asker.lineage().cloned(), start)
                 .in_locale(asker.locale())
-                .sent_by(sender, &origin);
+                .sent_by(sender, &origin)
+                .addressed_to(&own.trait_name, &row);
             let reply = turn.post_dispatch(dispatch, PostTo::Viewer);
             drop(turn);
             reply.when_ready(move |result| done(own_answer(&kernel, &asker, own, &row, result)));

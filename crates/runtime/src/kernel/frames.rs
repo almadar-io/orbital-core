@@ -476,22 +476,51 @@ impl crate::kernel::Turn<'_> {
         self.scratch().dispatch_now.read().unwrap_or_else(|| self.kernel().clock_now())
     }
 
-    /// Reset a trait instance to its initial state.
-    pub fn reset_state(&self, trait_name: &str, entity_id: Option<&str>) {
+    /// Reset a trait instance to its initial state. The owner's turn writes it; any other caller sends the owner a message,
+    /// and a host outside any turn runs what is runnable, never waiting on an owner that is parked or held.
+    pub fn reset_state(&self, trait_name: &str, entity_id: Option<&str>) -> Result<(), KernelError> {
         let row = entity_id.unwrap_or(RUNTIME_SINGLETON);
-        let now_ms = self.entry_ms();
         let Some(trait_def) = self.program().trait_definitions.get(trait_name).cloned() else {
-            return;
+            return Ok(());
         };
-        let _ = self.with_row_process(trait_name, row, |process| {
-            self.kernel().records.reset_trait_in(process, &trait_def, row, now_ms)
-        });
+        let Some(process) = self.row_process(trait_name, row) else { return Ok(()) };
+        if self.own_mailbox().is_some() && self.running_process() == process {
+            self.kernel().records.reset_trait_in(process.borrowed(), &trait_def, row, self.entry_ms());
+            return Ok(());
+        }
+        let done = Arc::new(super::call::CallSlot::<()>::new("a reset".to_string(), None));
+        let told = Told(Arc::clone(&done));
+        let (target, row) = (process.clone(), row.to_string());
+        self.kernel().post_process_run(process, Box::new(move |turn| {
+            let told = told;
+            turn.kernel().records.reset_trait_in(target.borrowed(), &trait_def, &row, turn.entry_ms());
+            told.0.fill(Ok(()));
+        }));
+        if !self.may_wait_for_a_turn() {
+            return Ok(());
+        }
+        match super::scheduler::host_wait::run_sent(self.kernel().owner_pool(), &done)? {
+            None | Some(Ok(())) => Ok(()),
+            Some(Err(down)) => Err(KernelError::Internal(format!("a reset of `{trait_name}` did not run: {down}"))),
+        }
     }
 
     /// The state a trait instance is in now, or the one it will be created in; `None` for an unknown trait.
     pub(super) fn current_state_of(&self, trait_name: &str, entity_id: Option<&str>) -> Option<String> {
-        self.with_held_state(trait_name, entity_id.unwrap_or(RUNTIME_SINGLETON), |state| state.current_state.clone())
+        let row = entity_id.unwrap_or(RUNTIME_SINGLETON);
+        self.with_row_process(trait_name, row, |process| self.kernel().records.published_state(process, trait_name, row))
+            .flatten()
             .or_else(|| self.kernel().get_initial_state(trait_name))
+    }
+}
+
+/// A posted run's answer: the run fills it, and one dropped unrun says so.
+struct Told(Arc<super::call::CallSlot<()>>);
+
+impl Drop for Told {
+    fn drop(&mut self) {
+        // The first fill stands: this one lands only when the run never filled the slot.
+        self.0.fill(Err(super::call::Down::Ended("the run was dropped unrun".to_string())));
     }
 }
 
@@ -555,6 +584,113 @@ mod tests {
     fn the_state_of_an_unknown_trait_is_absent_not_empty() {
         let kernel = kernel();
         assert_eq!(kernel.program_turn().current_state_of("Nope", None), None);
+    }
+
+    /// Ana's `Holder` instance `r1` in state `gone`, which its machine only enters here.
+    fn anas_row_is_gone(kernel: &RuntimeKernel) {
+        let trait_def = kernel.program().trait_definitions["Holder"].clone();
+        kernel.records.write_instance(&super::super::dispatch_scope::ProcessId::viewer("ana"), "Holder", "r1", |states| {
+            states.get_or_create_state(&trait_def, Some("r1"), 0).expect("the instance is made");
+            if let Some(held) = states.get_state_mut("Holder", Some("r1")) {
+                held.transition_to("gone", 0);
+            }
+        });
+    }
+
+    #[test]
+    fn a_state_read_takes_no_record() {
+        let kernel = kernel();
+        anas_row_is_gone(&kernel);
+        let (held, holds) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let kernel = Arc::clone(&kernel);
+            std::thread::spawn(move || {
+                kernel.records.write_frames_with(super::super::process::ProcessRef::Session("ana"), |_| {
+                    held.send(()).expect("the test waits for it");
+                    released.recv().expect("the test releases it");
+                });
+            })
+        };
+        holds.recv().expect("the holder holds ana's record");
+        let (read, was_read) = std::sync::mpsc::channel();
+        let reader = {
+            let kernel = Arc::clone(&kernel);
+            std::thread::spawn(move || {
+                read.send(kernel.host_turn(Some("ana")).current_state_of("Holder", Some("r1"))).expect("the test waits for it");
+            })
+        };
+        let answered = was_read.recv_timeout(std::time::Duration::from_secs(5));
+        release.send(()).expect("the holder waits for it");
+        holder.join().expect("the holder ends");
+        reader.join().expect("the reader ends");
+        assert_eq!(answered, Ok(Some("gone".to_string())));
+    }
+
+    #[test]
+    fn a_hosts_reset_of_a_sessions_instance_is_that_sessions_turn() {
+        use crate::kernel::owners::ProcCommand;
+        use super::super::dispatch_scope::ProcessId;
+        let kernel = kernel();
+        kernel.serve_here();
+        anas_row_is_gone(&kernel);
+        let ana = ProcessId::viewer("ana");
+        kernel.proc_command(&ProcCommand::Hold { id: ana.clone() }, &ProcessId::Program).expect("held");
+        let (reset, was_reset) = std::sync::mpsc::channel();
+        let host = {
+            let kernel = Arc::clone(&kernel);
+            std::thread::spawn(move || {
+                let sent = kernel.host_turn(Some("ana")).reset_state("Holder", Some("r1"));
+                reset.send(sent.is_ok()).expect("the test waits for it");
+            })
+        };
+        let sent = was_reset.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(sent, Ok(true), "the reset waited on a held process");
+        host.join().expect("the host ends");
+        assert_eq!(kernel.host_turn(Some("ana")).current_state_of("Holder", Some("r1")), Some("gone".to_string()), "the reset ran while its process was held");
+        assert_eq!(kernel.program_turn().current_state_of("Holder", None), Some("idle".to_string()), "control: an untouched instance");
+        kernel.proc_command(&ProcCommand::Release { id: ana }, &ProcessId::Program).expect("released");
+        crate::kernel::scheduler::host_wait::drain_here_until(kernel.owner_pool(), || false).expect("drained");
+        assert_eq!(kernel.host_turn(Some("ana")).current_state_of("Holder", Some("r1")), Some("idle".to_string()));
+    }
+
+    #[test]
+    fn a_reset_queued_behind_the_instances_creation_resets_it() {
+        use crate::kernel::owners::ProcCommand;
+        use super::super::dispatch_scope::ProcessId;
+        let kernel = kernel();
+        kernel.serve_here();
+        anas_row_is_gone(&kernel);
+        let ana = ProcessId::viewer("ana");
+        kernel.proc_command(&ProcCommand::Hold { id: ana.clone() }, &ProcessId::Program).expect("held");
+        for row in ["r2", "r3"] {
+            let trait_def = kernel.program().trait_definitions["Holder"].clone();
+            kernel.post_process_run(ana.clone(), Box::new(move |turn| {
+                turn.kernel().records.write_instance(&ProcessId::viewer("ana"), "Holder", row, |states| {
+                    states.get_or_create_state(&trait_def, Some(row), 0).expect("the instance is made");
+                    if let Some(held) = states.get_state_mut("Holder", Some(row)) {
+                        held.transition_to("gone", 0);
+                    }
+                });
+            }));
+        }
+        kernel.host_turn(Some("ana")).reset_state("Holder", Some("r2")).expect("sent");
+        kernel.proc_command(&ProcCommand::Release { id: ana }, &ProcessId::Program).expect("released");
+        crate::kernel::scheduler::host_wait::drain_here_until(kernel.owner_pool(), || false).expect("drained");
+        assert_eq!(kernel.host_turn(Some("ana")).current_state_of("Holder", Some("r2")), Some("idle".to_string()), "the queued reset was lost");
+        assert_eq!(kernel.host_turn(Some("ana")).current_state_of("Holder", Some("r3")), Some("gone".to_string()), "control: a row not reset");
+    }
+
+    #[test]
+    fn a_run_dropped_unrun_does_not_answer_ok() {
+        let unrun = Arc::new(crate::kernel::call::CallSlot::<()>::new("a reset".to_string(), None));
+        drop(Told(Arc::clone(&unrun)));
+        assert!(unrun.wait().is_err());
+        let ran = Arc::new(crate::kernel::call::CallSlot::<()>::new("a reset".to_string(), None));
+        let told = Told(Arc::clone(&ran));
+        told.0.fill(Ok(()));
+        drop(told);
+        assert!(ran.wait().is_ok(), "control: a run that filled its answer keeps it");
     }
 
     #[test]

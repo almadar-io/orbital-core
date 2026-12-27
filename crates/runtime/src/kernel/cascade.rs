@@ -93,6 +93,7 @@ impl RuntimeKernel {
             asker: None,
             asker_row: None,
             own: false,
+            seeded: None,
         }
     }
 
@@ -525,6 +526,7 @@ impl crate::kernel::Turn<'_> {
                 asker: None,
                 asker_row: None,
                 own: true,
+                seeded: None,
             });
         }
         let fanned_before = fanned.len();
@@ -637,6 +639,7 @@ impl crate::kernel::Turn<'_> {
                 asker: None,
                 asker_row: None,
                 own: false,
+                seeded: None,
             });
         }
     }

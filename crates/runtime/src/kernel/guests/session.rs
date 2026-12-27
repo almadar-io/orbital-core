@@ -201,9 +201,8 @@ impl crate::kernel::Turn<'_> {
         let handle = args
             .first()
             .ok_or_else(|| failure("program/close: name the guest to close"))?;
-        let opened = self.guest(handle, "program/close")?;
+        self.guest(handle, "program/close")?;
         if let Value::String(name) = handle {
-            self.kernel().session_lives.unlink_guest(&opened.owner, name.as_str());
             let closed = self.kernel().guests.write().remove(name.as_str());
             if let Some(closed) = &closed {
                 #[cfg(feature = "wire-drivers")]

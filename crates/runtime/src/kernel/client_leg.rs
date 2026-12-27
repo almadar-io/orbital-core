@@ -1631,6 +1631,7 @@ impl crate::kernel::Turn<'_> {
                     asker: None,
                     asker_row: None,
                     own: false,
+                    seeded: None,
                 });
                 continue;
             }

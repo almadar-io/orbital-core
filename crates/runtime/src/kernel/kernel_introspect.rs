@@ -457,9 +457,9 @@ impl RuntimeKernel {
             rows.insert(row.id.clone(), row);
         };
         add(ProcessId::Program, 0, false, false, 0, 1);
-        self.records.each(|key, _| {
-            add(key.clone(), 0, false, false, 0, 1);
-        });
+        for key in self.records.keys() {
+            add(key, 0, false, false, 0, 1);
+        }
         for (id, mailbox, held, asking, arrival, rank) in self.mailboxes() {
             add(id, mailbox, held, asking, arrival, rank);
         }

@@ -427,11 +427,13 @@ fn edge_a_pages_word_sets_up_no_session_and_revives_none() {
 fn edge_a_request_inside_the_expiry_restarts_its_quiet_time() {
     let server = EmbeddedServer::new(schema()).unwrap();
     mount_session(&server, "Main", "tab-a");
-    server.kernel().set_unconnected_session_expiry(Some(std::time::Duration::from_millis(120)));
+    server.kernel().set_unconnected_session_expiry(Some(LONG_EXPIRY));
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
-    std::thread::sleep(std::time::Duration::from_millis(80));
+    let gap = std::time::Duration::from_secs(1);
+    std::thread::sleep(gap);
     done(server.start("Main", request("SET", "tab-a", Some("again"))).unwrap());
-    std::thread::sleep(std::time::Duration::from_millis(80));
+    // The first request is now a whole expiry old and the second is not: only a restarted quiet time keeps the session.
+    server.kernel().set_unconnected_session_expiry(Some(gap));
     server.tick_pass(1000);
     assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("again"));
 }

@@ -430,7 +430,6 @@ impl GuestBuild {
             opener_session: self.opener_session,
             owner: self.owner,
             guests: self.guests,
-            lives: self.lives,
             settler: self.settler,
             hops,
         };
@@ -555,7 +554,6 @@ impl GuestBoot {
             opener_session,
             owner,
             guests,
-            lives,
             settler,
             hops,
         } = self;
@@ -617,7 +615,6 @@ impl GuestBoot {
             opener_session,
             owner,
             guests,
-            lives,
             settler,
             arenas,
             seeds,
@@ -664,7 +661,6 @@ impl OpenedGuest {
             opener_session,
             owner,
             guests,
-            lives,
             settler,
             arenas,
             seeds,
@@ -701,7 +697,7 @@ impl OpenedGuest {
             client: None,
         });
         session.hops = hops;
-        list_opened_guest(&guests, &lives, &handle, session, &opened_kernel);
+        list_opened_guest(&guests, &handle, session, &opened_kernel);
         let seed_trait = seeds.first().map(|s| s.r#trait.clone()).unwrap_or_default();
         let mut answer = guest_answer(
             &opened_kernel,
@@ -743,10 +739,9 @@ fn add_opened_fields(
     Ok(())
 }
 
-/// Links the guest to its owner, lists it under `handle` and starts a hosted guest's clock.
+/// Lists the guest under `handle`, its owner named on it, and starts a hosted guest's clock.
 fn list_opened_guest(
     guests: &Arc<GuestTable>,
-    lives: &super::session_life::SessionLives,
     handle: &str,
     session: GuestSession,
     kernel: &Arc<RuntimeKernel>,
@@ -756,7 +751,6 @@ fn list_opened_guest(
         Some(host) => Some((Arc::clone(host), (!session.own_stream_only).then(|| (Arc::clone(&session.viewer_ticked_ms), Arc::clone(&session.outbox))))),
         _ => None,
     };
-    lives.link_guest(&session.owner, handle);
     guests.write().insert(handle.to_string(), session);
     if let Some((host, outbox)) = ticker {
         keep_guest_clock(kernel, Arc::downgrade(guests), handle.to_string(), &host, outbox);
@@ -842,7 +836,6 @@ impl crate::kernel::Turn<'_> {
         let opener_session = self.thread_session().map(|session| session.to_string());
         let owner = self.guest_owner();
         let guests = Arc::clone(&self.kernel().guests);
-        let lives = Arc::clone(&self.kernel().session_lives);
         let settler = self.kernel().settings.memory_settler.get();
         let opener = self
             .kernel().self_ref
@@ -886,7 +879,6 @@ impl crate::kernel::Turn<'_> {
             opener_session,
             owner,
             guests,
-            lives,
             settler,
             trace,
         };

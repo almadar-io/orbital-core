@@ -273,15 +273,16 @@ pub(super) struct SessionLives {
 }
 
 impl RowEntities {
-    /// Delete the entity row of the keyed `(trait, row)` when no instance of the trait holds it now.
+    /// Delete the entity row of the keyed `(trait, row)` when no instance of a trait linked to its entity holds it now.
     fn delete_unheld(&self, records: &dispatch_scope::ProcessRecords, (trait_name, row): &(String, String)) {
         if row == RUNTIME_SINGLETON || !self.listeners.read().is_keyed(trait_name) {
             return;
         }
-        if records.row_held_by_another_record(trait_name, row, None) {
+        let definitions = self.definitions.read();
+        let entity_type = definitions.get(trait_name).and_then(|def| def.linked_entity.clone()).unwrap_or_else(|| trait_name.clone());
+        if records.row_held_by_another_instance(row, None, |other| dispatch_scope::linked_to(definitions.get(other), other, &entity_type)) {
             return;
         }
-        let entity_type = self.definitions.read().get(trait_name).and_then(|def| def.linked_entity.clone()).unwrap_or_else(|| trait_name.clone());
         // Only a `[runtime]` row lives and dies with its session; a persistent row goes by a `.lolo` line alone.
         if self.entities.read().get(&entity_type).is_none_or(|def| def.persistence != Some(orbital_core_base::schema::Persistence::Runtime)) {
             return;
@@ -304,15 +305,6 @@ impl SessionLives {
         program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     ) -> Self {
         Self { lives: Mutex::new(HashMap::new()), busy_expired: std::sync::atomic::AtomicBool::new(false), unconnected_expiry_ms: RwLock::new(None), followed: std::sync::atomic::AtomicBool::new(false), unbegun_from: std::sync::atomic::AtomicI64::new(i64::MAX), unbegun_sooner: std::sync::atomic::AtomicBool::new(false), pending: Default::default(), guests, mounts, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), dropped_scratch: Mutex::new(HashMap::new()), held_scratch: Mutex::new(Default::default()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashMap::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
-    }
-
-    /// Link guest `handle` to the process `owner` that opened it.
-    pub(super) fn link_guest(&self, owner: &dispatch_scope::ProcessId, handle: &str) {
-        self.tables.records.link_guest(owner, handle);
-    }
-
-    pub(super) fn unlink_guest(&self, owner: &dispatch_scope::ProcessId, handle: &str) {
-        self.tables.records.unlink_guest(owner, handle);
     }
 
     /// The program kernel these lives serve, while it is alive.
@@ -338,10 +330,15 @@ impl SessionLives {
         }
     }
 
-    /// End every guest the process `owner` is linked to.
+    /// End every guest the process `owner` opened: the guest table names each guest's owner, so no record is touched.
     pub(super) fn close_guests_of(&self, owner: dispatch_scope::ProcessRef<'_>) {
-        let linked = self.tables.records.take_guest_links(owner);
-        for name in linked {
+        if self.guests.is_empty() {
+            return;
+        }
+        let mut owned: Vec<String> = self.guests.read().iter().filter(|(_, guest)| guest.owner.borrowed() == owner).map(|(name, _)| name.clone()).collect();
+        // Opening order: a handle is `guest-<n>`, counted up.
+        owned.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        for name in owned {
             let closed = self.guests.write().remove(&name);
             if let Some(guest) = closed {
                 #[cfg(feature = "wire-drivers")]
@@ -351,12 +348,6 @@ impl SessionLives {
                 self.contain_end_step(&name, "guest", || super::guests::end_guest_process(&name, &guest, host));
             }
         }
-    }
-
-    /// How many guest links every process holds.
-    #[cfg(test)]
-    pub(super) fn guest_link_count(&self) -> usize {
-        self.tables.records.guest_link_count()
     }
 
     /// Whether `session`'s end was asked for and has not finished running.
@@ -1346,16 +1337,20 @@ impl crate::kernel::Turn<'_> {
     /// for a turn that needs it, so the end stays queued.
     #[must_use]
     pub(super) fn end_session_by_message(&self, session: &str) -> Option<Arc<super::call::CallSlot<()>>> {
-        if self.owner_index().is_some()
+        if !self.may_wait_for_a_turn() {
+            return None;
+        }
+        self.kernel().post_end_session(session, self.thread_op())
+    }
+
+    /// Whether this is a host's entry outside any step or turn, which may wait for a process's turn (EXEC-CONC-9a).
+    pub(super) fn may_wait_for_a_turn(&self) -> bool {
+        !(self.owner_index().is_some()
             || super::scheduler::on_scheduler_thread()
             || self.answered().is_some_and(|answering| answering.parked())
             || self.mailbox().is_some()
             || self.on_seam()
-            || self.inside_unit()
-        {
-            return None;
-        }
-        self.kernel().post_end_session(session, self.thread_op())
+            || self.inside_unit())
     }
 
     /// For a synchronous host entry outside any turn (EXEC-CONC-9a): post the end and take its result through the host

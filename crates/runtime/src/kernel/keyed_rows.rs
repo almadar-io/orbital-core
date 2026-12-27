@@ -101,6 +101,14 @@ impl RuntimeKernel {
         }
     }
 
+    /// Whether a live instance of any trait linked to `entity_type` holds `row`, `trait_name`'s own in `own` aside.
+    fn entity_row_still_held(&self, trait_name: &str, entity_type: &str, row: &str, own: Option<ProcessRef<'_>>) -> bool {
+        let program = self.program();
+        self.records.row_held_by_another_instance(row, own.map(|process| (process, trait_name)), |other| {
+            dispatch_scope::linked_to(program.trait_definitions.get(other), other, entity_type)
+        })
+    }
+
     /// Forget the frames and the carried row of `trait_name`'s instance `row` in the record of `process`.
     fn forget_row_frames(&self, process: ProcessRef<'_>, trait_name: &str, entity_type: &str, row: &str) {
         let key = self.frame_key_for(trait_name, entity_type).into_owned();
@@ -280,6 +288,7 @@ impl crate::kernel::Turn<'_> {
             asker: Some(asker),
             asker_row: None,
             own: false,
+            seeded: None,
         })
     }
 
@@ -563,9 +572,15 @@ impl crate::kernel::Turn<'_> {
     /// in the program session the driver ran in.
     fn drop_frame_instance(&self, key: &str, trait_name: &str) -> Result<(), Fault> {
         let entity_type = self.kernel().entity_type_of(trait_name);
+        let held = self.kernel().entity_row_still_held(trait_name, &entity_type, key, Some(ProcessRef::StoreCall(key)));
         let io = self.step_io();
-        let deleted = io.delete(&entity_type, key);
-        self.kernel().rows.note_row_written(self.step_io(), &entity_type, deleted.is_err());
+        let deleted = if held {
+            Ok(())
+        } else {
+            let deleted = io.delete(&entity_type, key);
+            self.kernel().rows.note_row_written(self.step_io(), &entity_type, deleted.is_err());
+            deleted
+        };
         if io.suspended() {
             return Err(Fault::Suspended);
         }
@@ -590,13 +605,13 @@ impl crate::kernel::Turn<'_> {
         self.kernel().records.forget_row_deadlines(ProcessRef::Row(&self.kernel().row_owner(trait_name), row), trait_name, row);
     }
 
-    /// Drop the row of `trait_name` named `row`: its state, frame and entity row. The entity row stays while another
-    /// session still holds an instance of it.
+    /// Drop the row of `trait_name` named `row`: its state, frame and entity row. The entity row stays while a live
+    /// instance of any trait linked to the entity holds the key.
     pub(super) fn drop_keyed_row(&self, trait_name: &str, row: &str) -> Result<(), Fault> {
         self.kernel().forget_postponed(self.thread_session().as_deref(), trait_name, row);
         let entity_type = self.kernel().entity_type_of(trait_name);
         let here = self.row_process(trait_name, row);
-        let held_elsewhere = self.kernel().records.row_held_by_another_record(trait_name, row, here.as_ref().map(|process| process.borrowed()));
+        let held_elsewhere = self.kernel().entity_row_still_held(trait_name, &entity_type, row, here.as_ref().map(|process| process.borrowed()));
         // The host ask comes before any change to the kernel's own state: a drop that parks on it replays from the
         // state it started in and asks what it asked (EXEC-STEP-7).
         let io = self.step_io();
@@ -611,9 +626,7 @@ impl crate::kernel::Turn<'_> {
             return Err(Fault::Suspended);
         }
         let frame = self.kernel().row_frame_key(trait_name, row);
-        if let Some(session) = self.session_key() {
-            self.kernel().records.push_removed_row(&session, frame);
-        }
+        self.scratch().dropped_frames.write().push(frame);
         if let Some(holder) = self.instance_holder(trait_name, row) {
             self.kernel().forget_row_frames(holder.at(row), trait_name, &entity_type, row);
         }
@@ -630,6 +643,28 @@ impl crate::kernel::Turn<'_> {
         self.kernel().notify_proc_down(&super::process::ProcessId::Row(self.kernel().row_owner(trait_name), row.into()), "ended", None);
         deleted.map_err(KernelError::Internal)?;
         Ok(())
+    }
+
+    /// The frames of the rows the run in flight dropped, for whoever tells a client of them.
+    pub(super) fn take_dropped_frames(&self) -> Vec<String> {
+        std::mem::take(&mut *self.scratch().dropped_frames.write())
+    }
+
+    /// Note in the session whose process runs this the frames its client is to remove (EXEC-DIST-7), whoever the step works
+    /// as. A keyed row's process has no client: a page that shows the row learns of its end from what it holds itself.
+    pub(super) fn tell_removed_rows(&self, frames: Vec<String>) {
+        if frames.is_empty() {
+            return;
+        }
+        let session = match self.mailbox() {
+            Some(mailbox) => mailbox.process.session(),
+            None => self.session_key(),
+        };
+        if let Some(session) = session {
+            for frame in frames {
+                self.kernel().records.push_removed_row(&session, frame);
+            }
+        }
     }
 
     /// The keyed rows the current session dropped since its client was last told, as frames to remove (EXEC-DIST-7).
@@ -750,7 +785,7 @@ impl crate::kernel::Turn<'_> {
         default_row: &str,
     ) -> Result<(), Fault> {
         for drop in self.row_drops_after(None, default_row) {
-            self.run_row_drop(queued_in, queue, &drop)?;
+            self.drop_own_row(queued_in, queue, &drop)?;
         }
         Ok(())
     }
@@ -765,6 +800,14 @@ impl crate::kernel::Turn<'_> {
     /// The rows whose pending ask the step that just ran ended, taken from the run that ran it.
     pub(super) fn take_settled_rows(&self) -> Vec<(String, String)> {
         std::mem::take(&mut *self.scratch().settled_rows.write())
+    }
+
+    /// [`Self::run_row_drop`] of a row this turn's own process holds: its session's client is told of the frame, whatever the
+    /// delete answered.
+    pub(super) fn drop_own_row(&self, queued_in: &[&[CascadeItem]], queue: &VecDeque<CascadeItem>, drop: &RowDrop) -> Result<(), Fault> {
+        let ran = self.run_row_drop(queued_in, queue, drop);
+        self.tell_removed_rows(self.take_dropped_frames());
+        ran
     }
 
     /// Run one owed drop: the row goes when nothing more is queued for it and it is quiet.
@@ -1072,10 +1115,11 @@ mod session_end_tests {
         for session in [&ana, &ben] {
             instance_in(&kernel, &ProcessId::from(session), "C", "r1");
         }
-        assert!(kernel.records.row_held_by_another_record("C", "r1", Some(ProcessRef::of(&ana))), "ben holds it beside ana");
+        let c = |name: &str| name == "C";
+        assert!(kernel.records.row_held_by_another_instance("r1", Some((ProcessRef::of(&ana), "C")), c), "ben holds it beside ana");
         kernel.records.remove_state(ProcessRef::of(&ben), "C", "r1");
-        assert!(!kernel.records.row_held_by_another_record("C", "r1", Some(ProcessRef::of(&ana))), "only ana's own record holds it");
-        assert!(kernel.records.row_held_by_another_record("C", "r1", None), "control: no record is excepted, ana's holds it");
+        assert!(!kernel.records.row_held_by_another_instance("r1", Some((ProcessRef::of(&ana), "C")), c), "only ana's own record holds it");
+        assert!(kernel.records.row_held_by_another_instance("r1", None, c), "control: nothing is excepted, ana's holds it");
     }
 
     #[test]
@@ -1116,7 +1160,7 @@ mod session_end_tests {
     }
 
     fn held_anywhere(kernel: &RuntimeKernel, trait_name: &str, key: &str) -> bool {
-        kernel.records.row_held_by_another_record(trait_name, key, None)
+        kernel.records.row_held_by_another_instance(key, None, |name| name == trait_name)
     }
 
     fn instance_in(kernel: &RuntimeKernel, process: &ProcessId, trait_name: &str, key: &str) {
@@ -1210,5 +1254,48 @@ mod session_end_tests {
         assert!(!held_anywhere(&kernel, "Driver", "store-1"));
         assert_eq!(kernel.records.frame_counts(), (0, 0), "the frame's record outlived its last ask");
         assert!(kernel.pending_asks().is_empty());
+    }
+
+    #[test]
+    fn a_shared_rows_other_trait_in_the_same_process_holds_the_row() {
+        let kernel = rows_kernel();
+        let process = ProcessId::row("Doc", "r1");
+        instance_in(&kernel, &process, "A", "r1");
+        instance_in(&kernel, &process, "B", "r1");
+        let linked = |name: &str| name == "A" || name == "B";
+        assert!(kernel.records.row_held_by_another_instance("r1", Some((process.borrowed(), "A")), linked), "B holds it beside A");
+    }
+
+    #[test]
+    fn control_a_shared_rows_only_instance_is_not_another() {
+        let kernel = rows_kernel();
+        let process = ProcessId::row("Doc", "r1");
+        instance_in(&kernel, &process, "A", "r1");
+        let linked = |name: &str| name == "A" || name == "B";
+        assert!(!kernel.records.row_held_by_another_instance("r1", Some((process.borrowed(), "A")), linked));
+    }
+
+    fn mirror_rows_after_a_frame_exit(bystander_holds: bool) -> usize {
+        let kernel = frame_kernel();
+        let row = orbital_core_base::json_value::from_json_value(&serde_json::json!({ "id": "store-1" })).unwrap();
+        kernel.entity_source().create("Mirror", &row).unwrap();
+        let turn = kernel.host_turn(Some("ana"));
+        kernel.open_store_call("store-1", "Driver");
+        instance_in(&kernel, &ProcessId::store_call("store-1"), "Driver", "store-1");
+        if bystander_holds {
+            instance_in(&kernel, &ProcessId::Program, "Bystander", "store-1");
+        }
+        turn.exit_store_call("store-1");
+        kernel.entity_source().list("Mirror").unwrap().len()
+    }
+
+    #[test]
+    fn a_frame_exit_keeps_the_entity_row_another_instance_holds() {
+        assert_eq!(mirror_rows_after_a_frame_exit(true), 1);
+    }
+
+    #[test]
+    fn control_a_frame_exit_deletes_the_entity_row_only_it_held() {
+        assert_eq!(mirror_rows_after_a_frame_exit(false), 0);
     }
 }

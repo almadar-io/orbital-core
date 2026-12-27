@@ -1308,3 +1308,110 @@ fn a_press_two_listens_with_opposite_guards_hear_steps_the_one_that_admits_it() 
         assert_eq!(stepped, ["TOUCH"], "turned {turned}");
     }
 }
+
+/// A press whose listen is judged on a stored row, on a host that answers every read later: the asks it made in order, and
+/// how the listener stepped. `ready` is the row's own field the guard reads.
+fn guarded_on_a_stored_row(ready: bool) -> (Vec<String>, Vec<String>) {
+    use crate::embed::ServerProgress;
+    use crate::resumable::{IoAnswer, IoReply, IoRequest};
+    let mut schema = serde_json::to_value(pressed_schema(true, None)).unwrap();
+    let social = &mut schema["orbitals"][1];
+    social["entity"] = json!({ "name": "SocialRun", "persistence": "persistent", "read_policy": true, "update_policy": true, "fields": [
+        { "name": "id", "type": "string" }, { "name": "ready", "type": "boolean" }] });
+    social["auxiliaryEntities"] = json!([{ "name": "Note", "persistence": "persistent", "read_policy": true, "fields": [{ "name": "id", "type": "string" }] }]);
+    social["traits"][0]["listens"][0]["guard"] = json!(["=", "@entity.ready", true]);
+    social["traits"][0]["stateMachine"]["transitions"][0]["effects"] = json!([["fetch", "Note", { "id": "n1" }], ["persist", "update", "SocialRun", { "id": "r1", "ready": false }]]);
+    let program: OrbitalSchema = from_json_value(&schema).unwrap();
+    let press = orbital_core_base::json_value::from_json_value(&json!({ "key": "k1" })).unwrap();
+    let browser = crate::support::TestKernel::client().register(program.clone());
+    let legs = browser.program_turn().dispatch_with_server_leg("Dash", "Grid", Some("r1"), "ASK_TOUCH", press, Some("c1")).unwrap().server_legs;
+    let host = crate::embed::EmbeddedServer::new(program).unwrap();
+    host.start("Dash", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
+    let mut asked = Vec::new();
+    let mut progress = host.start_client("Social", legs[0].clone()).unwrap();
+    loop {
+        let (flight, requests) = match progress {
+            ServerProgress::Done(answer) => {
+                let stepped = answer.transitions.iter().flatten().filter(|hop| hop.trait_name == "Facade").map(|hop| hop.to.clone()).collect();
+                return (asked, stepped);
+            }
+            ServerProgress::Await { flight, requests } => (flight, requests),
+            ServerProgress::Queued { ticket } => panic!("a lone request is never queued (ticket {ticket})"),
+        };
+        let replies = requests.into_iter().map(|p| {
+            let answer = match &p.request {
+                IoRequest::ReadRow { entity_type, id, .. } => {
+                    asked.push(format!("read {entity_type} {id}"));
+                    let row = if entity_type == "SocialRun" { json!({ "id": id, "ready": ready }) } else { json!({ "id": id }) };
+                    IoAnswer::Row(Ok(from_json_value(&row).unwrap()))
+                }
+                IoRequest::WriteRow { entity_type, id, .. } => {
+                    asked.push(format!("update {entity_type} {id}"));
+                    IoAnswer::Row(Ok(from_json_value(&json!({ "id": id, "ready": false })).unwrap()))
+                }
+                other => panic!("an unexpected ask after {asked:?}: {other:?}"),
+            };
+            IoReply { id: p.id, answer }
+        }).collect();
+        progress = host.resume(flight, replies).unwrap_or_else(|e| panic!("the resume failed after {asked:?}: {e:?}"));
+    }
+}
+
+/// EXEC-STEP-7: the judgement of a posted press is a unit of its own, so a step that then waits for its host asks on its
+/// replay what it asked before.
+#[test]
+fn a_guard_judged_on_a_stored_row_and_a_step_that_waits_replay_the_same_asks() {
+    let (asked, stepped) = guarded_on_a_stored_row(true);
+    assert_eq!(stepped.len(), 1, "{asked:?}");
+}
+
+#[test]
+fn control_a_guard_a_stored_row_refuses_steps_nothing() {
+    let (asked, stepped) = guarded_on_a_stored_row(false);
+    assert!(stepped.is_empty(), "{asked:?}");
+}
+
+/// A press no step of its trait ever emits: the listener is reached only by the button (G-CROSS-959, EXEC-DIST-8).
+fn only_pressed(edit: impl Fn(&mut serde_json::Value)) -> serde_json::Value {
+    let mut schema = serde_json::to_value(pressed_schema(true, None)).unwrap();
+    schema["orbitals"][0]["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap().retain(|t| t["event"] != "LOAD");
+    edit(&mut schema);
+    schema
+}
+
+/// What the host answers the request a browser makes of `Grid`'s button: how often `Facade` stepped, or the refusal.
+fn answer_to_the_button(schema: serde_json::Value) -> Result<usize, String> {
+    let program: OrbitalSchema = from_json_value(&schema).unwrap();
+    let press = orbital_core_base::json_value::from_json_value(&json!({ "key": "k1" })).unwrap();
+    let browser = crate::support::TestKernel::client().register(program.clone());
+    let legs = browser.program_turn().dispatch_with_server_leg("Dash", "Grid", None, "ASK_TOUCH", press, Some("c1")).unwrap().server_legs;
+    assert_eq!(legs.len(), 1, "{legs:?}");
+    sent_as(program, legs[0].clone())
+}
+
+fn sent_as(program: OrbitalSchema, request: crate::effects::response::EventRequest) -> Result<usize, String> {
+    let host = crate::embed::EmbeddedServer::new(program).unwrap();
+    host.start("Dash", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
+    match host.start_client("Social", request).map_err(|refused| refused.to_string())? {
+        crate::embed::ServerProgress::Done(answer) if answer.success => Ok(answer.transitions.iter().flatten().filter(|hop| hop.trait_name == "Facade").count()),
+        crate::embed::ServerProgress::Done(answer) => Err(format!("{:?}", answer.rejections)),
+        _ => panic!("no host ask"),
+    }
+}
+
+#[test]
+fn a_listener_of_a_button_no_step_emits_takes_the_press_from_a_client() {
+    assert_eq!(answer_to_the_button(only_pressed(|_| {})), Ok(1));
+}
+
+/// The table opens for nothing else: a listener of an event no browser part draws or emits stays the program's.
+#[test]
+fn control_a_listener_of_an_event_no_browser_part_raises_is_refused_to_a_client() {
+    let schema = only_pressed(|schema| {
+        let facade = &mut schema["orbitals"][1]["traits"][0];
+        facade["listens"].as_array_mut().unwrap().push(json!({ "event": "SETTLED", "triggers": "CLOSE_BOOKS", "source": { "kind": "any" } }));
+        facade["stateMachine"]["transitions"].as_array_mut().unwrap().push(json!({ "from": "idle", "to": "touched", "event": "CLOSE_BOOKS" }));
+    });
+    let crafted = crate::effects::response::EventRequest { event: "CLOSE_BOOKS".to_string(), target_trait: Some("Facade".to_string()), client_id: Some("c1".to_string()), ..Default::default() };
+    assert!(sent_as(from_json_value(&schema).unwrap(), crafted).is_err());
+}
