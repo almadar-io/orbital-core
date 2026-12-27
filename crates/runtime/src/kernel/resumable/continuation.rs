@@ -333,8 +333,23 @@ pub struct ResolveContinuation {
     pub(crate) store: Option<Box<StoreLeg>>,
     /// The boot seeds still to write before the resolve reads; `None` until taken (the seed barrier).
     pub(crate) seeds: Option<std::collections::VecDeque<(String, StoreAsk)>>,
-    /// Set for a service read (every row of one entity, read as `viewer`) rather than a row-set reference.
-    pub(crate) service_read: Option<Box<ServiceRead>>,
+    /// What is read instead of the row-set reference.
+    pub(crate) instead: Option<Box<ReadInstead>>,
+}
+
+/// A read made as a resolve is, that names no row-set reference.
+pub(crate) enum ReadInstead {
+    /// Every row of one entity, read as `viewer`.
+    Service(ServiceRead),
+    /// Rows about to leave the kernel, judged for their receiver.
+    Judge(Box<dyn Judgement>),
+}
+
+/// Rows about to leave the kernel, judged as a step: a membership its `@read` asks for parks it (EXEC-CONC-9a,
+/// EXEC-STORE-4). It is always ended once; one dropped before its reads were answered ends refused.
+pub(crate) trait Judgement: Send {
+    fn pass(&mut self, kernel: &crate::kernel::RuntimeKernel, step: &orbital_core_eval::evaluator::context::BindingContext) -> Result<(), crate::kernel::KernelError>;
+    fn end(&mut self, judged: Result<(), crate::kernel::KernelError>);
 }
 
 /// The entity a service read lists and the viewer whose `@read` narrows it.
@@ -344,6 +359,11 @@ pub(crate) struct ServiceRead {
 }
 
 impl ResolveContinuation {
+    /// Whether this is a judgement, which the kernel itself waits for.
+    pub(crate) fn judges(&self) -> bool {
+        matches!(self.instead.as_deref(), Some(ReadInstead::Judge(_)))
+    }
+
     /// Whether the reply this resolve is parked on has landed (`true` when it is parked on none).
     pub fn reply_ready(&self) -> bool {
         self.awaited_call().is_none_or(|call| call.ready())
@@ -449,7 +469,7 @@ mod tests {
             next_id: 0,
             store,
             seeds: None,
-            service_read: None,
+            instead: None,
         }
     }
 

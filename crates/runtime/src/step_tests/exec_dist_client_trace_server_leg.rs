@@ -3,7 +3,7 @@
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
-use orbital_core_runtime::effects::response::{EventRequest, EventResponse, TransitionRejectionCode};
+use orbital_core_runtime::effects::response::{EventRequest, EventResponse};
 use orbital_core_runtime::effects::{LifecycleEvent, MountSeed};
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
 use orbital_core_runtime::kernel::ClientDispatch;
@@ -131,25 +131,17 @@ fn a_client_tracer_splits_its_page_and_the_host_opens_only_the_server_half() {
     assert!(errors(&dispatch).is_empty(), "{:?}", errors(&dispatch));
     let mounted = dispatch.server_legs.iter().find(|leg| leg.event == "MOUNTED").expect("the step that opens the server half is a leg");
     assert_eq!(
-        (mounted.target_trait.as_deref(), mounted.traits.is_none()),
-        (Some("Tracer"), true),
-        "the leg replays the client tracer's own step and carries no states"
+        (mounted.target_trait.as_deref(), mounted.traits.iter().flatten().map(|from| from.r#trait.as_str()).collect::<Vec<_>>()),
+        (Some("Tracer"), vec!["Tracer"]),
+        "the leg replays the client tracer's own step, from the state that step left, and names no other trait's"
     );
     let answers = serve(&dispatch.server_legs, "client");
     let texts: Vec<&str> = answers.iter().map(|a| a.text.as_str()).collect();
     assert!(texts.iter().all(|a| !a.contains("program/live trace:") || a.contains("runs in the browser, which answered this")), "the host refused a trace: {texts:?}");
     assert!(answers.iter().all(|a| !host_ran_mounted(a)), "the host answered the page reflection itself: {texts:?}");
-    // EXEC-DIST-17: the host's own state has no arm for the browser's step.
+    // EXEC-DIST-17: the tracer's state is the browser's, so the host replays the step from where the browser took it.
     let at = dispatch.server_legs.iter().position(|leg| leg.event == "MOUNTED").expect("the MOUNTED leg");
-    let rejections: Vec<_> = answers[at]
-        .response
-        .as_ref()
-        .and_then(|response| response.rejections.as_ref())
-        .into_iter()
-        .flatten()
-        .map(|r| (r.code, r.trait_name.as_deref(), r.event.as_deref()))
-        .collect();
-    assert_eq!(rejections, [(TransitionRejectionCode::NoMatchingTransition, Some("Tracer"), Some("MOUNTED"))], "{texts:?}");
+    assert!(texts[at].contains("program/live") && texts[at].contains("Fetcher"), "the server half is opened: {texts:?}");
     let asks: Vec<&&str> = texts.iter().filter(|a| a.contains("PendingRequest")).collect();
     assert!(asks.iter().all(|a| !a.contains("Draft") && !a.contains("Board")), "the host opened a browser trait's trace: {texts:?}");
 }

@@ -364,7 +364,8 @@ fn leaving_server() -> (EmbeddedServer, std::sync::Arc<InMemoryEntityCache>) {
         "name": "ChannelMember", "persistence": "persistent",
         "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" },
                    { "name": "member", "type": "relation", "relation": { "entity": "TestPrincipal", "cardinality": "one" } }],
-        "access_waivers": { "read": "test fixture", "create": "test fixture", "update": "test fixture", "delete": "test fixture" }
+        "delete_policy": true,
+        "access_waivers": { "read": "test fixture", "create": "test fixture", "update": "test fixture" }
     }]);
     orbital["traits"][0]["stateMachine"]["transitions"] = json!([
         arm("LEAVE_AND_CLOSE", json!([leave.clone(), close.clone()])),
@@ -386,16 +387,22 @@ fn leaving_server() -> (EmbeddedServer, std::sync::Arc<InMemoryEntityCache>) {
 fn post_as_ann(server: &EmbeddedServer, store: &InMemoryEntityCache, event: &str) {
     let request = EventRequest { event: event.to_string(), target_trait: Some("Tickets".to_string()), client_id: Some("ann".to_string()), ..Default::default() };
     let mut progress = server.start("Main", request).unwrap();
+    let (mut own, mut mine) = (None, true);
     loop {
         match progress {
-            ServerProgress::Done(_) => return,
+            ServerProgress::Done(_) if mine => return,
+            ServerProgress::Done(_) => {}
             ServerProgress::Await { flight, requests } => {
                 let host = BlockingHost { source: store as &dyn EntitySource, service: None, substrate: None };
                 let replies = requests.iter().map(|p| IoReply { id: p.id, answer: host.answer(&p.request) }).collect();
                 progress = server.resume(flight, replies).unwrap();
+                continue;
             }
-            ServerProgress::Queued { .. } => panic!("a lone request is never queued"),
+            ServerProgress::Queued { ticket } => own = Some(ticket).filter(|_| mine).or(own),
         }
+        let (ticket, next) = server.next().expect("the request still owes its answer");
+        mine = own == Some(ticket);
+        progress = next.unwrap();
     }
 }
 

@@ -60,6 +60,8 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) entity_policies: Arc<EntityAccessTable>,
     /// Each entity's one relation field to the `[identity]` entity, which `@held` reads a viewer's memberships through.
     pub(crate) identity_fields: Arc<HashMap<String, String>>,
+    /// Some entity's `@read` names `@held`: judging a row that leaves reads another stored record, so it may wait.
+    pub(crate) read_by_membership: bool,
     /// Inverse of every registered trait's embeds (§158), rebuilt over the whole trait set.
     pub(crate) embed_index: Arc<EmbedIndex>,
     /// Per emitting trait and event, the payload fields its contract declares sealed, with the sealed type's name.
@@ -182,6 +184,7 @@ impl ProgramSnapshot {
             entity_defaults: Arc::clone(&self.entity_defaults),
             entity_policies: Arc::clone(&self.entity_policies),
             identity_fields: Arc::clone(&self.identity_fields),
+            read_by_membership: self.read_by_membership,
             embed_index: Arc::clone(&self.embed_index),
             sealed_emit_fields: Arc::clone(&self.sealed_emit_fields),
             row_emit_sites: Arc::clone(&self.row_emit_sites),
@@ -469,6 +472,7 @@ mod next_copy_tests {
         let held = ProgramSnapshot {
             kernel_grants: true,
             keeps_roster: true,
+            read_by_membership: true,
             nav_pages: NavPages(Value::array(vec![Value::Null])),
             dispatch_kernel: Some(Arc::new(Default::default())),
             ..ProgramSnapshot::default()
@@ -494,6 +498,7 @@ mod next_copy_tests {
             entity_defaults,
             entity_policies,
             identity_fields,
+            read_by_membership,
             embed_index,
             sealed_emit_fields,
             row_emit_sites,
@@ -548,6 +553,7 @@ mod next_copy_tests {
         assert!(Arc::ptr_eq(&entity_defaults, &held.entity_defaults));
         assert!(Arc::ptr_eq(&entity_policies, &held.entity_policies));
         assert!(Arc::ptr_eq(&identity_fields, &held.identity_fields));
+        assert_eq!(read_by_membership, held.read_by_membership);
         assert!(Arc::ptr_eq(&embed_index, &held.embed_index));
         assert!(Arc::ptr_eq(&sealed_emit_fields, &held.sealed_emit_fields));
         assert!(Arc::ptr_eq(&row_emit_sites, &held.row_emit_sites));

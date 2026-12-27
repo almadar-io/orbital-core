@@ -641,6 +641,18 @@ impl ProcessRecords {
         self.with_live(client, |frames| frames.admit(item)).is_some()
     }
 
+    pub(super) fn reserve_live(&self, client: &str, slot: u64) -> bool {
+        self.with_live(client, |frames| frames.reserve(slot)).is_some()
+    }
+
+    pub(super) fn fill_live(&self, client: &str, slot: u64, item: crate::effects::LiveBroadcastItem) {
+        self.with_live(client, |frames| frames.fill(slot, item));
+    }
+
+    pub(super) fn drop_live_slot(&self, client: &str, slot: u64) {
+        self.with_live(client, |frames| frames.drop_slot(slot));
+    }
+
     /// Keeps `error` for the next read of the live window of `client`; whether it had one.
     pub(super) fn fail_live(&self, client: &str, error: super::KernelError) -> bool {
         self.with_live(client, |frames| frames.fail(error)).is_some()
@@ -1664,7 +1676,11 @@ pub(super) fn drop_session_instances(tables: &InstanceTables, session: &SessionK
     let mut window = None;
     contain("instances", &mut || (record, window) = records.end_session_record(session, id));
     contain("live frames", &mut || {
-        if let Some(frames) = window.take().filter(|frames| frames.has_unsent()) {
+        let ended = window.take().map(|mut frames| {
+            frames.abandon_judging();
+            frames
+        });
+        if let Some(frames) = ended.filter(|frames| frames.has_unsent()) {
             records.keep_ended_live(id, frames, now);
         }
     });

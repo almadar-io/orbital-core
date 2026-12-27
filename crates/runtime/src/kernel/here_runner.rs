@@ -187,11 +187,15 @@ pub(crate) struct HereRunner {
     published: Mutex<Option<Vec<LiveBroadcastItem>>>,
     /// Told the token of a turn parked on host asks that no posted dispatch leads to, and whose run it is.
     unposted: super::handle_slot::HandleSlot<dyn Fn(u64, RunScope) + Send + Sync>,
+    /// Told a judgement of leaving rows parked on host asks, and the asks.
+    judging: super::handle_slot::HandleSlot<JudgementParked>,
 }
+
+pub(crate) type JudgementParked = dyn Fn(crate::resumable::ResolveContinuation, Vec<crate::resumable::PendingRequest>) + Send + Sync;
 
 impl HereRunner {
     pub(crate) fn on(queue: Option<Arc<HereQueue>>) -> Self {
-        HereRunner { queue, by_host: AtomicBool::default(), next_token: AtomicU64::default(), asked: Mutex::default(), retired: Mutex::default(), watches: Mutex::default(), reports_to: Mutex::default(), published: Mutex::default(), unposted: Default::default() }
+        HereRunner { queue, by_host: AtomicBool::default(), next_token: AtomicU64::default(), asked: Mutex::default(), retired: Mutex::default(), watches: Mutex::default(), reports_to: Mutex::default(), published: Mutex::default(), unposted: Default::default(), judging: super::handle_slot::HandleSlot::default() }
     }
 
     /// Whether this kernel's host takes the asks of a turn nobody posted: on every target, such a turn's asks are its.
@@ -422,6 +426,16 @@ impl RuntimeKernel {
         if let Some(runner) = self.here_runner.get() {
             runner.by_host.store(true, Ordering::Release);
         }
+    }
+
+    pub(crate) fn on_judgement_parked(&self, told: Arc<JudgementParked>) {
+        if let Some(runner) = self.here_runner.get() {
+            runner.judging.set(Some(told));
+        }
+    }
+
+    pub(super) fn judging_sink(&self) -> Option<Arc<JudgementParked>> {
+        self.here_runner.get().and_then(|runner| runner.judging.get())
     }
 
     pub(crate) fn on_unposted_ask(&self, told: Arc<dyn Fn(u64, RunScope) + Send + Sync>) {

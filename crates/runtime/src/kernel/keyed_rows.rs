@@ -229,6 +229,24 @@ impl crate::kernel::Turn<'_> {
         self.resolve_listen_key(&key, trait_name, payload, user).ok()
     }
 
+    /// The deliveries a posted message is to `trait_name`'s input `event` when a `per` listen hears it (EXEC-STEP-1a, EXEC-DIST-17):
+    /// the program's own listens applied to what the browser-run emitter sent, as any emit's. `None` when none of them is
+    /// keyed, or the emitter is not one a browser runs: the request is then an ordinary one.
+    pub(super) fn posted_keyed_deliveries(&self, trait_name: &str, event: &str, record: &crate::effects::response::DeliveryRecord) -> Option<Vec<CascadeItem>> {
+        let emitter = record.source.r#trait.as_deref().filter(|_| !orbital_core_base::events::is_bus_excluded_event(event))?;
+        if self.kernel().effect_executor.environment().is_client() || self.kernel().trait_dispatch_mode(emitter) != Some(DispatchMode::HybridClientOnly) {
+            return None;
+        }
+        let heard = self.kernel().program().listeners.matching(&record.event, &record.source);
+        heard.iter().find(|l| l.trait_name == trait_name && l.triggers == event && l.key.is_some())?;
+        let sent = record.payload.clone().unwrap_or(Value::Null);
+        let mut fanned = Vec::new();
+        self.collect_listener_targets(&record.source, emitter, &record.event, &sent, &[], &mut fanned);
+        fanned.retain(|item| item.trait_name == trait_name && item.event == event);
+        fanned.iter_mut().for_each(|item| item.asker = self.thread_session());
+        Some(fanned)
+    }
+
     /// A viewer's request to a program-wide trait's input that one `per` listen keys, as that listen's delivery (EXEC-STEP-1a,
     /// EXEC-DIST-9): it steps the row the listen names on the program-wide instance, working for the viewer.
     pub(super) fn program_request_delivery(&self, trait_name: &str, event: &str, payload: &Value) -> Option<CascadeItem> {

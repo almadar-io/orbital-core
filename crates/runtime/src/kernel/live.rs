@@ -67,8 +67,7 @@ pub struct HostRan<'a> {
 
 impl RuntimeKernel {
     /// The live items a request's `response` makes for the connection `client_id`, whose session stepped it: its
-    /// persisted rows and every other emit a server step made that is not that session's own, each for every other
-    /// connection. Stamps (and so redacts) the emits itself: a caller's response need not be stamped.
+    /// persisted rows, each for every other connection, and nothing else: the rest answers whoever asked (EXEC-DIST-8). Stamps (and so redacts) the emits itself: a caller's response need not be stamped.
     pub fn live_items_of(&self, response: &EventResponse, client_id: Option<&str>) -> Vec<LiveBroadcastItem> {
         self.live_items_stepped_in(response, client_id, client_id)
     }
@@ -79,7 +78,8 @@ impl RuntimeKernel {
         let mut stamped = EventResponse { emitted_events: response.emitted_events.clone(), ..EventResponse::default() };
         self.stamp_emitted_sources(&mut stamped);
         let mut items = LiveBroadcastItem::persisted(&stamped, client_id);
-        let (own, peers) = self.own_and_peer_emits(unpersisted(self.server_run_emits(&stamped)), session.is_some() || a_viewers_step(response));
+        let emits = unpersisted(self.server_run_emits(&stamped));
+        let (own, peers) = if session.is_some() || a_viewers_step(response) { (emits, Vec::new()) } else { (Vec::new(), emits) };
         items.extend(LiveBroadcastItem::program_wide(peers, client_id));
         if let Some(session) = session.filter(|session| client_id != Some(*session)) {
             let to_its_own = LiveBroadcastItem::program_wide(own, None).into_iter();
@@ -88,17 +88,6 @@ impl RuntimeKernel {
         let op = self.op_name(response.ran_as.op());
         items.iter_mut().for_each(|item| item.op = op.clone());
         items
-    }
-
-    /// A server step's unpersisted emits, split by whose they are: the emits of a trait with one instance per session
-    /// are `session`'s own, as the instance is (EXEC-DIST-9), and every other emitter's are for the peers. The owner is
-    /// the one the kernel stored at load ([`Self::a_sessions_instance`]); a step no session made (`a_sessions` false)
-    /// has no own emits.
-    fn own_and_peer_emits(&self, emits: Vec<orbital_core_base::bus_event::EmittedEvent>, a_sessions: bool) -> (Vec<orbital_core_base::bus_event::EmittedEvent>, Vec<orbital_core_base::bus_event::EmittedEvent>) {
-        emits.into_iter().partition(|emitted| {
-            let emitter = emitted.source.as_ref().and_then(|source| source.r#trait.as_deref());
-            a_sessions && emitter.is_some_and(|emitter| self.a_sessions_instance(emitter, crate::process_result::RUNTIME_SINGLETON))
-        })
     }
 
     /// The name an item carries for its run's operation: the operation itself as text ([`op_of_name`] reads it back), so
@@ -135,9 +124,10 @@ impl RuntimeKernel {
         let emits = self.server_run_emits(&response);
         let mut boot = emits.clone();
         boot.retain(|emitted| emitted.source.as_ref().and_then(|source| source.r#trait.as_deref()).is_some_and(|emitter| self.program_wide(emitter)));
-        // The asking tab's session stepped the completion: its own traits' emits reach it in the dispatch, and no peer.
-        let (_, peers) = self.own_and_peer_emits(unpersisted(emits), client_id.is_some() || a_viewers_step(&response));
-        items.extend(LiveBroadcastItem::program_wide(peers, client_id));
+        // A completion someone asked for answers them alone; one nobody asked for is for every page that listens.
+        if client_id.is_none() && !a_viewers_step(&response) {
+            items.extend(LiveBroadcastItem::program_wide(unpersisted(emits), None));
+        }
         let asked = LiveBroadcastItem::program_wide_completion(boot, client_id);
         items.extend(asked.into_iter().filter(|item| item.target == crate::effects::LiveTarget::Origin));
         let op = self.op_name(response.ran_as.op());
@@ -458,14 +448,52 @@ impl RuntimeKernel {
 
     /// [`Self::live_item_to_minted_by`], naming why a withheld item is and adding the rows cut from a given one to `cut`.
     fn live_item_decided(&self, item: &LiveBroadcastItem, client: &str, minter: &RuntimeKernel, cut: Option<&RowsCut>) -> Result<Result<LiveBroadcastItem, Held>, KernelError> {
-        if !item.addressed_to(Some(client)) {
-            tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "client", client, reason = HopReason::NotAddressedToClient.as_str(), "item dropped");
-            return Ok(Err((HopReason::NotAddressedToClient, DeclaredKind::None)));
-        }
-        match self.page_item_for(item, client) {
-            Ok(item) => self.judged_item(item, Some(client), minter, cut).map(Ok),
+        match self.live_page_item(item, client) {
+            Ok(item) => self.judged_item(item, Some(client), minter, cut, None).map(Ok),
             Err(held) => Ok(Err(held)),
         }
+    }
+
+    /// `item` cut to what `client`'s page has a use for, its rows not yet judged; else why it is held back.
+    fn live_page_item(&self, item: &LiveBroadcastItem, client: &str) -> Result<LiveBroadcastItem, Held> {
+        if !item.addressed_to(Some(client)) {
+            tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "client", client, reason = HopReason::NotAddressedToClient.as_str(), "item dropped");
+            return Err((HopReason::NotAddressedToClient, DeclaredKind::None));
+        }
+        self.page_item_for(item, client)
+    }
+
+    /// Whether a row leaving this kernel may be judged by a membership another stored record states (`@held`), so its
+    /// judging may wait for the store.
+    pub(crate) fn reads_by_membership(&self) -> bool {
+        self.program().read_by_membership
+    }
+
+    /// Judge `item` for `client` as a read that may wait, its frame number reserved so no later frame overtakes it;
+    /// whether the client holds a window. A push that cannot be judged is not sent: the stream has the failure to report.
+    fn judge_push(&self, item: LiveBroadcastItem, client: &str) -> bool {
+        let slot = LIVE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !self.records.reserve_live(client, slot) {
+            return false;
+        }
+        let records = Arc::clone(&self.records);
+        let (receiver, client) = (client.to_string(), client.to_string());
+        self.program_turn().judge_then(
+            move |kernel, step| kernel.judged_item(item.clone(), Some(&receiver), kernel, None, Some(step)),
+            move |judged| {
+                match judged {
+                    Ok(item) => records.fill_live(&client, slot, item),
+                    Err(error) => {
+                        tracing::debug!(target: "almadar:trace:delivery", receiver = "client", client = %client, reason = HopReason::ViewerOrRowUnjudged.as_str(), %error, "item withheld");
+                        records.drop_live_slot(&client, slot);
+                        records.fail_live(&client, error);
+                    }
+                }
+                #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                crate::os_host::stream_pump::wake_streams();
+            },
+        );
+        true
     }
 
     pub(crate) fn anonymous_item(&self, item: LiveBroadcastItem) -> Result<Option<LiveBroadcastItem>, KernelError> {
@@ -473,7 +501,7 @@ impl RuntimeKernel {
             tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "anonymous", reason = HopReason::NotAddressedOrUnheard.as_str(), "item dropped");
             return Ok(None);
         }
-        self.judged_item(item, None, self, None).map(Some)
+        self.judged_item(item, None, self, None, None).map(Some)
     }
 
     /// The reference a wire item or answer carries for who `ran_as` stepped as.
@@ -486,7 +514,7 @@ impl RuntimeKernel {
         self.run_refs.release(|run| run.holds(session));
     }
 
-    fn judged_item(&self, mut item: LiveBroadcastItem, client: Option<&str>, minter: &RuntimeKernel, cut: Option<&RowsCut>) -> Result<LiveBroadcastItem, KernelError> {
+    fn judged_item(&self, mut item: LiveBroadcastItem, client: Option<&str>, minter: &RuntimeKernel, cut: Option<&RowsCut>, step: Option<&BindingContext>) -> Result<LiveBroadcastItem, KernelError> {
         let unjudged = |fault: crate::entity_access::ReadFault| KernelError::Internal(fault.to_string());
         let ran_as = RunViewer::of(item.ran_as_ref.as_deref().and_then(|key| minter.run_refs.get(key)));
         self.emitter_resolves(Some(&item.source), &item.event).map_err(unjudged)?;
@@ -494,7 +522,7 @@ impl RuntimeKernel {
             Some(client) if item.origin_client_id.as_deref() == Some(client) => self.direct_viewer(&ran_as, Some(client), minter)?,
             _ => self.connection_viewer(client)?,
         };
-        let viewer = crate::entity_access::Judge { user: &viewer, program: false, step: None };
+        let viewer = crate::entity_access::Judge { user: &viewer, program: false, step };
         if let Some(dispatch) = item.dispatch.as_mut() {
             self.strip_response_counting(&mut dispatch.response, viewer, cut).map_err(unjudged)?;
             self.strip_payload_counting(Some(&item.source), &dispatch.request.event, &mut dispatch.request.payload, viewer, cut).map_err(unjudged)?;
@@ -586,11 +614,21 @@ impl RuntimeKernel {
             }
         }
         let mut holders = self.records.live_clients();
+        let waits = self.reads_by_membership();
         holders.retain(|client| {
             if self.session_lives.end_asked(client) {
                 tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client = %client, reason = HopReason::SessionEndAsked.as_str(), "item not published");
                 decided(client, Some((HopReason::SessionEndAsked, DeclaredKind::None)), None);
                 return false;
+            }
+            if waits {
+                let held = match self.live_page_item(item, client) {
+                    Ok(item) => (!self.judge_push(item, client)).then_some((HopReason::WindowGone, DeclaredKind::None)),
+                    Err(held) => Some(held),
+                };
+                let given = held.is_none();
+                decided(client, held, None);
+                return given;
             }
             let cut = traced.then(RowsCut::default);
             match self.live_item_decided(item, client, self, cut.as_ref()) {
@@ -727,39 +765,48 @@ impl RuntimeKernel {
     /// Only the rows the viewer of the answered run may read stay ([`Self::direct_viewer`]); a row that cannot be judged
     /// is the error.
     pub fn client_view_for(&self, response: EventResponse, client: Option<&str>) -> Result<EventResponse, KernelError> {
+        self.client_view_in(response, client, None)
+    }
+
+    pub(super) fn client_view_in(&self, response: EventResponse, client: Option<&str>, step: Option<&BindingContext>) -> Result<EventResponse, KernelError> {
         let mut response = self.client_view(response);
         if let Some(client) = client {
             self.drop_unmounted(&mut response, client);
         }
-        self.judged_answer(response, client)
+        self.judged_answer(response, client, step)
     }
 
     /// The answer `caller` is told, always judged: a `wire` request's browser view ([`Self::client_view_for`]); the
     /// program's own request (no client, no session ran it, no client door) judged for the program
     /// (`@user.program`); any other judged for who asked.
-    pub fn answer_for(&self, mut response: EventResponse, client: Option<&str>, caller: RequestCaller) -> Result<EventResponse, KernelError> {
+    pub fn answer_for(&self, response: EventResponse, client: Option<&str>, caller: RequestCaller) -> Result<EventResponse, KernelError> {
+        self.answer_in(response, client, caller, None)
+    }
+
+    /// [`Self::answer_for`], its membership reads asked by `step` when it has one.
+    pub(crate) fn answer_in(&self, mut response: EventResponse, client: Option<&str>, caller: RequestCaller, step: Option<&BindingContext>) -> Result<EventResponse, KernelError> {
         use crate::effects::response::RequestChannel;
         if caller.wire {
-            return self.client_view_for(response, client);
+            return self.client_view_in(response, client, step);
         }
         let program_door = match caller.channel() {
             RequestChannel::Program | RequestChannel::Input => true,
             RequestChannel::Client | RequestChannel::ClientInput => false,
         };
         if !(program_door && client.is_none() && response.ran_as.is_none()) {
-            return self.judged_answer(response, client);
+            return self.judged_answer(response, client, step);
         }
         let user = self.connection_viewer(None)?;
-        let viewer = crate::entity_access::Judge { user: &user, program: true, step: None };
+        let viewer = crate::entity_access::Judge { user: &user, program: true, step };
         self.strip_response(&mut response, viewer).map_err(|fault| KernelError::Internal(fault.to_string()))?;
         Ok(response)
     }
 
     /// The one rule of a run's direct answer and of each of its stream entries (EXEC-FIELD-3): everything is sent, each
     /// row judged by its `@read` for the receiving client ([`Self::direct_viewer`]).
-    pub(super) fn judged_answer(&self, mut response: EventResponse, client: Option<&str>) -> Result<EventResponse, KernelError> {
+    pub(super) fn judged_answer(&self, mut response: EventResponse, client: Option<&str>, step: Option<&BindingContext>) -> Result<EventResponse, KernelError> {
         let user = self.direct_viewer(&response.ran_as, client, self)?;
-        let viewer = crate::entity_access::Judge { user: &user, program: false, step: None };
+        let viewer = crate::entity_access::Judge { user: &user, program: false, step };
         self.strip_response(&mut response, viewer).map_err(|fault| KernelError::Internal(fault.to_string()))?;
         Ok(response)
     }
@@ -863,6 +910,10 @@ impl RuntimeKernel {
             tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client, reason = HopReason::SessionEndAsked.as_str(), "item does not reach");
             return false;
         }
+        if self.reads_by_membership() {
+            // Its rows are judged where it was published; the stream is read for whatever that gave.
+            return self.records.live_failed(client) || self.live_page_item(item, client).is_ok();
+        }
         self.records.live_failed(client)
             || match self.live_item_to(item, client) {
                 Ok(item) => item.is_some(),
@@ -887,11 +938,16 @@ pub struct LiveFrames {
     last: u64,
     sent: u64,
     frames: VecDeque<(u64, LiveBroadcastItem)>,
+    /// Frame numbers held for a judgement still waiting, as `(number, slot)`: no later frame is read past one.
+    judging: Vec<(u64, u64)>,
     /// An unsent frame was dropped to the capacity: the next frame sent is a resync.
     lagged: bool,
     /// An item whose viewer could not be read: the next read is this error.
     failed: Option<KernelError>,
 }
+
+/// Names a reserved frame across windows: a session revived under one id numbers its frames from the start again.
+static LIVE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The versioned frame span a dispatch push or a direct response carries: its session, epoch and `from`/`to`.
 pub struct FrameSpan {
@@ -1030,7 +1086,36 @@ fn or_resync<T>(written: Result<T, ValueSerializeError>, id: Option<&str>, sessi
 
 impl LiveFrames {
     pub fn new(boot: &str, capacity: usize) -> Self {
-        Self { boot: boot.to_string(), capacity, last: 0, sent: 0, frames: VecDeque::new(), lagged: false, failed: None }
+        Self { boot: boot.to_string(), capacity, last: 0, sent: 0, frames: VecDeque::new(), judging: Vec::new(), lagged: false, failed: None }
+    }
+
+    /// Hold the next frame number for the judgement `slot`.
+    pub(super) fn reserve(&mut self, slot: u64) {
+        self.last += 1;
+        self.judging.push((self.last, slot));
+    }
+
+    fn take_slot(&mut self, slot: u64) -> Option<u64> {
+        let at = self.judging.iter().position(|(_, held)| *held == slot)?;
+        Some(self.judging.remove(at).0)
+    }
+
+    /// The judged item of `slot`, at the number it was reserved.
+    pub(super) fn fill(&mut self, slot: u64, item: LiveBroadcastItem) {
+        let Some(n) = self.take_slot(slot) else { return };
+        let at = self.frames.partition_point(|frame| frame.0 < n);
+        self.frames.insert(at, (n, item));
+        self.trim();
+    }
+
+    pub(super) fn drop_slot(&mut self, slot: u64) {
+        self.take_slot(slot);
+    }
+
+    /// The session ended with judgements waiting: none fills this window any more, and a reopen resyncs.
+    pub(super) fn abandon_judging(&mut self) {
+        self.lagged |= !self.judging.is_empty();
+        self.judging.clear();
     }
 
     /// Number `item` as the client's next frame. Past the capacity the oldest frame goes; one never sent marks the
@@ -1038,6 +1123,10 @@ impl LiveFrames {
     pub fn admit(&mut self, item: LiveBroadcastItem) {
         self.last += 1;
         self.frames.push_back((self.last, item));
+        self.trim();
+    }
+
+    fn trim(&mut self) {
         while self.frames.len() > self.capacity {
             if let Some((n, _)) = self.frames.pop_front() {
                 if n > self.sent {
@@ -1095,6 +1184,9 @@ impl LiveFrames {
         }
         let at = self.frames.partition_point(|frame| frame.0 <= cursor);
         let (n, item) = self.frames.get(at).cloned()?;
+        if self.judging.iter().any(|(held, _)| *held > cursor && *held < n) {
+            return None;
+        }
         self.sent = self.sent.max(n);
         let sent = self.sent;
         while self.frames.front().is_some_and(|frame| frame.0 + SENT_KEPT <= sent) {
@@ -1109,7 +1201,7 @@ impl LiveFrames {
 
     /// Whether a frame or a failure is held that no stream has been given.
     pub fn has_unsent(&self) -> bool {
-        self.failed.is_some() || self.frames.back().is_some_and(|frame| frame.0 > self.sent)
+        self.failed.is_some() || self.lagged || self.frames.back().is_some_and(|frame| frame.0 > self.sent)
     }
 }
 
@@ -1812,11 +1904,12 @@ mod tests {
     }
 
     #[test]
-    fn an_addressed_dispatch_hands_a_peer_no_sealed_field() {
+    fn an_addressed_dispatch_of_a_program_wide_trait_answers_the_asker_alone_and_sealed() {
         let items = items_of_a_sealing_addressed_dispatch();
-        let peer = items.iter().find(|item| item.event == "NOTE_SAVED" && item.target == crate::effects::LiveTarget::Peers).expect("the peers' item");
-        let title = peer.payload.as_ref().and_then(|payload| payload.get("title")).expect("the saved row carries the field");
-        assert_eq!(title.get("sealed").and_then(Value::as_str), Some("Verified"), "{peer:?}");
+        let heard: Vec<_> = items.iter().filter(|item| item.event == "NOTE_SAVED" && item.dispatch.is_none()).collect();
+        assert_eq!(heard.iter().map(|item| (item.target, item.origin_client_id.as_deref())).collect::<Vec<_>>(), [(crate::effects::LiveTarget::Origin, Some("tab-a"))]);
+        let title = heard[0].payload.as_ref().and_then(|payload| payload.get("title")).expect("the answer carries the field");
+        assert_eq!(title.get("sealed").and_then(Value::as_str), Some("Verified"), "{heard:?}");
     }
 
     #[test]
@@ -2037,7 +2130,7 @@ mod tests {
     fn unread_answer(entity: Option<&str>) -> Result<EventResponse, KernelError> {
         let (kernel, ran_as) = unread_run();
         let data = entity.map(|entity| [(entity.to_string(), unread_rows())].into_iter().collect());
-        kernel.judged_answer(EventResponse { success: true, data, ran_as, ..Default::default() }, Some("ben"))
+        kernel.judged_answer(EventResponse { success: true, data, ran_as, ..Default::default() }, Some("ben"), None)
     }
 
     #[test]
@@ -2357,8 +2450,16 @@ mod tests {
     }
 
     #[test]
-    fn control_a_boot_page_traits_emit_still_reaches_a_listening_peer() {
-        assert_eq!(said_to_a_peer_mounting(true, "Hearer").as_deref(), Some("SAID"));
+    fn a_boot_page_traits_answer_to_one_person_reaches_no_listening_peer() {
+        assert_eq!(said_to_a_peer_mounting(true, "Hearer"), None);
+    }
+
+    #[test]
+    fn control_a_boot_page_traits_step_nobody_asked_for_reaches_a_listening_page() {
+        let kernel = talk_kernel(true);
+        let outcomes = kernel.host_turn(None).dispatch("Speaker", None, "GO", Value::Null).unwrap();
+        let said = EventResponse::from_process_results(&outcomes, "Speaker", "GO");
+        assert_eq!(sent_to_tab_b(&kernel, "Hearer", || kernel.live_items_of(&said, None)).as_deref(), Some("SAID"));
     }
 
     #[test]

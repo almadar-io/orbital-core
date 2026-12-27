@@ -394,6 +394,7 @@ impl RuntimeKernel {
                 _ => None,
             })
             .collect();
+        next.read_by_membership = next.entity_policies.values().filter_map(|policies| policies.read.as_ref()).any(|rule| crate::entity_access::names_held(rule.value()));
         next.identity_fields = Arc::new(crate::entity_access::identity_fields_expecting(
             next.entity_definitions.values().map(|def| &**def),
             expected.iter().copied(),
@@ -765,6 +766,7 @@ impl RuntimeKernel {
         child.publish_program(ProgramSnapshot {
             entity_policies: Arc::clone(&parent.entity_policies),
             identity_fields: Arc::clone(&parent.identity_fields),
+            read_by_membership: parent.read_by_membership,
             entity_definitions: Arc::clone(&parent.entity_definitions),
             fold_definitions: Arc::clone(&parent.fold_definitions),
             entity_defaults: Arc::clone(&parent.entity_defaults),

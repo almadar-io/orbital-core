@@ -576,6 +576,7 @@ impl crate::kernel::Turn<'_> {
         self.admit_entry()?;
         require_awaiting_sidecar(&payload)?;
         self.kernel().require_payload(traits.iter().map(|t| (t.as_str(), event_name)), &mut payload)?;
+        self.kernel().require_sent(delivery)?;
         let run = self.run_of_each(traits, entity_id, event_name, payload, delivery, log)?;
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }
@@ -722,6 +723,7 @@ impl crate::kernel::Turn<'_> {
         self.admit_entry()?;
         let hold = self.hold_host_run(trait_name, entity_id)?;
         self.kernel().require_payload([(trait_name, event_name)], &mut payload)?;
+        self.kernel().require_sent(delivery)?;
         // EXEC-DIST-9: every delivery into a program-wide trait steps its one instance; placement grants no authority.
         let delivered_in = self.kernel().program_wide(trait_name);
         let mut run = self.run_of_dispatch(trait_name, entity_id, event_name, payload, delivery, log);
@@ -1094,10 +1096,14 @@ impl crate::kernel::Turn<'_> {
         let names_its_listen_row = |row: &str| {
             self.kernel().program_wide(trait_name) && self.listen_row_of_request(trait_name, &event_name, &payload).as_deref() == Some(row)
         };
-        if entity_id.is_none_or(|row| row == crate::process_result::RUNTIME_SINGLETON || names_its_listen_row(row)) && delivery.is_none() {
-            if let Some(item) = self.program_request_delivery(trait_name, &event_name, &payload) {
+        if entity_id.is_none_or(|row| row == crate::process_result::RUNTIME_SINGLETON || (delivery.is_none() && names_its_listen_row(row))) {
+            let items = match delivery {
+                Some(record) => self.posted_keyed_deliveries(trait_name, &event_name, record),
+                None => self.program_request_delivery(trait_name, &event_name, &payload).map(|item| vec![item]),
+            };
+            if let Some(items) = items {
                 let mut run = self.run_of(Vec::new());
-                run.program_deliveries = VecDeque::from([item]);
+                run.program_deliveries = VecDeque::from(items);
                 return run;
             }
         }
@@ -1445,10 +1451,14 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<DispatchRun, KernelError> {
         tracing::debug!(target: "almadar:runtime:request-row", traits = ?traits, event = %event_name, entity_id = ?entity_id, delivered = delivery.is_some(), "request:dispatch-each");
         let unnamed = entity_id.is_none_or(|row| row == crate::process_result::RUNTIME_SINGLETON);
-        if let ([trait_name], true, None) = (traits, unnamed, delivery) {
-            if let Some(item) = self.program_request_delivery(trait_name, event_name, &payload) {
+        if let ([trait_name], true) = (traits, unnamed) {
+            let items = match delivery {
+                Some(record) => self.posted_keyed_deliveries(trait_name, event_name, record),
+                None => self.program_request_delivery(trait_name, event_name, &payload).map(|item| vec![item]),
+            };
+            if let Some(items) = items {
                 let mut run = self.run_of(Vec::new());
-                run.program_deliveries = VecDeque::from([item]);
+                run.program_deliveries = VecDeque::from(items);
                 return Ok(run);
             }
         }

@@ -2134,11 +2134,17 @@ fn worker_response(kernel: &RuntimeKernel) -> EventResponse {
 
 // G-CROSS-855: one kernel function makes the live items of a response for every host.
 #[test]
-fn live_items_of_a_response_are_its_program_wide_emits_for_every_other_connection() {
+fn a_program_wide_traits_emits_are_no_other_connections_when_someone_asked() {
     let kernel = server_kernel_with(program_wide_schema());
     let items = kernel.live_items_of(&worker_response(&kernel), Some("tab-a"));
+    assert!(items.is_empty(), "{items:?}");
+}
+
+#[test]
+fn control_a_program_wide_traits_emits_are_every_connections_when_nobody_asked() {
+    let kernel = server_kernel_with(program_wide_schema());
+    let items = kernel.live_items_of(&worker_response(&kernel), None);
     assert_eq!(items.iter().map(|i| i.event.as_str()).collect::<Vec<_>>(), ["PING", "NOISE"]);
-    assert!(items.iter().all(|i| i.origin_client_id.as_deref() == Some("tab-a")));
     assert!(items.iter().all(|i| i.target == crate::effects::LiveTarget::Peers));
 }
 
@@ -2149,13 +2155,13 @@ fn control_a_browser_run_traits_response_makes_no_live_items() {
 }
 
 #[test]
-fn a_completions_program_wide_emit_reaches_the_asking_tab_too() {
+fn a_completions_program_wide_emit_reaches_the_asking_tab_alone() {
     let kernel = server_kernel_with(program_wide_schema());
     let ran = HostRan { orbital: None, trait_name: "Worker", event: "GO", payload: &Value::Null, entity_id: None };
     let items = kernel.live_items_of_completion(&ran, worker_response(&kernel), Some("tab-a"));
     let targets: Vec<_> = items.iter().map(|i| (i.event.as_str(), i.target)).collect();
-    use crate::effects::LiveTarget::{Origin, Peers};
-    assert_eq!(targets, [("PING", Peers), ("NOISE", Peers), ("PING", Origin), ("NOISE", Origin)]);
+    use crate::effects::LiveTarget::Origin;
+    assert_eq!(targets, [("PING", Origin), ("NOISE", Origin)]);
     assert!(items.iter().all(|i| i.dispatch.is_none()), "a boot-only completion stepped nothing a browser runs");
 }
 

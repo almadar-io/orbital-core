@@ -400,7 +400,7 @@ type Fired = (CallSiteWire, (String, Value));
 type Landed = Result<(ServerProgress, Stream), ServerRefusal>;
 
 /// What takes a replied request's conclusion, inside the turn that made it.
-type Concluded = Box<dyn FnOnce(Core, Landed) + Send>;
+type Concluded = Box<dyn FnOnce(&Core, Landed) + Send>;
 
 /// Where a host call's own conclusion stands: still in its process's mailbox, made, or left to be taken by its ticket.
 /// `None`: in the mailbox; `Ok`: made; `Err`: left to its ticket.
@@ -623,7 +623,8 @@ impl Core {
         let event = request.event.clone();
         let payload = run.payload.clone();
         let (route, crumb) = (request.route.clone(), request.crumb.clone());
-        let (delivery, log) = (request.delivery.clone(), request.dispatch_log.clone());
+        let delivery = request.delivery.clone().map(|delivery| delivery.resolved(request.payload.as_ref()));
+        let log = request.dispatch_log.clone();
         let mounting = |route: &Option<String>| match route {
             Some(route) => DispatchName::Mount { route: route.clone() },
             None => DispatchName::Seeds,
@@ -655,7 +656,11 @@ impl Core {
             }
         };
         let Some(start) = posting else {
-            return self.settle(message, Vec::new(), run, None, caller);
+            if self.kernel.reads_by_membership() {
+                return self.landed_here(ticket, message.is_none(), |then| self.settle(message, Vec::new(), run, None, caller, then));
+            }
+            let response = self.finished(message, &Vec::new(), &run, None).1;
+            return self.told_now(&Vec::new(), response, &run, caller);
         };
         let token = self.kernel.host_token().ok_or_else(|| dispatch_error(DispatchError::Kernel(KernelError::Internal("the embedded server's kernel has no host runner to park a dispatch's host asks under".to_string()))))?;
         let dispatch = ViewerDispatch::new(request.client_id.clone(), None, start).asked_by_host(token).in_locale(request.locale.as_deref());
@@ -705,11 +710,11 @@ impl Core {
         let weak = self.weakly();
         let then: AnswerThen = Box::new(move |brought| {
             let Some(core) = weak.upgrade() else { return };
-            let landed = match brought {
-                Ok((turn, replied)) => replied.map_err(dispatch_error).and_then(|outcomes| core.settle(Some(turn), outcomes, run, tick, caller)),
-                Err(down) => Err(dispatch_error(DispatchError::Down(down))),
-            };
-            concluded(core, landed);
+            match brought {
+                Ok((turn, Ok(outcomes))) => core.settle(Some(turn), outcomes, run, tick, caller, concluded),
+                Ok((_, Err(error))) => concluded(&core, Err(dispatch_error(error))),
+                Err(down) => concluded(&core, Err(dispatch_error(DispatchError::Down(down)))),
+            }
         });
         reply.then_posted(Arc::clone(&self.kernel), session, then);
     }
@@ -717,9 +722,15 @@ impl Core {
     /// A host call's own replied request: answered here when its conclusion's turn ran at once, else `Queued` behind
     /// what holds its process.
     fn conclude_now(&self, ticket: Option<u64>, posted: Posted) -> Landed {
+        self.landed_here(ticket, true, |then| self.post_conclusion(posted, then))
+    }
+
+    /// What `conclude` lands: at once when it does before this returns, else `Queued` under a ticket. `drains`: a host's
+    /// own call, outside any message, which runs what is ready first.
+    fn landed_here(&self, ticket: Option<u64>, drains: bool, conclude: impl FnOnce(Concluded)) -> Landed {
         let state: Arc<Mutex<Direct>> = Arc::new(Mutex::new(None));
         let into = Arc::clone(&state);
-        self.post_conclusion(posted, Box::new(move |core, landed| {
+        conclude(Box::new(move |core, landed| {
             let mut at = into.lock();
             let queued = match *at {
                 Some(Err(ticket)) => Some(ticket),
@@ -733,7 +744,9 @@ impl Core {
                 None => *at = Some(Ok(landed)),
             }
         }));
-        self.kernel.settle_host_work();
+        if drains {
+            self.kernel.settle_host_work();
+        }
         let mut at = state.lock();
         if let Some(Ok(landed)) = at.take() {
             return landed;
@@ -785,6 +798,14 @@ impl Core {
             let ticket = core.next_id();
             let scope = CallScope { asker: AskerWire { client_id: run.session.clone(), locale: run.locale }, session: run.session, op: run.op };
             core.answer_ready(ticket, core.park_owed(asked, asked, Owed::Unposted(scope)));
+            core.tell_ready();
+        }));
+        let core = self.weakly();
+        self.kernel.on_judgement_parked(Arc::new(move |continuation, requests| {
+            let Some(core) = core.upgrade() else { return };
+            let (ticket, flight) = (core.next_id(), core.next_id());
+            core.resolves.lock().insert(flight, continuation);
+            core.answer_ready(ticket, Ok((ServerProgress::Await { flight, requests }, Stream::new())));
             core.tell_ready();
         }));
     }
@@ -957,6 +978,15 @@ impl Core {
 
     fn resume_now(&self, flight: u64, replies: Vec<IoReply>) -> Landed {
         refuse_in_turn().map_err(|refused| dispatch_error(DispatchError::Kernel(refused)))?;
+        let judging = {
+            let mut resolves = self.resolves.lock();
+            if resolves.get(&flight).is_some_and(ResolveContinuation::judges) { resolves.remove(&flight) } else { None }
+        };
+        if let Some(continuation) = judging {
+            // What it lands, or asks next, comes through `next()`.
+            self.kernel.host_turn(None).resume_judgement(continuation, replies);
+            return Ok((ServerProgress::Done(EventResponse::success("")), Stream::new()));
+        }
         let Flight { mut park, waits, owed, .. } = self
             .flights
             .lock()
@@ -1001,33 +1031,67 @@ impl Core {
         }
     }
 
-    fn settle(&self, message: Option<&crate::kernel::Turn<'_>>, outcomes: DispatchOutcomes, run: Box<RequestRun>, tick: Option<TickAsked>, caller: RequestCaller) -> Landed {
+    /// The turn a finished run answers in, and its whole answer.
+    fn finished<'t>(&'t self, message: Option<&crate::kernel::Turn<'_>>, outcomes: &DispatchOutcomes, run: &RequestRun, tick: Option<&TickAsked>) -> (crate::kernel::Turn<'t>, EventResponse) {
         let host = self.kernel.host_turn(run.runs_in());
         let turn = match message {
             Some(message) => message.carrying(host),
             None => host,
         };
-        let response = match &tick {
-            Some(TickAsked { trait_name }) => self.finish_tick(&turn, &run, trait_name, &outcomes),
-            None => turn.finish_request(&run, &outcomes),
+        let response = match tick {
+            Some(TickAsked { trait_name }) => self.finish_tick(&turn, run, trait_name, outcomes),
+            None => turn.finish_request(run, outcomes),
         };
+        (turn, response)
+    }
+
+    /// The answer of a run whose rows are judged where they are.
+    fn told_now(&self, outcomes: &DispatchOutcomes, response: EventResponse, run: &RequestRun, caller: RequestCaller) -> Landed {
         let client = run.request.client_id.as_deref();
-        let stream = self.kernel.request_stream_items(&outcomes, &response, client, caller.wire);
+        let stream = self.kernel.request_stream_items(outcomes, &response, client, caller.wire);
         Ok((self.done(response, client, caller)?, stream))
+    }
+
+    fn settle(&self, message: Option<&crate::kernel::Turn<'_>>, outcomes: DispatchOutcomes, run: Box<RequestRun>, tick: Option<TickAsked>, caller: RequestCaller, then: Concluded) {
+        let (turn, response) = self.finished(message, &outcomes, &run, tick.as_ref());
+        if !self.kernel.reads_by_membership() {
+            return then(self, self.told_now(&outcomes, response, &run, caller));
+        }
+        let (client, weak) = (run.request.client_id.clone(), self.weakly());
+        turn.judge_then(
+            move |kernel, step| {
+                let client = client.as_deref();
+                let view = kernel.answer_in(response.clone(), client, caller, Some(step))?;
+                let stream = kernel.request_stream_items_in(&outcomes, &response, client, caller.wire, Some(step));
+                Ok((Self::told(kernel, response.clone(), view, caller), stream))
+            },
+            move |judged| {
+                // The request holds its session until its answer is out.
+                let _run = run;
+                let Some(core) = weak.upgrade() else { return };
+                then(&core, judged.map_err(|refused| dispatch_error(DispatchError::Kernel(refused))));
+                core.tell_ready();
+            },
+        );
     }
 
     /// A request's finished answer, whole (the host makes live items from it). It carries what its caller is told
     /// beside it ([`RuntimeKernel::answer_for`]), made here while the run's identity is still on the response
     /// (EXEC-FIELD-3).
-    fn done(&self, mut response: EventResponse, client: Option<&str>, caller: RequestCaller) -> Result<ServerProgress, ServerRefusal> {
+    fn done(&self, response: EventResponse, client: Option<&str>, caller: RequestCaller) -> Result<ServerProgress, ServerRefusal> {
         let view = self.kernel.answer_for(response.clone(), client, caller).map_err(|refused| dispatch_error(DispatchError::Kernel(refused)))?;
+        Ok(Self::told(&self.kernel, response, view, caller))
+    }
+
+    /// `response` with what its caller is told, `view`, beside it.
+    fn told(kernel: &RuntimeKernel, mut response: EventResponse, view: EventResponse, caller: RequestCaller) -> ServerProgress {
         response.client_view = Some(Box::new(view));
         if !caller.wire {
             // The host may hand this answer back as JSON to make its live items (`liveItems`, `liveItemsCompletion`):
             // the name says a viewer's session made the step, for a request that names no client too.
-            response.ran_as_ref = self.kernel.run_ref(&response.ran_as).map(Into::into);
+            response.ran_as_ref = kernel.run_ref(&response.ran_as).map(Into::into);
         }
-        Ok(ServerProgress::Done(response))
+        ServerProgress::Done(response)
     }
 
     fn next_id(&self) -> u64 {
@@ -4679,7 +4743,7 @@ mod program_context_tests {
                 next_id: 0,
                 store: None,
                 seeds: None,
-                service_read: None,
+                instead: None,
             };
             server.resolves.lock().insert(7, continuation);
             let (into, seen) = std::sync::mpsc::channel();
@@ -4954,7 +5018,11 @@ mod published_live_tests {
         let server = desk(json!(["program/dispatch", "Desk.Target.HIT", {}, { "emit": { "success": "DONE", "failure": "REFUSED" } }]));
         go(&server);
         assert_eq!(server.next_wake_in_ms(0), Some(0), "the host is told to take them now");
-        assert_eq!(events(&server.wake(0).relayed), ["NOTE_SAVED"]);
+        let relayed = server.wake(0).relayed;
+        for connection in ["tab", "another"] {
+            assert_eq!(relayed.iter().filter(|item| item.addressed_to(Some(connection))).count(), 1, "{connection}: {relayed:?}");
+        }
+        assert_eq!(relayed.iter().filter(|item| item.target == crate::effects::LiveTarget::Peers).count(), 1);
         assert!(server.wake(0).relayed.is_empty(), "taken once");
     }
 

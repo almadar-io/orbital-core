@@ -1091,11 +1091,16 @@ impl RuntimeKernel {
     /// the run's viewer may read, through the answer's own browser view ([`Self::client_view_for`]) when `wire`.
     /// `response` is the run's unprojected answer; an item that cannot be judged is the fault.
     pub fn request_stream_items(&self, outcomes: &[(String, ProcessEventResult)], response: &EventResponse, client: Option<&str>, wire: bool) -> Vec<StreamItem> {
+        self.request_stream_items_in(outcomes, response, client, wire, None)
+    }
+
+    /// [`Self::request_stream_items`], its membership reads asked by `step` when it has one.
+    pub(crate) fn request_stream_items_in(&self, outcomes: &[(String, ProcessEventResult)], response: &EventResponse, client: Option<&str>, wire: bool, step: Option<&BindingContext>) -> Vec<StreamItem> {
         self.stream_items_through(outcomes, &response.ran_as, |one| {
             if wire {
-                return self.client_view_for(one, client);
+                return self.client_view_in(one, client, step);
             }
-            self.judged_answer(one, client)
+            self.judged_answer(one, client, step)
         })
     }
 

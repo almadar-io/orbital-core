@@ -7,8 +7,77 @@ use std::prelude::v1::*;
 use super::*;
 use crate::resumable::{
     accept_into, accept_replies, number_requests, DispatchError, DispatchOutcomes, Exchange, IoAnswer, IoReply, IoRequest, Progress,
-    ResolveContinuation, ResolveProgress, ServiceRead, StoreLeg,
+    Judgement, ReadInstead, ResolveContinuation, ResolveProgress, ServiceRead, StoreLeg,
 };
+
+/// A judgement made by `pass` and told to `done`.
+struct Judging<T, P, D: FnOnce(Result<T, KernelError>)> {
+    pass: P,
+    made: Option<T>,
+    done: Option<D>,
+}
+
+impl<T, P, D> Judgement for Judging<T, P, D>
+where
+    T: Send,
+    P: FnMut(&RuntimeKernel, &BindingContext) -> Result<T, KernelError> + Send,
+    D: FnOnce(Result<T, KernelError>) + Send,
+{
+    fn pass(&mut self, kernel: &RuntimeKernel, step: &BindingContext) -> Result<(), KernelError> {
+        self.made = Some((self.pass)(kernel, step)?);
+        Ok(())
+    }
+
+    fn end(&mut self, judged: Result<(), KernelError>) {
+        if let Some(done) = self.done.take() {
+            done(judged.and_then(|()| self.made.take().ok_or_else(unjudged)));
+        }
+    }
+}
+
+impl<T, P, D: FnOnce(Result<T, KernelError>)> Drop for Judging<T, P, D> {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            done(Err(unjudged()));
+        }
+    }
+}
+
+static JUDGEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unjudged() -> KernelError {
+    KernelError::Internal("@Read failed: the rows could not be judged: a membership read ended with no answer".to_string())
+}
+
+impl RuntimeKernel {
+    /// Goes on with a judgement: its host asks go to the host, its store call's reply posts the rest of it. One that
+    /// can do neither is dropped, which ends it refused.
+    pub(crate) fn judgement_went(&self, progress: Result<ResolveProgress, DispatchError>) {
+        let refused = |why: &str| tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, why, "rows leaving the kernel could not be judged; they are not sent");
+        let (continuation, requests) = match progress {
+            Ok(ResolveProgress::Done(_)) => return,
+            Ok(ResolveProgress::Await { continuation, requests }) => (continuation, requests),
+            Err(error) => return refused(&error.to_string()),
+        };
+        if !requests.is_empty() {
+            return match self.judging_sink() {
+                Some(told) => told(continuation, requests),
+                None => refused("no host takes a judgement's asks"),
+            };
+        }
+        let own = self.self_ref.read().clone();
+        let (Some(call), Some(own)) = (continuation.awaited_call(), own) else {
+            return refused("it waits on nothing the kernel can wake it for");
+        };
+        call.when_ready(Box::new(move || {
+            let Some(kernel) = own.upgrade() else { return };
+            // A process of its own: it only reads, so no work of the program or of a session holds it up (EXEC-CONC-2).
+            let judging = JUDGEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let process = super::process::ProcessId::StoreCall(format!("judging:{judging}").into());
+            kernel.post_process_run(process, Box::new(move |turn| turn.resume_judgement(continuation, Vec::new())));
+        }));
+    }
+}
 
 impl crate::kernel::Turn<'_> {
     /// [`Self::resolve_rows`] with the reads it makes asked for the step `io` views: the store's handler asks through `io`.
@@ -49,7 +118,7 @@ impl crate::kernel::Turn<'_> {
             next_id: 0,
             store: None,
             seeds: None,
-            service_read: None,
+            instead: None,
         })
     }
 
@@ -68,8 +137,47 @@ impl crate::kernel::Turn<'_> {
             next_id: 0,
             store: None,
             seeds: None,
-            service_read: Some(Box::new(ServiceRead { entity: entity.to_string(), viewer: viewer.cloned() })),
+            instead: Some(Box::new(ReadInstead::Service(ServiceRead { entity: entity.to_string(), viewer: viewer.cloned() }))),
         })
+    }
+
+    /// Judges rows about to leave the kernel with `pass` and tells `done`, at once when every membership read is answered
+    /// in place, else when the store has answered. `pass` is run again after each answer, so it only reads.
+    pub(crate) fn judge_then<T: Send + 'static>(
+        &self,
+        pass: impl FnMut(&RuntimeKernel, &BindingContext) -> Result<T, KernelError> + Send + 'static,
+        done: impl FnOnce(Result<T, KernelError>) + Send + 'static,
+    ) {
+        // A kernel that holds the rows itself answers the read here, as it does a step's.
+        let _now = self.kernel().answer_kernel_now_in(self.scratch());
+        let progress = self.drive_resolve(ResolveContinuation {
+            reference: RowSetRef { entity_type: String::new(), ids: Vec::new(), total: 0, query: RowQuery::default() },
+            session: None,
+            journal: Vec::new(),
+            pending: Vec::new(),
+            next_id: 0,
+            store: None,
+            seeds: Some(Default::default()),
+            instead: Some(Box::new(ReadInstead::Judge(Box::new(Judging { pass, made: None, done: Some(done) })))),
+        });
+        self.kernel().judgement_went(progress);
+    }
+
+    /// Goes on with a parked judgement ([`Self::judge_then`]), given an answer to each of its requests.
+    pub(crate) fn resume_judgement(&self, continuation: ResolveContinuation, replies: Vec<IoReply>) {
+        let _now = self.kernel().answer_kernel_now_in(self.scratch());
+        let progress = self.resume_resolve_rows(continuation, replies);
+        self.kernel().judgement_went(progress);
+    }
+
+    /// One pass of a judgement, its membership reads asked through `io`.
+    fn judge_in(&self, judgement: &mut dyn Judgement, io: &crate::resumable::IoPort) -> Result<RowPage, String> {
+        use orbital_core_eval::evaluator::context::{StepLedgerRef, StepRole};
+        let mut ctx = BindingContext::new();
+        self.meter(&mut ctx);
+        let ledger = io.step_handle().cloned().map(|step| Arc::new(step) as Arc<dyn StepLedgerRef>);
+        ctx.set_step_role(StepRole { ledger, ..Default::default() });
+        judgement.pass(self.kernel(), &ctx).map(|()| RowPage { total: 0, rows: Vec::new() }).map_err(|error| error.to_string())
     }
 
     /// Go on with a resolve that returned [`ResolveProgress::Await`], given an answer to each of its requests.
@@ -173,15 +281,20 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let journal = std::mem::take(&mut c.journal);
-        let (result, end) = self.kernel().io.run_step(journal, |io| match &c.service_read {
-            Some(read) => self.read_service_rows_in(read, io),
+        let mut instead = c.instead.take();
+        let (result, end) = self.kernel().io.run_step(journal, |io| match instead.as_deref_mut() {
+            Some(ReadInstead::Judge(judgement)) => self.judge_in(&mut **judgement, io),
+            Some(ReadInstead::Service(read)) => self.read_service_rows_in(read, io),
             None => self.resolve_rows_in(&c.reference, io),
         });
+        c.instead = instead;
+        // A judgement reports each stream item's own fault inside its result, an unanswered read among them.
+        let committed = result.is_ok() && !c.judges();
         if let Some(diverged) = end.diverged {
             return Err(DispatchError::Resume(diverged));
         }
         if let Some(ask) = end.store_asks.into_iter().next() {
-            if result.is_ok() {
+            if committed {
                 return Err(DispatchError::Kernel(KernelError::Internal(
                     "a resolve committed while it awaited its store driver".to_string(),
                 )));
@@ -201,7 +314,7 @@ impl crate::kernel::Turn<'_> {
             return self.drive_resolve(c);
         }
         if !end.pending.is_empty() {
-            if result.is_ok() {
+            if committed {
                 return Err(DispatchError::Kernel(KernelError::Internal(
                     "a resolve committed while it awaited host I/O".to_string(),
                 )));
@@ -213,6 +326,10 @@ impl crate::kernel::Turn<'_> {
                 continuation: c,
                 requests,
             });
+        }
+        if let Some(ReadInstead::Judge(judgement)) = c.instead.as_deref_mut() {
+            judgement.end(result.map(drop).map_err(KernelError::Internal));
+            return Ok(ResolveProgress::Done(RowPage { total: 0, rows: Vec::new() }));
         }
         result
             .map(ResolveProgress::Done)

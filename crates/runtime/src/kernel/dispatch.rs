@@ -279,6 +279,22 @@ impl RuntimeKernel {
         }
     }
 
+    /// The entry check of a posted delivery (EXEC-DIST-17): what it says its emitter sent satisfies that emitter's own
+    /// declaration of the event, since the listens applied to it read it.
+    pub(crate) fn require_sent(&self, delivery: Option<&DeliveryRecord>) -> Result<(), KernelError> {
+        let Some((record, emitter)) = delivery.and_then(|record| Some((record, record.source.r#trait.as_deref()?))) else { return Ok(()) };
+        self.ensure_trait_loaded(emitter)?;
+        let definition = self.program().trait_definitions.get(emitter).cloned();
+        let declared = definition.as_ref().and_then(|definition| definition.emits.as_deref()).into_iter().flatten().find(|emit| emit.event == record.event);
+        let Some(schema) = declared.and_then(|emit| emit.payload_schema.as_deref()) else { return Ok(()) };
+        let failures = self.payload_failures(emitter, &record.event, schema, record.payload.as_ref().unwrap_or(&Value::Null));
+        if failures.is_empty() {
+            return Ok(());
+        }
+        self.refusals.note(super::refusals::RefusalKind::EntryPayload);
+        Err(KernelError::PayloadInvalid(crate::payload_validation::format_payload_failures(&failures)))
+    }
+
     /// The payload `payloadSchema` `trait_name` declares for `event`, when it declares one.
     pub fn event_payload_schema(
         &self,
