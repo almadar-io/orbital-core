@@ -4936,7 +4936,7 @@ mod gpu_effects {
         port.run(0);
         std::iter::from_fn(|| port.take()).for_each(drop);
         let ask = embedded.take_gpu_ask().expect("held");
-        let opened = embedded.gpu_completion(&ask, Ok(device_answer())).expect("the success route");
+        let opened = one(embedded.gpu_completions(&ask, Ok(device_answer())));
         let held = || ClientIn::DispatchHeld {
             trait_name: opened.trait_name.clone(),
             entity_id: opened.entity_id.clone(),
@@ -4980,19 +4980,120 @@ mod gpu_effects {
         assert_eq!(ask.op, OsOp::GpuDeviceOpen);
         assert!(client.take_gpu_ask().is_none(), "a held ask is taken once");
 
-        let opened = client.gpu_completion(&ask, Ok(device_answer())).expect("the success route");
+        let opened = one(client.gpu_completions(&ask, Ok(device_answer())));
         assert_eq!((opened.event.as_str(), opened.trait_name.as_str()), ("GOT", "Host"));
         client.dispatch_held("Host", opened.entity_id.as_deref(), &opened.event, opened.held_payload).unwrap();
         let create = client.take_gpu_ask().expect("an op the native host answers inline is held as well");
         assert_eq!(create.op, OsOp::GpuBufferCreate);
         assert_eq!(create.args[0], Value::Int(1), "the host is asked with the device's plain id");
 
-        let made = client.gpu_completion(&create, Ok(record(vec![("buffer", Value::Int(2))]))).expect("the success route");
+        let made = one(client.gpu_completions(&create, Ok(record(vec![("buffer", Value::Int(2))]))));
         let echoed = client.dispatch_held("Host", made.entity_id.as_deref(), &made.event, made.held_payload).unwrap();
         let echo = wire_emit(&echoed, "ECHO").expect("ECHO");
         assert_eq!((echo["payload"]["buffer"]["id"].clone(), echo["payload"]["buffer"]["size"].clone()), (json!(2), json!(16)), "the completion minted the buffer: {echo}");
         let again = client.dispatch_held("Host", made.entity_id.as_deref(), &made.event, made.held_payload);
         assert!(again.unwrap_err().contains("no completion payload is held"), "a held payload is taken once");
+    }
+
+    fn one(mut completions: Vec<orbital_core_runtime::embed::HeldGpuCompletion>) -> orbital_core_runtime::embed::HeldGpuCompletion {
+        assert_eq!(completions.len(), 1, "one completion goes out: {completions:?}");
+        completions.remove(0)
+    }
+
+    /// A client that opened its device and made one buffer with `usage`; events: JOB writes the buffer, LOOK reads it.
+    fn client_with_a_buffer(usage: &str) -> orbital_core_runtime::embed::EmbeddedKernel {
+        let schema: OrbitalSchema = from_json_value(&json!({
+            "name": "App",
+            "osGrants": grants(1 << 20, &["open", "compute", "readback"]),
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [
+                    { "name": "id", "type": "string" }, { "name": "device", "type": "union", "nullable": true, "values": ["GpuDevice"], "projectedFrom": { "type": "GpuDevice" } }, { "name": "buffer", "type": "union", "nullable": true, "values": ["GpuBuffer"], "projectedFrom": { "type": "GpuBuffer" } }
+                ] },
+                "traits": [{ "name": "Host", "linkedEntity": "Job", "dispatch": "client",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "OPEN", "effects": [
+                            ["gpu/device-open", {}, { "key": "h", "emit": { "success": "GOT", "failure": "BAD" } }]
+                        ] },
+                        { "from": "idle", "to": "idle", "event": "GOT", "effects": [
+                            ["set", "@entity.device", "@payload.value.device"],
+                            ["gpu/buffer-create", "@payload.value.device", { "size": 16, "usage": [usage, "copy-dst"] }, { "key": "b", "emit": { "success": "MADE", "failure": "BAD" } }]
+                        ] },
+                        { "from": "idle", "to": "idle", "event": "MADE", "effects": [["set", "@entity.buffer", "@payload.value.buffer"]] },
+                        { "from": "idle", "to": "idle", "event": "JOB", "effects": [
+                            ["gpu/submit", "@entity.device", [{ "write": { "buffer": "@entity.buffer", "data": ["bytes/from-string", "@payload.word"] } }], { "key": "j", "emit": { "success": "DONE", "failure": "BAD" } }]
+                        ] },
+                        { "from": "idle", "to": "idle", "event": "LOOK", "effects": [
+                            ["gpu/submit", "@entity.device", [{ "read": { "buffer": "@entity.buffer" } }], { "key": "l", "emit": { "success": "SEEN", "failure": "BAD" } }]
+                        ] },
+                        { "from": "idle", "to": "idle", "event": "DROP", "effects": [
+                            ["gpu/device-close", "@entity.device", { "key": "c", "emit": { "success": "SHUT", "failure": "BAD" } }]
+                        ] },
+                        { "from": "idle", "to": "idle", "event": "DONE" }, { "from": "idle", "to": "idle", "event": "SEEN" },
+                        { "from": "idle", "to": "idle", "event": "SHUT" }, { "from": "idle", "to": "idle", "event": "BAD" }
+                    ] } }]
+            }]
+        }))
+        .unwrap();
+        let client = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap();
+        client.hold_gpu();
+        client.dispatch("Host", None, "OPEN", j(json!({}))).unwrap();
+        for answer in [device_answer(), record(vec![("buffer", Value::Int(2))])] {
+            let ask = client.take_gpu_ask().expect("held");
+            let made = one(client.gpu_completions(&ask, Ok(answer)));
+            client.dispatch_held("Host", made.entity_id.as_deref(), &made.event, made.held_payload).unwrap();
+        }
+        client
+    }
+
+    fn ask_for(client: &orbital_core_runtime::embed::EmbeddedKernel, event: &str) {
+        client.dispatch("Host", None, event, j(json!({ "word": "abcd" }))).unwrap();
+    }
+
+    fn no_reads() -> Result<Value, OsError> {
+        Ok(record(vec![("reads", Value::array(Vec::new()))]))
+    }
+
+    /// EXEC-GPU-1: a browser host used to finish each job before it began the next, so no two were ever on the queue.
+    #[test]
+    fn a_clients_jobs_overlap_and_their_answers_go_out_in_ask_order() {
+        let client = client_with_a_buffer("copy-src");
+        ask_for(&client, "JOB");
+        ask_for(&client, "LOOK");
+        ask_for(&client, "JOB");
+        let first = client.take_gpu_ask().expect("the first job");
+        let second = client.take_gpu_ask().expect("the second starts while the first is under way");
+        let third = client.take_gpu_ask().expect("and the third");
+        assert_eq!([&first, &second, &third].map(|ask| ask.key.as_deref().and_then(|key| key.rsplit(':').next())), [Some("j"), Some("l"), Some("j")], "they start in ask order");
+        assert!(client.gpu_completions(&second, Ok(record(vec![("reads", Value::array(vec![Value::bytes(vec![0; 16])]))]))).is_empty(), "the second's answer waits for the first's");
+        let out = client.gpu_completions(&first, no_reads());
+        assert_eq!(out.iter().map(|c| c.event.as_str()).collect::<Vec<_>>(), ["DONE", "SEEN"], "both go out, in ask order");
+        assert_eq!(one(client.gpu_completions(&third, Err(OsError::new(OsErrorKind::Io, "lost")))).event, "BAD", "control: a failure takes its own turn");
+    }
+
+    #[test]
+    fn a_client_ask_that_is_no_job_runs_alone() {
+        let client = client_with_a_buffer("copy-src");
+        ask_for(&client, "JOB");
+        ask_for(&client, "DROP");
+        ask_for(&client, "JOB");
+        let job = client.take_gpu_ask().expect("the job");
+        assert!(client.take_gpu_ask().is_none(), "the device is not closed under a running job");
+        one(client.gpu_completions(&job, no_reads()));
+        let close = client.take_gpu_ask().expect("control: it starts once the job is answered");
+        assert_eq!(close.op, OsOp::GpuDeviceClose);
+        assert!(client.take_gpu_ask().is_none(), "and nothing starts beside it");
+    }
+
+    #[test]
+    fn a_client_job_that_reads_a_map_read_buffer_runs_alone() {
+        let client = client_with_a_buffer("map-read");
+        ask_for(&client, "LOOK");
+        ask_for(&client, "JOB");
+        let look = client.take_gpu_ask().expect("the read");
+        assert!(client.take_gpu_ask().is_none(), "the device refuses work on a buffer while it is mapped");
+        one(client.gpu_completions(&look, Ok(record(vec![("reads", Value::array(vec![Value::bytes(vec![0; 16])]))]))));
+        assert!(client.take_gpu_ask().is_some(), "control: the next job starts after it");
     }
 
     #[test]
@@ -5004,7 +5105,7 @@ mod gpu_effects {
 
         client.dispatch("Host", None, "OPEN", j(json!({ "desc": {} }))).unwrap();
         let ask = client.take_gpu_ask().expect("held");
-        let failed = client.gpu_completion(&ask, Err(OsError::new(OsErrorKind::Io, "no adapter"))).expect("the failure route");
+        let failed = one(client.gpu_completions(&ask, Err(OsError::new(OsErrorKind::Io, "no adapter"))));
         assert_eq!(failed.event, "BAD");
         assert!(client.drop_held_payload(failed.held_payload));
         assert!(!client.drop_held_payload(failed.held_payload), "a dropped payload is gone");

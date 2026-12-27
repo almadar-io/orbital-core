@@ -73,6 +73,18 @@ pub struct TraceEffect {
 }
 
 impl TraceTransition {
+    /// Takes the costs out, the transition's and its effects', leaving what a stream that did not ask for cost sees.
+    fn take_costs(&mut self) -> (Option<orbital_core_base::cost::StepCost>, Vec<Option<orbital_core_base::cost::StepCost>>) {
+        (self.cost.take(), self.effects.iter_mut().map(|effect| effect.cost.take()).collect())
+    }
+
+    fn put_costs(&mut self, (own, effects): (Option<orbital_core_base::cost::StepCost>, Vec<Option<orbital_core_base::cost::StepCost>>)) {
+        self.cost = own;
+        for (effect, cost) in self.effects.iter_mut().zip(effects) {
+            effect.cost = cost;
+        }
+    }
+
     /// The transition as a stream that did not ask for cost sees it (EXEC-COST-1).
     pub fn without_cost(&self) -> Self {
         let mut plain = self.clone();
@@ -276,16 +288,76 @@ pub struct TraceFeed {
     cost: core::sync::atomic::AtomicBool,
     steps: core::sync::atomic::AtomicBool,
     seq: core::sync::atomic::AtomicU64,
-    items: orbital_core_base::sync::Mutex<Vec<TraceItemViews>>,
+    items: orbital_core_base::sync::Mutex<Vec<(u64, DispatchTraceRecord)>>,
     switch: orbital_core_base::sync::Mutex<Option<std::sync::Arc<TraceSwitch>>>,
 }
 
 /// One recorded dispatch as a stream without cost sees it, and, when it was measured, as a cost stream sees it.
+#[derive(serde::Deserialize)]
 pub struct TraceItemViews {
     pub plain: serde_json::Value,
+    #[serde(default)]
     pub costed: Option<serde_json::Value>,
     /// The dispatch's seeds as replay requests, when the feed asked for steps (EXEC-DIST-14).
+    #[serde(default)]
     pub steps: Option<serde_json::Value>,
+}
+
+/// A trace item as it is written: the record's own transitions, never a copy of them.
+#[derive(serde::Serialize)]
+struct ItemText<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    dispatch: DispatchText<'a>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DispatchText<'a> {
+    seq: u64,
+    dispatch_id: u64,
+    seed: &'a str,
+    seed_entity_id: &'a str,
+    seed_traits: &'a [String],
+    outcomes: &'a [TraceTransition],
+    error: &'a Option<String>,
+}
+
+fn write_views(seq: u64, record: &mut DispatchTraceRecord, out: &mut String) -> Result<(), serde_json::Error> {
+    let (seed, seed_entity_id, seed_traits) = record.seed_summary();
+    let item = |outcomes: &[TraceTransition]| {
+        serde_json::to_string(&ItemText {
+            kind: "trace",
+            dispatch: DispatchText {
+                seq,
+                dispatch_id: record.dispatch_id,
+                seed: &seed,
+                seed_entity_id: &seed_entity_id,
+                seed_traits: &seed_traits,
+                outcomes,
+                error: &record.error,
+            },
+        })
+    };
+    let mut outcomes = core::mem::take(&mut record.outcomes);
+    let measured = outcomes.iter().any(|o| o.cost.is_some()).then(|| item(&outcomes)).transpose()?;
+    let costs: Vec<_> = outcomes.iter_mut().map(TraceTransition::take_costs).collect();
+    out.push_str("{\"plain\":");
+    out.push_str(&item(&outcomes)?);
+    for (outcome, costs) in outcomes.iter_mut().zip(costs) {
+        outcome.put_costs(costs);
+    }
+    record.outcomes = outcomes;
+    if let Some(measured) = measured {
+        out.push_str(",\"costed\":");
+        out.push_str(&measured);
+    }
+    if let Some(steps) = &record.steps {
+        out.push_str(",\"steps\":");
+        out.push_str(&serde_json::to_string(steps)?);
+    }
+    out.push('}');
+    Ok(())
 }
 
 impl TraceFeed {
@@ -301,7 +373,7 @@ impl TraceFeed {
             enabled: Box::new(move || enabled.on.load(core::sync::atomic::Ordering::SeqCst)),
             cost: Box::new(move || costed.cost.load(core::sync::atomic::Ordering::SeqCst)),
             steps: Box::new(move || stepped.steps.load(core::sync::atomic::Ordering::SeqCst)),
-            completed: Box::new(move |record| completed.record(&record)),
+            completed: Box::new(move |record| completed.record(record)),
         }
     }
 
@@ -340,29 +412,26 @@ impl TraceFeed {
 
     /// The items recorded since the last take, each in both views (EXEC-COST-1).
     pub fn take_views(&self) -> Vec<TraceItemViews> {
-        core::mem::take(&mut *self.items.lock())
+        serde_json::from_str(&self.take_views_text().expect("trace items serialize")).expect("a trace item reads back")
     }
 
-    fn record(&self, record: &DispatchTraceRecord) {
-        let (seed, seed_entity_id, seed_traits) = record.seed_summary();
+    /// [`Self::take_views`] as the JSON array a host reads, written from the records themselves.
+    pub fn take_views_text(&self) -> Result<String, serde_json::Error> {
+        let items = core::mem::take(&mut *self.items.lock());
+        let mut out = String::from("[");
+        for (at, (seq, mut record)) in items.into_iter().enumerate() {
+            if at > 0 {
+                out.push(',');
+            }
+            write_views(seq, &mut record, &mut out)?;
+        }
+        out.push(']');
+        Ok(out)
+    }
+
+    fn record(&self, record: DispatchTraceRecord) {
         let seq = self.seq.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
-        let item = |outcomes: &[TraceTransition]| {
-            serde_json::json!({
-                "type": "trace",
-                "dispatch": {
-                    "seq": seq,
-                    "dispatchId": record.dispatch_id,
-                    "seed": seed,
-                    "seedEntityId": seed_entity_id,
-                    "seedTraits": seed_traits,
-                    "outcomes": outcomes,
-                    "error": record.error,
-                }
-            })
-        };
-        let plain: Vec<TraceTransition> = record.outcomes.iter().map(TraceTransition::without_cost).collect();
-        let costed = record.outcomes.iter().any(|o| o.cost.is_some()).then(|| item(&record.outcomes));
-        self.items.lock().push(TraceItemViews { plain: item(&plain), costed, steps: record.steps_value() });
+        self.items.lock().push((seq, record));
     }
 }
 

@@ -1114,6 +1114,7 @@ impl Core {
 /// A `gpu/` ask the server holds for the host's installed answerer, as the kernel asked it.
 #[derive(Debug, Clone)]
 pub struct HeldGpuAsk {
+    pub ticket: u64,
     pub op: OsOp,
     pub args: Vec<Value>,
     pub key: Option<String>,
@@ -2469,7 +2470,7 @@ impl EmbeddedServer {
             );
             if let super::wire::IoRequestWire::Os { op, args, key, site, orbital, .. } = held {
                 pending.request = super::wire::IoRequestWire::Gpu { ticket, op, key: key.clone() };
-                self.held.lock().asks.insert(ticket, HeldGpuAsk { op, args, key, site, orbital });
+                self.held.lock().asks.insert(ticket, HeldGpuAsk { ticket, op, args, key, site, orbital });
             }
         }
         wire

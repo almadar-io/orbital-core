@@ -8,6 +8,7 @@
 //! only dot. `relative` needs both paths absolute on one root or both relative to one shared base.
 //! A path that starts with a drive (`C:/` or `C:\`) is absolute on that drive: the drive is its root, rendered
 //! `C:/` with the letter uppercased, and `\` separates its components too. Every other path keeps `\` literal.
+//! `/` is the root above every drive, as a grant spells one (`/C:/x`): the route from `/` to `C:/x` is `C:/x`.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -126,6 +127,9 @@ pub fn relative(from: &str, to: &str) -> Result<String, String> {
     let (to, to_root) = rooted(to);
     if (from_root > 0) != (to_root > 0) {
         return Err("both paths must be absolute or both relative".to_string());
+    }
+    if from_root == 1 && to_root == 3 && components_of(&from, from_root).is_empty() {
+        return Ok(normalize(&to));
     }
     if from[..from_root] != to[..to_root] {
         return Err("the paths are on different roots".to_string());
@@ -382,6 +386,20 @@ mod tests {
             join(&[r"C:\a\2".into(), r"ui\x.orb".into()]),
             "C:/a/2/ui/x.orb"
         );
+    }
+
+    #[test]
+    fn the_route_from_the_root_to_a_drive_names_the_drive() {
+        assert_eq!(relative("/", r"C:\Users\h\counter.lolo"), Ok("C:/Users/h/counter.lolo".to_string()));
+        assert_eq!(relative("/", "c:/"), Ok("C:/".to_string()));
+        assert_eq!(relative("/", "/Users/h"), Ok("Users/h".to_string()));
+    }
+
+    #[test]
+    fn control_a_directory_and_another_drive_share_no_route() {
+        assert!(relative("/data", "C:/data/x").is_err());
+        assert!(relative("D:/data", "C:/data/x").is_err());
+        assert!(relative("C:/data", "/data/x").is_err());
     }
 
     #[test]

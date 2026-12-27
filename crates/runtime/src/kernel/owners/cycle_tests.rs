@@ -585,7 +585,7 @@ fn control_a_guest_dispatch_serving_another_store_call_is_queued() {
 
 /// A completion route's post (`post_answered`) by the work of frame `sender`, to row `k1` held and waiting on `f`:
 /// what its poster is told.
-fn route_post_from_frame(sender: &'static str) -> String {
+fn route_post_from_frame(sender: &'static str, same_instance: bool) -> String {
     bounded(move || {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
@@ -596,9 +596,14 @@ fn route_post_from_frame(sender: &'static str) -> String {
         // Left idle: the post starts it, and the drain the poster waits in is the judgment.
         pool.procs.with_or_new(&line("k1"), |proc| proc.held = 1);
         waits_on_frame(&pool, &line("k1"), "f");
+        if same_instance {
+            pool.procs.with(&line("k1"), |proc| proc.instances.push(HeldInstance { trait_name: "Line".to_string(), row: "k1".to_string(), waits_on: None }));
+        }
         let turn = kernel.mailbox_turn(mailbox(&pool, frame(sender), None, None));
         let answer = |_: &crate::resumable::IoRequest| -> crate::resumable::IoAnswer { unreachable!("a held row asks nothing") };
-        let told = turn.post_answered(never_run().addressed_to("Line", "k1"), &answer);
+        let name = DispatchName::Event { trait_name: "Line".into(), event: "WORK".into() };
+        let start = DispatchStart::new(name, |_| Err(KernelError::Internal("the row's step ran".to_string()).into()));
+        let told = turn.post_answered(ViewerDispatch::new(None, None, start).addressed_to("Line", "k1"), &answer);
         format!("{:?}", told.map(|_| ()))
     })
 }
@@ -631,17 +636,25 @@ fn control_a_viewers_dispatch_to_a_boot_page_trait_is_queued_at_the_program() {
     boot_page_dispatch_from_frame("g").assert_queued();
 }
 
-// H2, hop 4 (completion route). A queued post ends "nothing is runnable"; a refused one never enters the mailbox.
+// H2, hop 4 (completion route). The work a held row waits on dispatches to that row: it is that work's call to it, so it
+// runs beside the wait. A queued post would end "nothing is runnable".
 #[test]
 fn a_completion_route_dispatch_of_a_frames_work_carries_the_frame() {
-    let told = route_post_from_frame("f");
-    assert!(refused(&told) && !told.contains("nothing is runnable"), "queued, not refused as a self-wait: {told}");
+    let told = route_post_from_frame("f", false);
+    assert!(told.contains("the row's step ran"), "the row waits on this work, which waits on the row: {told}");
+}
+
+// The parked step holds the very instance the dispatch names: running it would step that instance under its own wait.
+#[test]
+fn a_dispatch_to_the_instance_a_parked_step_holds_is_refused_as_a_self_wait() {
+    let told = route_post_from_frame("f", true);
+    assert!(refused(&told) && !told.contains("nothing is runnable"), "queued or run, not refused: {told}");
 }
 
 // H2 control.
 #[test]
 fn control_a_completion_route_dispatch_of_another_frames_work_is_queued() {
-    let told = route_post_from_frame("g");
+    let told = route_post_from_frame("g", false);
     assert!(told.contains("nothing is runnable"), "not queued: {told}");
 }
 

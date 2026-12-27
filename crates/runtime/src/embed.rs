@@ -858,25 +858,27 @@ impl EmbeddedKernel {
     }
 
     /// The host installed a GPU answerer: from now on every `gpu/` ask is held here in ask order and answered
-    /// `ServiceDeferred`; the host takes each ([`Self::take_gpu_ask`]), answers it, and dispatches its completion
-    /// ([`Self::gpu_completion`], [`Self::dispatch_held`]).
+    /// `ServiceDeferred`; the host takes those that may start ([`Self::take_gpu_ask`]), answers each, and dispatches the
+    /// completions it gets for an answer ([`Self::gpu_completions`], [`Self::dispatch_held`]).
     pub fn hold_gpu(&self) {
         self.gpu.hold();
     }
 
-    /// The oldest held `gpu/` ask, taken once.
+    /// The oldest held `gpu/` ask when it may start beside those under way, taken once: `gpu/submit`s overlap, anything
+    /// else runs alone (EXEC-GPU-1).
     pub fn take_gpu_ask(&self) -> Option<server::HeldGpuAsk> {
         self.gpu.take_ask()
     }
 
-    /// The route event a held ask's `outcome` fires, its payload held under the returned ticket; `None` when the ask
-    /// has no route for this outcome.
-    pub fn gpu_completion(
+    /// Take the host's `outcome` for an ask it started, and return the route events that may be dispatched now, in ask
+    /// order, each payload held under its ticket: an answer waits for those of the asks before it, and one whose ask has
+    /// no route for it gives none.
+    pub fn gpu_completions(
         &self,
         ask: &server::HeldGpuAsk,
         outcome: Result<Value, orbital_core_base::os::OsError>,
-    ) -> Option<server::HeldGpuCompletion> {
-        self.gpu.completion(&self.kernel, ask, outcome)
+    ) -> Vec<server::HeldGpuCompletion> {
+        self.gpu.completions(&self.kernel, ask, outcome)
     }
 
     /// [`Self::dispatch`] with the payload held under `ticket`, taken once.

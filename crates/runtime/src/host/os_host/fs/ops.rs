@@ -89,7 +89,22 @@ fn root_of(path: &Path) -> Option<PathBuf> {
     drive.is_none().then(|| PathBuf::from("/"))
 }
 
+/// The drive path a program spells under the root, as its grants do (`/C:/x`): `C:/x`.
+#[cfg(any(windows, test))]
+pub(super) fn under_its_drive(path: &Path) -> Option<PathBuf> {
+    let rest = path.to_str()?.strip_prefix('/')?;
+    match rest.as_bytes() {
+        [letter, b':'] if letter.is_ascii_alphabetic() => Some(PathBuf::from(format!("{rest}/"))),
+        [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic() => Some(PathBuf::from(rest)),
+        _ => None,
+    }
+}
+
 pub(crate) fn lexical(path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let named = under_its_drive(path);
+    #[cfg(windows)]
+    let path = named.as_deref().unwrap_or(path);
     let root = root_of(path)?;
     let mut out = root.clone();
     for component in path.components() {

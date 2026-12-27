@@ -202,3 +202,14 @@ fn a_descriptor_reads_and_writes_and_mkdir_with_a_read_only_mode_marks_only_what
     assert!(!fs::metadata(fx.root.join("o.txt")).expect("kept").permissions().readonly(), "an existing file keeps its mode");
     fx.ok(OsOp::Chmod, vec![fx.s("ro.txt"), n(0o666)]);
 }
+
+#[test]
+fn a_path_spelled_under_the_root_as_its_grant_is_reads_the_drives_file() {
+    let fx = Fx::new();
+    fx.ok(OsOp::WriteFile, vec![fx.s("r.txt"), b("here")]);
+    let spelled = format!("{}/r.txt", glob_under(&fx.root).trim_end_matches("/**"));
+    assert!(spelled.starts_with('/') && spelled.as_bytes()[2] == b':', "{spelled}");
+    fx.ok(OsOp::ReadFile, vec![Value::string(spelled)]);
+    let outside = format!("{}/x.txt", glob_under(fx.root.parent().expect("a parent")).trim_end_matches("/**"));
+    assert_eq!(fx.kind(OsOp::ReadFile, vec![Value::string(outside)]), OsErrorKind::Denied);
+}

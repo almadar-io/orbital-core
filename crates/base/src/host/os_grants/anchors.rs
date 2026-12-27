@@ -53,7 +53,13 @@ impl EnvSnapshot {
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.0.get(name).map(String::as_str)
+        self.0.get(self.key_of(name, cfg!(windows))?).map(String::as_str)
+    }
+
+    /// The name this snapshot holds `name` under: Windows names a variable whatever its case (`Path` is `PATH`).
+    fn key_of(&self, name: &str, any_case: bool) -> Option<&str> {
+        let exact = self.0.get_key_value(name).map(|(key, _)| key.as_str());
+        exact.or_else(|| any_case.then(|| self.0.keys().find(|key| key.eq_ignore_ascii_case(name)))?.map(String::as_str))
     }
 
     pub fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -64,6 +70,9 @@ impl EnvSnapshot {
     pub fn overlaid(&self, changes: &[(String, Option<String>)]) -> Self {
         let mut vars = self.0.clone();
         for (name, value) in changes {
+            if let Some(held) = self.key_of(name, cfg!(windows)) {
+                vars.remove(held);
+            }
             match value {
                 Some(value) => vars.insert(name.clone(), value.clone()),
                 None => vars.remove(name),
@@ -211,11 +220,18 @@ impl OsAnchors {
                 let path = self.search_path().filter(|p| !p.is_empty()).ok_or_else(|| format!("command {name:?} is unavailable: the boot environment has no PATH"))?;
                 std::env::split_paths(path)
                     .filter(|dir| dir.is_absolute())
-                    .map(|dir| dir.join(name))
+                    .flat_map(|dir| self.command_files(&dir, name))
                     .find(|candidate| is_executable_file(candidate))
                     .ok_or_else(|| format!("command {name:?} is unavailable: no executable of that name on the PATH at boot"))
             })
             .clone()
+    }
+
+    /// The files that may be the command `name` in `dir`; on Windows its extension is one of `PATHEXT`.
+    fn command_files(&self, dir: &Path, name: &str) -> Vec<PathBuf> {
+        let extensions = if cfg!(windows) { self.env.get("PATHEXT").unwrap_or(".COM;.EXE;.BAT;.CMD") } else { "" };
+        let named = extensions.split(';').filter(|ext| !ext.is_empty()).map(|ext| dir.join(format!("{name}{}", ext.to_ascii_lowercase())));
+        if cfg!(windows) && Path::new(name).extension().is_none() { named.collect() } else { vec![dir.join(name)] }
     }
 
     /// What boot resolved for the bare command `name`, or `None` when no program declared it: a name nobody declared is

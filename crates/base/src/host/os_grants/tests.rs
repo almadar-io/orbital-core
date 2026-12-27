@@ -3006,6 +3006,15 @@ fn a_drive_rooted_windows_path_is_its_drive_then_its_segments() {
     assert!(!grants.fs_allows(Path::new("C:/Users/r/.almadar/a"), FsMode::Write), "outside the anchor");
 }
 
+#[cfg(windows)]
+#[test]
+fn a_variable_is_named_whatever_its_case_and_a_command_by_its_extension() {
+    let env = EnvSnapshot::from_pairs([("Path".to_string(), r"C:\bin".to_string())]);
+    assert_eq!(env.get("PATH"), Some(r"C:\bin"));
+    let set = env.overlaid(&[("PATH".to_string(), Some(r"D:\bin".to_string()))]);
+    assert_eq!(set.pairs().collect::<Vec<_>>(), vec![("PATH", r"D:\bin")], "one variable, not two");
+}
+
 #[test]
 fn narrow_keeps_only_what_the_asker_holds_of_each_declared_grant() {
     let asker = grants_of(json!({

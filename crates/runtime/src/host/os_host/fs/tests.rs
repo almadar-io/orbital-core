@@ -1549,3 +1549,13 @@ fn a_keyed_file_read_takes_its_bytes_at_ask_time() {
     let answered = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("delivered").expect("read");
     assert_eq!(data_of(&answered), b"old");
 }
+
+#[test]
+fn a_drive_spelled_under_the_root_is_that_drives_path() {
+    let named = |path: &str| ops::under_its_drive(Path::new(path));
+    assert_eq!(named("/C:/Users/h"), Some(PathBuf::from("C:/Users/h")));
+    assert_eq!(named("/c:"), Some(PathBuf::from("c:/")));
+    for other in ["/Users/h", "C:/Users/h", "/C:x", "/data/C:/x", "/"] {
+        assert_eq!(named(other), None, "{other}");
+    }
+}
