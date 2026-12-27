@@ -1519,8 +1519,9 @@ impl crate::kernel::Turn<'_> {
 
     /// The deliveries postponed for `trait_name`'s instance `row`, now that it changed state: each is mailed to its process
     /// as its sender's own run, ahead of ordinary mail and in arrival order, so it steps as its sender and what it answers
-    /// reaches the request that sent it (EXEC-QUEUE-14, EXEC-INBOUND-1). Returned are those that step as this run
-    /// does, up to the first that does not, and those the running mount's own request sent: they replay inline.
+    /// reaches the request that sent it (EXEC-QUEUE-14, EXEC-INBOUND-1). Returned are those the running request
+    /// itself sent and, in a run of no request, those of no request that step as it does, up to the first that does not: they
+    /// replay inline.
     fn release_postponed(&self, trait_name: &str, row: &str) -> Vec<CascadeItem> {
         let Some(holder) = self.postponed_key(trait_name, row) else { return Vec::new() };
         let released = self.kernel().records.take_postponed(&holder, &(trait_name.to_string(), row.to_string()));
@@ -1531,9 +1532,13 @@ impl crate::kernel::Turn<'_> {
         let running = self.thread_context();
         let mut others = false;
         let (here, apart): (Vec<_>, Vec<_>) = released.into_iter().partition(|sent| {
-            let of_the_mount = sent.context.session() == running.session()
-                && sent.context.lineage().and_then(|lineage| lineage.request_lineage()).zip(chain.as_ref()).is_some_and(|(of_sender, of_run)| Arc::ptr_eq(&of_sender, of_run));
-            let inline = of_the_mount || (!others && sent.context.steps_as(&running));
+            let same_request = match (sent.context.lineage().and_then(|lineage| lineage.request_lineage()), &chain) {
+                (None, None) => Some(false),
+                (Some(of_sender), Some(of_run)) if Arc::ptr_eq(&of_sender, of_run) => Some(true),
+                _ => None,
+            };
+            let inline = sent.context.session() == running.session()
+                && same_request.is_some_and(|of_the_request| of_the_request || (!others && sent.context.steps_as(&running)));
             others |= !inline;
             inline
         });
