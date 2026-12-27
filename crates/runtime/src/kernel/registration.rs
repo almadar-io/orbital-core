@@ -423,6 +423,30 @@ impl RuntimeKernel {
                     }
                 }
             }
+            // An expected entity no registered program provides holds its shape's `@intrinsic` defaults, the composing
+            // atoms' own fields. A provider's definition carries them itself.
+            let mut shaped: HashMap<&str, ValueMap> = HashMap::new();
+            for declared in &expected {
+                let (name, shape) = match declared {
+                    orbital_core_base::schema::ExpectDeclaration::Entity { name, shape: Some(shape), .. } => (name, shape),
+                    orbital_core_base::schema::ExpectDeclaration::Identity { name: Some(name), shape: Some(shape), .. } => (name, shape),
+                    _ => continue,
+                };
+                if defs.contains_key(name) {
+                    continue;
+                }
+                shaped.entry(name.as_str()).or_default().extend(
+                    shape
+                        .iter()
+                        .filter(|f| f.intrinsic == Some(true))
+                        .filter_map(|f| Some((f.name.clone()?.into(), super::field_default(f)?))),
+                );
+            }
+            for (name, fields) in shaped {
+                if !fields.is_empty() {
+                    defaults.insert(name.to_string(), SharedEntity::from_value(Value::object(fields)));
+                }
+            }
         }
 
         let boot_lazy = self.register_lazy_stubs(next, &schema, file)?;

@@ -2292,6 +2292,36 @@ mod tests {
         );
     }
 
+    const SHAPE_ONLY: &str = r#"{"name":"ShapeApp","typeContractVersion":1,"orbitals":[{"name":"Shell",
+        "expects":[{"kind":"entity","name":"Person","shape":[{"name":"id","type":"string"},{"name":"nick","type":"string","default":"x"},
+          {"name":"navCounts","type":"array","items":{"type":"number"},"intrinsic":true,"default":[]}]}],
+        "entity":{"name":"Run","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],
+        "traits":[{"name":"Layout","linkedEntity":"Person","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
+          {"from":"idle","to":"idle","event":"COUNT","effects":[["set","@entity.navCounts",["array/concat","@entity.navCounts",[1]]]]}]}}]}]}"#;
+
+    const SHAPE_PROVIDED: &str = r#"{"name":"ProvidedApp","typeContractVersion":1,"orbitals":[{"name":"Roster",
+        "entity":{"name":"Person","persistence":"runtime","fields":[{"name":"id","type":"string"},
+          {"name":"navCounts","type":"array","items":{"type":"number"},"intrinsic":true,"default":[5]}]},"pages":[],"traits":[]},{"name":"Shell",
+        "expects":[{"kind":"entity","name":"Person","shape":[{"name":"id","type":"string"},
+          {"name":"navCounts","type":"array","items":{"type":"number"},"intrinsic":true,"default":[]}]}],
+        "entity":{"name":"Run","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],
+        "traits":[{"name":"Layout","linkedEntity":"Person","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
+          {"from":"idle","to":"idle","event":"COUNT","effects":[["set","@entity.navCounts",["array/concat","@entity.navCounts",[1]]]]}]}}]}]}"#;
+
+    #[test]
+    fn an_expected_entity_with_no_provider_holds_its_shapes_intrinsic_defaults() {
+        let report = play_on(SHAPE_ONLY, serde_json::json!([{ "trait": "Layout", "event": "COUNT" }])).unwrap();
+        let after = &report["steps"][0]["entityAfter"];
+        assert_eq!(after["navCounts"], serde_json::json!([1]), "{report}");
+        assert!(after.get("nick").is_none(), "a data field's default is the provider's: {report}");
+    }
+
+    #[test]
+    fn control_a_providers_definition_wins_over_an_expected_shape() {
+        let report = play_on(SHAPE_PROVIDED, serde_json::json!([{ "trait": "Layout", "event": "COUNT" }])).unwrap();
+        assert_eq!(report["steps"][0]["entityAfter"]["navCounts"], serde_json::json!([5, 1]), "{report}");
+    }
+
     /// G-STD-581: a step reports the entity `@entity` reads, so a field no transition wrote shows its declared default.
     #[test]
     fn a_step_that_writes_no_field_reports_the_declared_defaults() {
