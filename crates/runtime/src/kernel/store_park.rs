@@ -415,8 +415,7 @@ impl OpenCall {
         !self.reported && self.age_ms(now) >= OPEN_CALL_REPORT_MS
     }
 
-    /// The driver's own run ended and work it booked has not: a reply can still come, and no step of this call runs that
-    /// could ask what a follower asks.
+    /// The driver's own run ended and work it booked has not: a reply can still come.
     fn awaits_work(&self) -> bool {
         self.parked && !self.work.is_empty()
     }
@@ -749,15 +748,16 @@ impl DriverCalls {
     /// The open call `asked` may wait for instead of one of its own: an identical read whose
     /// frame has told that only work it booked is still to come, or that still waits for its place (not for an ask the
     /// driver's own open call made: the place may be that call's);
-    /// or the same table ensure (EXEC-STORE-6).
+    /// or the same table ensure (EXEC-STORE-6). Never the call whose own work asks: its frame cannot end while that work waits
+    /// in it (EXEC-CONC-14).
     fn shared_call(&self, asked: &Asked, shares: bool, of_driver: bool) -> Option<usize> {
         if SHARES && asked.ask.ensure.is_some() {
-            return self.open.iter().position(|call| call.ask.ensure == asked.ask.ensure);
+            return self.open.iter().position(|call| call.ask.ensure == asked.ask.ensure && !call.caused(&asked.origin));
         }
         if !shares {
             return None;
         }
-        self.open.iter().position(|call| call.shares && (call.awaits_work() || !of_driver && !call.sent()) && call.ask.request == asked.ask.request)
+        self.open.iter().position(|call| call.shares && !call.caused(&asked.origin) && (call.awaits_work() || !of_driver && !call.sent()) && call.ask.request == asked.ask.request)
     }
 
     /// `asked` waits for the open call at `at`. Its own call's chain now rests on that call's, so whoever judges a wait on it
@@ -1162,6 +1162,26 @@ mod tests {
         let _first = parked_read(&calls, "s1", "Project", "p1");
         assert!(!calls.call_for(&ask("s2", read("Project", "p2")), &Origin::root(), ProcessId::Program, |_| false).follows());
         assert!(!calls.call_for(&ask("s3", read("Task", "p1")), &Origin::root(), ProcessId::Program, |_| false).follows());
+    }
+
+    // The reply timer's step runs in the frame it watches and may need the row that frame is reading.
+    #[test]
+    fn a_read_made_inside_an_open_reads_own_frame_leads_its_own() {
+        let calls = Drivers::default();
+        let lead = parked_read(&calls, "s1", "Project", "p1");
+        let inner = calls.call_for(&ask("s2", read("Project", "p1")), &inside("s1"), ProcessId::store_call("s1"), |_| false);
+        assert!(!inner.follows(), "it would wait for the frame it runs in");
+        assert_eq!(calls.sent(), ["s1", "s2"]);
+        calls.land("s2", &DispatchOutcomes::default());
+        assert!(inner.ready() && !lead.ready());
+    }
+
+    #[test]
+    fn control_a_read_made_inside_another_reads_frame_is_followed() {
+        let calls = Drivers::default();
+        let _lead = parked_read(&calls, "s1", "Project", "p1");
+        let _other = parked_read(&calls, "s2", "Task", "t1");
+        assert_eq!(calls.call_for(&ask("s3", read("Project", "p1")), &inside("s2"), ProcessId::store_call("s2"), |_| false).key(), "s1");
     }
 
     #[test]
@@ -1939,6 +1959,18 @@ mod tests {
         calls.land("e1", &DispatchOutcomes::default());
         assert!(second.ready());
         assert!(!calls.own(&ensure("e4", "Project"), ProcessId::Program).follows());
+    }
+
+    #[test]
+    fn an_ensure_asked_inside_the_same_ensures_own_frame_leads_its_own() {
+        let calls = Drivers::default();
+        let ensure = |key: &str| StoreAsk {
+            ensure: Some(crate::resumable::EnsureIndexes { entity_type: "Project".into(), indexes: Vec::new(), fields: Vec::new() }),
+            ..ask(key, read("Project", ""))
+        };
+        let _lead = calls.own(&ensure("e1"), ProcessId::Program);
+        assert!(!calls.asked(&ensure("e2"), &inside("e1"), ProcessId::store_call("e1"), false, |_| false).follows());
+        assert!(calls.asked(&ensure("e3"), &inside("s9"), ProcessId::store_call("s9"), false, |_| false).follows(), "control: another frame's");
     }
 
     /// An origin that is part of the frame of the store ask `key`.
