@@ -86,11 +86,15 @@ struct Served {
 }
 
 fn served() -> Served {
+    served_with(program())
+}
+
+fn served_with(schema: OrbitalSchema) -> Served {
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::threads_config());
-    kernel.register_schema(program()).unwrap();
+    kernel.register_schema(schema).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
         store,
@@ -154,6 +158,18 @@ fn calls_closed(kernel: &RuntimeKernel) -> bool {
 
 fn label(point: &str) -> &str {
     point.split(':').next().unwrap_or_default()
+}
+
+// EXEC-QUEUE-3: a delivery whose `with` fails is refused where the row's unit is called, and no row is made for it.
+#[test]
+fn a_called_unit_refuses_a_failing_with_and_makes_no_row() {
+    let mut schema = serde_json::to_value(program()).unwrap();
+    schema["orbitals"][1]["traits"][0]["listens"][0]["payloadMapping"] = json!({ "n": ["+", 1, "x"] });
+    let served = served_with(from_json_value(&schema).unwrap());
+    let refused = in_session(&served.kernel, "s1", "HIT", json!({ "key": "k1", "n": 3 })).unwrap_err();
+    assert!(refused.contains("mapping-failed"), "{refused}");
+    assert!(served.kernel.entity_source().find("Job", "k1").unwrap().is_none());
+    until("no call is left open", || calls_closed(&served.kernel));
 }
 
 // The unit of a viewer's dispatch that steps a keyed row runs on the row's kernel, never on the viewer's session kernel.

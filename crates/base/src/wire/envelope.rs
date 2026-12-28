@@ -69,6 +69,8 @@ pub enum DeliverRefusalKind {
     PayloadInvalid,
     /// A listener's `per` key is not a non-empty string (EXEC-STEP-1a).
     KeyInvalid,
+    /// A field of a listener's `with` failed to evaluate (EXEC-QUEUE-3).
+    MappingFailed,
 }
 
 impl DeliverRefusalKind {
@@ -82,6 +84,7 @@ impl DeliverRefusalKind {
             Self::Down => "down",
             Self::PayloadInvalid => "payload-invalid",
             Self::KeyInvalid => "key-invalid",
+            Self::MappingFailed => "mapping-failed",
         }
     }
 }
@@ -191,6 +194,7 @@ mod tests {
             (DeliverRefusalKind::UnknownInstance, "unknown-instance"),
             (DeliverRefusalKind::Denied, "denied"),
             (DeliverRefusalKind::Down, "down"),
+            (DeliverRefusalKind::MappingFailed, "mapping-failed"),
         ] {
             assert_eq!(kind.as_str(), word);
             assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{word}\""));

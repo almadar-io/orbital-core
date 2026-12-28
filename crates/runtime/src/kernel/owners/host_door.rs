@@ -97,6 +97,7 @@ impl RuntimeKernel {
         // A dispatch of the session parked on a call is dropped now, as a message to an ended owner is (P5-4).
         if ended.is_none() {
             pool.abandon_parked_of(session);
+            pool.abandon_host_parks_run_for(session);
         }
         if pool.runner().is_none() {
             return false;

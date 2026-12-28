@@ -262,6 +262,7 @@ impl HostParked {
         let left = self.pool.procs.with(&self.who, |proc| {
             let Some(park) = proc.host_parks.iter_mut().find(|park| park.ask == ask) else { return Some(turn) };
             park.holds = holds;
+            park.session = turn.continuation.run.session().map(Arc::from);
             if park.ended && !turn.completion {
                 turn.abandoned = true;
                 held = turn.held.take();
@@ -342,6 +343,8 @@ pub(super) struct HostPark {
     pub(super) turn: Option<YieldedTurn>,
     /// Its ask holds the process (EXEC-CONC-1).
     pub(super) holds: bool,
+    /// The session the parked turn's run steps in; `None` for the program session, a step a viewer asked of it included.
+    pub(super) session: Option<Arc<str>>,
     /// Its session ended while it waited.
     pub(super) ended: bool,
 }
@@ -353,19 +356,46 @@ impl OwnerPool {
         let mut dropped = Vec::new();
         self.procs.with(&ProcessId::viewer(session), |proc| {
             for park in proc.host_parks.iter_mut().filter(|park| !park.holds && !park.ended) {
-                match park.turn.as_mut() {
-                    Some(turn) if turn.completion => {}
-                    Some(turn) => {
-                        park.ended = true;
-                        turn.abandoned = true;
-                        dropped.extend(turn.held.take());
-                    }
-                    None => park.ended = true,
-                }
+                dropped.extend(park.end_wait());
             }
         });
         // Off the process's lock (EXEC-CONC-15).
         drop(dropped);
+    }
+
+    /// `session` ends and no caller waits for it: each turn another process runs for it, parked on a host ask that does
+    /// not hold that process, is abandoned, as its parked calls are ([`Self::abandon_parked_of`]).
+    pub(super) fn abandon_host_parks_run_for(&self, session: &str) {
+        let own = ProcessId::viewer(session);
+        let mut dropped = Vec::new();
+        self.procs.each(|id, proc| {
+            if *id == own {
+                return;
+            }
+            for park in proc.host_parks.iter_mut().filter(|park| !park.holds && !park.ended && park.session.as_deref() == Some(session)) {
+                dropped.extend(park.end_wait());
+            }
+        });
+        // Off every process's lock (EXEC-CONC-15).
+        drop(dropped);
+    }
+}
+
+impl HostPark {
+    /// Its session ended: its turn is abandoned, a host answer's route excepted; the returned hold is dropped off the lock.
+    fn end_wait(&mut self) -> Option<super::process_drive::Held> {
+        match self.turn.as_mut() {
+            Some(turn) if turn.completion => None,
+            Some(turn) => {
+                self.ended = true;
+                turn.abandoned = true;
+                turn.held.take()
+            }
+            None => {
+                self.ended = true;
+                None
+            }
+        }
     }
 }
 
@@ -456,7 +486,7 @@ impl OwnerPool {
         let mut origin = message.origin();
         origin.join(&self.process_origin(process));
         let owed = process.viewer_id().or(viewer).and_then(|session| self.procs.owed(session));
-        let park = HostPark { ask: ask.clone(), origin, wait: None, turn: None, holds: false, ended: false };
+        let park = HostPark { ask: ask.clone(), origin, wait: None, turn: None, holds: false, session: None, ended: false };
         self.procs.with_or_new(process, |proc| proc.host_parks.push(park));
         AskerEntry { pool: Arc::clone(self), ask, owed }
     }

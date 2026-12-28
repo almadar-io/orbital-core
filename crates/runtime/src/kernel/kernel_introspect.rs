@@ -1812,7 +1812,50 @@ impl crate::kernel::Turn<'_> {
             if let Some(mapping) = listen.payload_mapping.as_ref() {
                 let mut ctx = BindingContextBuilder::new().payload(input.payload.clone()).build();
                 self.meter(&mut ctx);
-                input.payload = super::envelope::mapped_listen_payload(&Evaluator::new(), &ctx, Some(mapping), &input.payload);
+                match self.mapped_for_listener(&ctx, input.trait_name, Some(mapping), &input.payload) {
+                    Ok(mapped) => input.payload = mapped,
+                    Err(failed) => {
+                        // EXEC-QUEUE-14: with no arm in this state the delivery waits and is judged when released.
+                        let waits = input.emitter.is_some_and(|emitter| emitter != input.trait_name)
+                            && !StateMachineCore::find_transitions_from_state(&trait_def.state_machine, input.from)
+                                .iter()
+                                .any(|arm| arm.event == trigger);
+                        if !waits {
+                            let reason = failed.reason();
+                            // A `DELIVERY_REJECTED` that cannot be mapped is not refused again.
+                            let heard_refusal = listen.event.to_string() == orbital_core_base::envelope::DELIVERY_REJECTED;
+                            let Some(emitter) = input.emitter.filter(|_| !heard_refusal) else {
+                                return Ok(rejected(&input, reason));
+                            };
+                            let kind = orbital_core_base::envelope::DeliverRefusalKind::MappingFailed;
+                            let refused = self.refuse_delivery_of(kind, input.trait_name, &trigger, Some(emitter), &reason, &mut Vec::new());
+                            return Ok(match refused {
+                                Err(failure) => {
+                                    let mut answer = rejected(&input, failure.to_string());
+                                    if let (Some(refusal), Value::Object(fields)) = (failure.key_issue(), &mut answer) {
+                                        fields.insert("refusal".into(), refusal);
+                                    }
+                                    answer
+                                }
+                                Ok(payload) => {
+                                    let mut answer = not_delivered(&input, None);
+                                    if let Value::Object(fields) = &mut answer {
+                                        fields.insert("deliveryRejected".into(), payload);
+                                    }
+                                    if let (Some(row), Value::Object(fields)) = (keyed.as_deref(), &mut answer) {
+                                        let entity_type = trait_def.linked_entity.as_deref().unwrap_or(input.trait_name);
+                                        let held = match &input.entity {
+                                            Some(entity) => SharedEntity::from_value(entity.clone()),
+                                            None => self.unframed_trait_entity(input.trait_name, entity_type, row),
+                                        };
+                                        fields.insert("quiet".into(), Value::Bool(self.row_quiet(&trait_def, entity_type, row, input.from, &held)));
+                                    }
+                                    answer
+                                }
+                            });
+                        }
+                    }
+                }
             }
         } else {
             trigger = input.event.to_string();

@@ -127,25 +127,98 @@ impl crate::kernel::Turn<'_> {
     }
 }
 
-/// `source_payload` through a listener's `with` mapping: the payload the listener's trigger is delivered with.
+/// Why a listen's delivery is refused when its step would run.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum MappingFailed {
+    /// A field of its `with` did not evaluate.
+    Field { field: String, error: String },
+    /// What the server mapped of a posted delivery breaks the trigger's declaration.
+    Payload(String),
+}
+
+impl MappingFailed {
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            Self::Field { field, error } => format!("`with` field `{field}` failed: {error}"),
+            Self::Payload(refusal) => refusal.clone(),
+        }
+    }
+}
+
+/// `source_payload` through a listener's `with` mapping: the payload the listener's trigger is delivered with, or the
+/// first field that failed (EXEC-QUEUE-3).
 pub(crate) fn mapped_listen_payload(
     evaluator: &Evaluator,
     ctx: &BindingContext,
     mapping: Option<&SObject>,
     source_payload: &Value,
-) -> Value {
-    match mapping {
-        Some(mapping) => {
-            let mut mapped = ValueMap::default();
-            for (key, expr) in mapping {
-                if let Ok(value) = evaluator.evaluate(expr, ctx) {
-                    mapped.insert(key.to_string().into(), value);
-                }
-            }
-            Value::object(mapped)
-        }
-        None => source_payload.clone(),
+) -> Result<Value, MappingFailed> {
+    let Some(mapping) = mapping else {
+        return Ok(source_payload.clone());
+    };
+    let mut mapped = ValueMap::default();
+    for (key, expr) in mapping {
+        let value = evaluator
+            .evaluate(expr, ctx)
+            .map_err(|error| MappingFailed::Field { field: key.to_string(), error: error.to_string() })?;
+        mapped.insert(key.to_string().into(), value);
     }
+    Ok(Value::object(mapped))
+}
+
+impl crate::kernel::Turn<'_> {
+    /// [`mapped_listen_payload`] for the listener `trait_name`: `base` with `@config` bound to the listener's.
+    pub(super) fn mapped_for_listener(
+        &self,
+        base: &BindingContext,
+        trait_name: &str,
+        mapping: Option<&SObject>,
+        source_payload: &Value,
+    ) -> Result<Value, MappingFailed> {
+        if mapping.is_none() {
+            return Ok(source_payload.clone());
+        }
+        let mut ctx = base.clone();
+        if let Some(definition) = self.program().trait_definitions.get(trait_name).cloned() {
+            let config = self.step_config(&definition, &ctx.user, None);
+            ctx.set_config(config);
+        }
+        mapped_listen_payload(&Evaluator::new(), &ctx, mapping, source_payload)
+    }
+
+    /// The listens of `trait_name`'s input `event` the server itself judges for a posted delivery: those that hear what a
+    /// browser-run emitter sent (EXEC-QUEUE-3, EXEC-DIST-17). Empty for every other delivery.
+    pub(super) fn posted_listens(&self, trait_name: &str, event: &str, record: &DeliveryRecord) -> Vec<ListenerInfo> {
+        if self.kernel().effect_executor.environment().is_client() || self.kernel().browser_placed(trait_name) {
+            return Vec::new();
+        }
+        let Some(emitter) = record.source.r#trait.as_deref() else { return Vec::new() };
+        if self.kernel().trait_dispatch_mode(emitter) != Some(DispatchMode::HybridClientOnly) {
+            return Vec::new();
+        }
+        let mut heard = self.program().listeners.matching(&record.event, &record.source);
+        heard.retain(|l| l.trait_name == trait_name && l.triggers == event);
+        heard
+    }
+
+    /// Whether a listen the server judges a posted delivery by has a `with`: the owner then checks the payload that
+    /// mapping makes, after the listen's `when`, and the door checks none.
+    pub(super) fn posted_maps(&self, trait_name: &str, event: &str, record: &DeliveryRecord) -> bool {
+        self.posted_listens(trait_name, event, record).iter().any(|l| l.payload_mapping.is_some())
+    }
+
+    /// The verdict of an envelope whose payload does not satisfy what `targets` declare for its event.
+    pub(super) fn envelope_payload_refusal(&self, envelope: &Envelope, targets: &[String]) -> Option<EnvelopeVerdict> {
+        let refusal = self.kernel().payload_rejection(targets.iter().map(|t| (t.as_str(), envelope.event.as_str())), &envelope.payload)?;
+        tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, id = %envelope.id, %refusal, "envelope:payload-invalid");
+        self.kernel().refusals.note(super::refusals::RefusalKind::EntryPayload);
+        Some(EnvelopeVerdict::Rejected(DeliverRefusal { kind: DeliverRefusalKind::PayloadInvalid, id: envelope.id.clone() }))
+    }
+}
+
+/// A listening envelope with no payload, as one whose `with` failed is sent: checked once its listen is judged.
+pub(super) fn listen_unmapped(envelope: &Envelope) -> bool {
+    envelope.listen.is_some() && envelope.payload.is_null()
 }
 
 impl RuntimeKernel {
@@ -348,11 +421,7 @@ impl crate::kernel::Turn<'_> {
             if remote.is_empty() {
                 continue;
             }
-            let evaluator = Evaluator::new();
-            let mut ctx = BindingContextBuilder::new()
-                .payload(payload.clone())
-                .build();
-            self.meter(&mut ctx);
+            let ctx = self.listen_mapping_context(payload, None);
             for listener in remote {
                 let Some(to_unit) = self.program().placement.get(&listener.orbital).cloned()
                 else {
@@ -374,16 +443,15 @@ impl crate::kernel::Turn<'_> {
                         trait_name: Some(listener.trait_name.clone()),
                     },
                     event: listener.triggers.clone(),
-                    payload: mapped_listen_payload(
-                        &evaluator,
-                        &ctx,
-                        listener.payload_mapping.as_deref(),
-                        payload,
-                    ),
+                    // A failed mapping sends no payload: the receiver refuses it once its `when` admits.
+                    payload: self
+                        .mapped_for_listener(&ctx, &listener.trait_name, listener.payload_mapping.as_deref(), payload)
+                        .unwrap_or(Value::Null),
                     causal_id: causal,
                     hop,
                     seq,
-                    listen: listener.guard.as_ref().map(|_| orbital_core_base::envelope::EnvelopeListen { event: event.clone(), payload: payload.clone() }),
+                    listen: (listener.guard.is_some() || listener.payload_mapping.is_some())
+                        .then(|| orbital_core_base::envelope::EnvelopeListen { event: event.clone(), payload: payload.clone() }),
                 };
                 ordinal += 1;
                 let refusal = if hop > HOP_CAP {
@@ -497,12 +565,10 @@ impl crate::kernel::Turn<'_> {
             self.kernel().refusals.note(super::refusals::RefusalKind::EntryPayload);
             return Err(refuse(DeliverRefusalKind::PayloadInvalid));
         }
-        if let Some(refusal) =
-            self.kernel().payload_rejection(targets.iter().map(|t| (t.as_str(), envelope.event.as_str())), &envelope.payload)
-        {
-            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, id = %envelope.id, %refusal, "envelope:payload-invalid");
-            self.kernel().refusals.note(super::refusals::RefusalKind::EntryPayload);
-            return Err(refuse(DeliverRefusalKind::PayloadInvalid));
+        if !listen_unmapped(envelope) {
+            if let Some(verdict) = self.envelope_payload_refusal(envelope, &targets) {
+                return Err(verdict);
+            }
         }
         let first = self
             .kernel().deliveries

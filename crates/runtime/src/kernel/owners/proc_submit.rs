@@ -27,7 +27,7 @@ impl ProcFailure {
 
 /// Whether anything but the submit holds keeps `proc` (the turn in hand is the caller's to judge).
 fn has_work(proc: &Proc) -> bool {
-    !proc.queue.is_empty() || proc.asking > 0 || proc.starting > 0 || !proc.instances.is_empty() || proc.held > proc.holds_made
+    !proc.queue.is_empty() || proc.asking > 0 || proc.starting > 0 || !proc.instances.is_empty() || proc.held > proc.holds_made || proc.host_parks.iter().any(|park| !park.ended)
 }
 
 fn in_flight(id: &ProcessId) -> ProcFailure {
@@ -624,6 +624,32 @@ mod tests {
     #[test]
     fn control_a_drop_with_no_mail_behind_it_removes_the_record() {
         assert_eq!(drop_then_maybe_post(false), (Ok(()), false));
+    }
+
+    /// Row `Line#r9` with a turn parked on an ask that holds nothing, as a keyed one leaves it.
+    fn parked_for_a_keyed_ask() -> (Arc<RuntimeKernel>, ProcessId, HostParked) {
+        let (kernel, id) = with_row();
+        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Origin::root() };
+        let parked = kernel.park_for_host(&kernel.mailbox_turn(kernel.owners.plain_message(id.clone())), turn, None, false);
+        (kernel, id, parked)
+    }
+
+    // EXEC-METAL-8: a turn parked on a host ask is its process's work, keyed or not.
+    #[test]
+    fn a_drop_of_a_process_with_a_turn_parked_on_a_keyed_host_ask_is_refused() {
+        let (kernel, id, parked) = parked_for_a_keyed_ask();
+        let (done, answered) = mpsc::channel();
+        kernel.begin_drop(&id, Box::new(move |answer| done.send(answer.map_err(|refused| refused.kind)).expect("the test listens")));
+        assert_eq!(answered.try_recv(), Ok(Err("invalid")));
+        parked.answer(Vec::new());
+    }
+
+    #[test]
+    fn control_a_drop_is_taken_once_the_keyed_host_ask_is_answered() {
+        let (kernel, id, parked) = parked_for_a_keyed_ask();
+        parked.answer(Vec::new());
+        kernel.settle_host_work();
+        drop_and_settle(&kernel, id);
     }
 
     #[test]

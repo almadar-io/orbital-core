@@ -78,6 +78,115 @@ fn control_a_delivery_that_fits_reaches_the_receiver() {
     );
 }
 
+/// `Receiver` hears `PING` through a listen holding `with` and `guard`, starting in `initial`, `@config.k` = `k`.
+fn mapping_kernel(with: Json, guard: Json, initial: &str, k: i64) -> std::sync::Arc<RuntimeKernel> {
+    mapping_kernel_watched(with, guard, initial, k, false)
+}
+
+/// [`mapping_kernel`], with `Watch` hearing `Sender`'s `DELIVERY_REJECTED` when `watched`.
+fn mapping_kernel_watched(with: Json, guard: Json, initial: &str, k: i64, watched: bool) -> std::sync::Arc<RuntimeKernel> {
+    let mut listen = json!({ "event": "PING", "triggers": "RECEIVE", "source": { "kind": "trait", "trait": "Sender" }, "payloadMapping": with });
+    if !guard.is_null() {
+        listen["guard"] = guard;
+    }
+    let mut program = json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Sender", "linkedEntity": "Note", "emits": [{ "event": "PING" }], "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "PING", { "n": 1 }]] }]
+                } },
+                { "name": "Receiver", "linkedEntity": "Note", "listens": [listen],
+                  "config": { "k": { "type": "number", "default": k } },
+                  "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": initial == "idle" }, { "name": "busy", "isInitial": initial == "busy" }, { "name": "heard" }],
+                    "transitions": [{ "from": "idle", "to": "heard", "event": "RECEIVE", "guard": ["=", "@payload.n", 5] }, { "from": "busy", "to": "idle", "event": "FREE" }]
+                  } }
+            ]
+        }]
+    });
+    if watched {
+        program["orbitals"][0]["traits"].as_array_mut().unwrap().push(json!({
+            "name": "Watch", "linkedEntity": "Note",
+            "listens": [{ "event": "DELIVERY_REJECTED", "triggers": "REFUSED", "source": { "kind": "trait", "trait": "Sender" } }],
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }, { "name": "refused" }],
+                "transitions": [{ "from": "idle", "to": "refused", "event": "REFUSED" }]
+            }
+        }));
+    }
+    let schema: OrbitalSchema = from_json_value(&program).unwrap();
+    crate::support::TestKernel::server().register(schema)
+}
+
+fn go(kernel: &RuntimeKernel) -> Result<(), String> {
+    crate::support::door::run(&kernel.program_turn(), "Sender", None, "GO", Value::Null).map(|_| ()).map_err(|error| format!("{error:?}"))
+}
+
+/// `Receiver`'s state; empty while nothing has stepped it.
+fn receiver(kernel: &RuntimeKernel) -> String {
+    kernel.program_turn().snapshot_trait("Receiver", None).state.to_string()
+}
+
+#[test]
+fn a_failing_with_refuses_the_delivery_by_name() {
+    let kernel = mapping_kernel(json!({ "n": ["+", 1, "x"] }), Json::Null, "idle", 5);
+    let refused = go(&kernel).unwrap_err();
+    assert!(refused.contains("mapping-failed") && refused.contains("`n`"), "{refused}");
+    assert_eq!(receiver(&kernel), "");
+}
+
+#[test]
+fn control_a_guard_that_refuses_refuses_no_mapping() {
+    let kernel = mapping_kernel(json!({ "n": ["+", 1, "x"] }), json!(["=", "@payload.n", 2]), "idle", 5);
+    go(&kernel).unwrap();
+    assert_eq!(receiver(&kernel), "");
+}
+
+#[test]
+fn a_delivery_its_state_has_no_arm_for_waits_before_its_mapping_is_judged() {
+    let kernel = mapping_kernel(json!({ "n": ["+", 1, "x"] }), Json::Null, "busy", 5);
+    go(&kernel).unwrap();
+    assert_eq!(receiver(&kernel), "busy");
+}
+
+fn state_of(kernel: &RuntimeKernel, name: &str) -> String {
+    kernel.program_turn().snapshot_trait(name, None).state.to_string()
+}
+
+#[test]
+fn a_delivery_rejected_listener_hears_a_failing_with() {
+    let kernel = mapping_kernel_watched(json!({ "n": ["+", 1, "x"] }), Json::Null, "idle", 5, true);
+    go(&kernel).unwrap();
+    assert_eq!((receiver(&kernel).as_str(), state_of(&kernel, "Watch").as_str()), ("", "refused"));
+}
+
+#[test]
+fn a_postponed_delivery_is_judged_when_it_is_released() {
+    let kernel = mapping_kernel_watched(json!({ "n": ["+", 1, "x"] }), Json::Null, "busy", 5, true);
+    go(&kernel).unwrap();
+    assert_eq!(state_of(&kernel, "Watch"), "", "it waits, so nothing is refused yet");
+    crate::support::door::run(&kernel.program_turn(), "Receiver", None, "FREE", Value::Null).unwrap();
+    assert_eq!((receiver(&kernel).as_str(), state_of(&kernel, "Watch").as_str()), ("idle", "refused"));
+}
+
+#[test]
+fn a_with_reads_the_listening_traits_config() {
+    let kernel = mapping_kernel(json!({ "n": "@config.k" }), Json::Null, "idle", 5);
+    go(&kernel).unwrap();
+    assert_eq!(receiver(&kernel), "heard");
+}
+
+#[test]
+fn control_another_config_value_does_not_pass_the_arm() {
+    let kernel = mapping_kernel(json!({ "n": "@config.k" }), Json::Null, "idle", 6);
+    go(&kernel).unwrap();
+    assert_eq!(receiver(&kernel), "idle");
+}
+
 fn envelope(id: &str, payload: Json) -> orbital_core_base::envelope::Envelope {
     use orbital_core_base::envelope::{Envelope, InstanceRef};
     Envelope {

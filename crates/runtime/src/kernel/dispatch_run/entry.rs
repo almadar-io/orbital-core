@@ -736,7 +736,10 @@ impl crate::kernel::Turn<'_> {
         let Traced { delivery, log } = traced;
         self.admit_entry()?;
         let hold = self.hold_host_run(trait_name, entity_id)?;
-        self.kernel().require_payload([(trait_name, event_name)], &mut payload)?;
+        self.kernel().ensure_trait_loaded(trait_name)?;
+        if !delivery.is_some_and(|record| self.posted_maps(trait_name, event_name, record)) {
+            self.kernel().require_payload([(trait_name, event_name)], &mut payload)?;
+        }
         self.kernel().require_sent(delivery)?;
         // EXEC-DIST-9: every delivery into a program-wide trait steps its one instance; placement grants no authority.
         let delivered_in = self.kernel().program_side(trait_name, entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON));

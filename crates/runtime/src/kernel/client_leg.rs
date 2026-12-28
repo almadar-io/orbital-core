@@ -1228,14 +1228,11 @@ impl crate::kernel::Turn<'_> {
         client_id: Option<&str>,
     ) -> EventRequest {
         let UnheardDelivery { listener, event, payload, source } = unheard;
-        let mapped = match listener.payload_mapping.as_deref() {
-            Some(mapping) => {
-                let mut ctx = BindingContextBuilder::new().payload(payload.clone()).now(self.entry_ms() as f64).build();
-                self.meter(&mut ctx);
-                envelope::mapped_listen_payload(&Evaluator::new(), &ctx, Some(mapping), &payload)
-            }
-            None => payload.clone(),
-        };
+        // A failed mapping posts no payload: the host maps again from the delivery record and refuses it (EXEC-QUEUE-3).
+        let ctx = self.listen_mapping_context(&payload, None);
+        let mapped = self
+            .mapped_for_listener(&ctx, &listener.trait_name, listener.payload_mapping.as_deref(), &payload)
+            .unwrap_or(Value::Null);
         // A keyed listener's row is the host's to name (EXEC-STEP-1a): the leg names none and carries no copy of it.
         let keyed = listener.key.is_some();
         let entity_id = entity_id.filter(|_| !keyed);
@@ -1655,6 +1652,7 @@ impl crate::kernel::Turn<'_> {
                     asker_row: None,
                     own: false,
                     seeded: None,
+                    mapping_failed: None,
                 });
                 continue;
             }

@@ -158,6 +158,48 @@
         drop(hold);
     }
 
+    /// A turn run for `session`, parked in `row`'s process on a host ask that holds nothing.
+    fn row_park_for(kernel: &Arc<RuntimeKernel>, session: &str, row: &ProcessId) -> HostParked {
+        let context = Arc::new(crate::kernel::viewer_dispatch::RunContext::at_boundary(Some(Arc::from(session))));
+        let turn = YieldedTurn { continuation: kernel.turn(context).idle_continuation(), held: None, what: "asked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Origin::root() };
+        kernel.park_for_host(&kernel.mailbox_turn(kernel.owner_pool().plain_message(row.clone())), turn, None, false)
+    }
+
+    /// `ana` ends, waited for or not, while rows hold a park run for `ana` and one run for `bob`: each `(ended, abandoned)`.
+    fn row_parks_after_ana_ends(waited: bool) -> [Option<(bool, bool)>; 2] {
+        let kernel = calling_kernel();
+        let rows = [ProcessId::row("Line", "k1"), ProcessId::row("Line", "k2")];
+        let parks = [row_park_for(&kernel, "ana", &rows[0]), row_park_for(&kernel, "bob", &rows[1])];
+        let (ran, end) = std::sync::mpsc::channel();
+        if waited {
+            kernel.end_session_then("ana", Box::new(move |done| ran.send(done).expect("the test listens")));
+            kernel.settle_host_work();
+            assert_eq!(end.try_recv(), Ok(true), "the waited end ran");
+        } else {
+            kernel.free_session("ana");
+        }
+        let seen = rows.map(|row| kernel.owner_pool().procs.with(&row, |proc| proc.host_parks.first().map(|park| (park.ended, park.turn.as_ref().is_some_and(|turn| turn.abandoned)))).flatten());
+        drop(parks);
+        kernel.settle_host_work();
+        seen
+    }
+
+    // EXEC-CONC-9a: an end nobody waits for covers every process that holds a park for it.
+    #[test]
+    fn an_unwaited_session_end_abandons_a_park_a_row_process_holds_for_it() {
+        assert_eq!(row_parks_after_ana_ends(false)[0], Some((true, true)));
+    }
+
+    #[test]
+    fn a_waited_session_end_lets_a_row_s_park_finish() {
+        assert_eq!(row_parks_after_ana_ends(true)[0], Some((false, false)));
+    }
+
+    #[test]
+    fn control_a_session_end_leaves_a_row_s_park_of_another_session() {
+        assert_eq!(row_parks_after_ana_ends(false)[1], Some((false, false)));
+    }
+
     #[test]
     fn work_posted_for_a_parked_ask_stays_admitted_until_its_last_answer_lands() {
         let (dones, admitted) = started(2);

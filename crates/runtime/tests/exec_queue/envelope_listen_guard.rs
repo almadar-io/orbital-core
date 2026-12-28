@@ -2,12 +2,16 @@
 // judges that listener's `when` guard against it before it dispatches, as it would a local listen.
 
 use orbital_core_base::json_value::from_json_value;
-use orbital_core_base::envelope::{Envelope, EnvelopeListen, EnvelopeVerdict, InstanceRef};
+use orbital_core_base::envelope::{DeliverRefusal, DeliverRefusalKind, Envelope, EnvelopeListen, EnvelopeVerdict, InstanceRef};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::{json, Value as Json};
 
 fn kernel() -> std::sync::Arc<RuntimeKernel> {
+    kernel_mapping(Json::Null)
+}
+
+fn kernel_mapping(with: Json) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -19,7 +23,7 @@ fn kernel() -> std::sync::Arc<RuntimeKernel> {
                     "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "PING", { "n": 1 }]] }]
                 } },
                 { "name": "Receiver", "linkedEntity": "Note",
-                  "listens": [{ "event": "PING", "triggers": "RECEIVE", "guard": ["=", "@payload.n", 1], "source": { "kind": "trait", "trait": "Sender" } }],
+                  "listens": [{ "event": "PING", "triggers": "RECEIVE", "guard": ["=", "@payload.n", 1], "payloadMapping": with, "source": { "kind": "trait", "trait": "Sender" } }],
                   "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }, { "name": "heard" }],
                     "transitions": [{ "from": "idle", "to": "heard", "event": "RECEIVE" }]
@@ -50,6 +54,29 @@ fn a_listener_whose_guard_fails_on_the_heard_emit_takes_the_envelope_and_runs_no
     let kernel = kernel();
     assert_eq!(kernel.program_turn().post_envelope(envelope("e1", Some(json!({ "n": 2 })))).wait(), EnvelopeVerdict::Accepted);
     assert_ne!(kernel.program_turn().snapshot_trait("Receiver", None).state, "heard", "the receiver never ran");
+}
+
+/// The envelope a sender whose `with` failed sends: what was heard, and no payload.
+fn unmapped(heard: Json) -> Envelope {
+    let mut sent = envelope("e1", Some(heard));
+    sent.payload = from_json_value(&Json::Null).unwrap();
+    sent
+}
+
+#[test]
+fn an_envelope_whose_listener_cannot_map_what_was_heard_is_rejected_by_name() {
+    let kernel = kernel_mapping(json!({ "n": ["+", 1, "x"] }));
+    assert_eq!(
+        kernel.program_turn().post_envelope(unmapped(json!({ "n": 1 }))).wait(),
+        EnvelopeVerdict::Rejected(DeliverRefusal { kind: DeliverRefusalKind::MappingFailed, id: "e1".into() })
+    );
+    assert_ne!(kernel.program_turn().snapshot_trait("Receiver", None).state, "heard");
+}
+
+#[test]
+fn control_an_envelope_its_guard_refuses_is_taken_whatever_its_mapping() {
+    let kernel = kernel_mapping(json!({ "n": ["+", 1, "x"] }));
+    assert_eq!(kernel.program_turn().post_envelope(unmapped(json!({ "n": 2 }))).wait(), EnvelopeVerdict::Accepted);
 }
 
 #[test]

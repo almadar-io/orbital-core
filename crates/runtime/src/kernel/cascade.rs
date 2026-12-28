@@ -95,6 +95,7 @@ impl RuntimeKernel {
             asker_row: None,
             own: false,
             seeded: None,
+            mapping_failed: None,
         }
     }
 
@@ -540,6 +541,7 @@ impl crate::kernel::Turn<'_> {
                 own: true,
                 on_one_state: false,
                 seeded: None,
+                mapping_failed: None,
             });
         }
         let fanned_before = fanned.len();
@@ -615,7 +617,6 @@ impl crate::kernel::Turn<'_> {
         if listeners.is_empty() {
             return;
         }
-        let evaluator = Evaluator::new();
         let shared = Arc::new(source_payload.clone());
         let ctx = listeners
             .iter()
@@ -628,9 +629,12 @@ impl crate::kernel::Turn<'_> {
             if l.triggers == event && direct_scopes.contains(&l.trait_name) {
                 continue;
             }
-            let mapped = match (&l.payload_mapping, &ctx) {
-                (Some(_), Some(ctx)) => Arc::new(envelope::mapped_listen_payload(&evaluator, ctx, l.payload_mapping.as_deref(), source_payload)),
-                _ => Arc::clone(&shared),
+            let (mapped, mapping_failed) = match (&l.payload_mapping, &ctx) {
+                (Some(_), Some(ctx)) => match self.mapped_for_listener(ctx, &l.trait_name, l.payload_mapping.as_deref(), source_payload) {
+                    Ok(mapped) => (Arc::new(mapped), None),
+                    Err(failed) => (Arc::clone(&shared), Some(Arc::new(failed))),
+                },
+                _ => (Arc::clone(&shared), None),
             };
             debug!(
                 source_trait = %source_trait, event = %event,
@@ -654,6 +658,7 @@ impl crate::kernel::Turn<'_> {
                 asker_row: None,
                 own: false,
                 seeded: None,
+                mapping_failed,
             });
         }
     }

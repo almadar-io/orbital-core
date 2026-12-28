@@ -339,12 +339,9 @@ pub fn map_listen_payload_json(
     let ctx = BindingContextBuilder::new()
         .payload(payload.clone())
         .build();
-    to_json(&mapped_listen_payload(
-        &Evaluator::new(),
-        &ctx,
-        mapping.as_ref(),
-        &payload,
-    ))
+    let mapped = mapped_listen_payload(&Evaluator::new(), &ctx, mapping.as_ref(), &payload)
+        .map_err(|failed| failed.reason())?;
+    to_json(&mapped)
 }
 
 #[cfg(test)]

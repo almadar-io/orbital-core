@@ -270,6 +270,17 @@ impl crate::kernel::Turn<'_> {
         self.collect_listener_targets(&record.source, emitter, &record.event, &sent, &[], &mut fanned);
         fanned.retain(|item| item.trait_name == trait_name && item.event == event);
         fanned.iter_mut().for_each(|item| item.asker = self.thread_session());
+        // The door checked no payload of a delivery a `with` listen hears: each is checked on what it steps with, and
+        // one that breaks the declaration is refused after its `when`, making no row (EXEC-QUEUE-3, EXEC-DIST-17).
+        if self.posted_maps(trait_name, event, record) {
+            for item in fanned.iter_mut().filter(|item| item.mapping_failed.is_none()) {
+                let mut payload = Value::clone(&item.payload);
+                match self.kernel().require_payload([(trait_name, event)], &mut payload) {
+                    Ok(()) => item.payload = std::sync::Arc::new(payload),
+                    Err(error) => item.mapping_failed = Some(std::sync::Arc::new(super::envelope::MappingFailed::Payload(error.to_string()))),
+                }
+            }
+        }
         Some(fanned)
     }
 
@@ -308,6 +319,7 @@ impl crate::kernel::Turn<'_> {
             on_one_state: false,
             own: false,
             seeded: None,
+            mapping_failed: None,
         })
     }
 
@@ -444,11 +456,27 @@ impl crate::kernel::Turn<'_> {
         reason: &str,
         out: &mut Vec<CascadeItem>,
     ) -> Result<Value, KernelError> {
-        let refused = self.refusal_of(trait_name, event, orbital_core_base::envelope::DeliverRefusalKind::KeyInvalid);
+        let kind = orbital_core_base::envelope::DeliverRefusalKind::KeyInvalid;
+        self.refuse_delivery_of(kind, trait_name, event, Some(emitter), reason, out)
+    }
+
+    /// The refusal `kind` of a listener's delivery, queued for `emitter`'s listeners; the error when none hears it.
+    pub(super) fn refuse_delivery_of(
+        &self,
+        kind: orbital_core_base::envelope::DeliverRefusalKind,
+        trait_name: &str,
+        event: &str,
+        emitter: Option<&str>,
+        reason: &str,
+        out: &mut Vec<CascadeItem>,
+    ) -> Result<Value, KernelError> {
+        let refused = self.refusal_of(trait_name, event, kind);
         let before = out.len();
-        let source = self.kernel().emit_source(emitter);
         let payload = refused.payload();
-        self.collect_listener_targets(&source, emitter, DELIVERY_REJECTED, &payload, &[], out);
+        if let Some(emitter) = emitter {
+            let source = self.kernel().emit_source(emitter);
+            self.collect_listener_targets(&source, emitter, DELIVERY_REJECTED, &payload, &[], out);
+        }
         if out.len() == before {
             let message = format!(
                 "delivery of '{}' to {} refused ({}, envelope {}): {reason}; no trait listens for {DELIVERY_REJECTED}",

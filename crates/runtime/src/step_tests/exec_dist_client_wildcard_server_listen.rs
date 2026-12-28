@@ -910,6 +910,88 @@ fn touched(host: &OrbitalSchema, keys: &[&str]) -> (usize, Vec<Option<String>>) 
     (legs, rows)
 }
 
+/// A browser's `ASK_TOUCH` posted to a host whose `Facade` hears it through `listens`, its `TOUCH` requiring a number
+/// `n`: what the host answered, `Facade`'s state on the row, and whether the row `k1` was made.
+fn posted_mapped(mut listens: serde_json::Value, key: Option<&str>) -> (String, Option<String>, bool) {
+    for listen in listens.as_array_mut().unwrap() {
+        listen["event"] = json!("ASK_TOUCH");
+        listen["triggers"] = json!("TOUCH");
+        listen["source"] = json!({ "kind": "any" });
+        if let Some(key) = key {
+            listen["key"] = json!(key);
+        }
+    }
+    let mut schema = serde_json::to_value(keyed_program(json!([["emit", "ASK_TOUCH", { "key": "k1" }]]), listens)).unwrap();
+    schema["orbitals"][1]["traits"][0]["stateMachine"]["events"] =
+        json!([{ "key": "TOUCH", "name": "Touch", "payloadSchema": [{ "name": "n", "type": "number", "required": true }] }]);
+    let program: OrbitalSchema = from_json_value(&schema).unwrap();
+    let browser = crate::support::TestKernel::client().register(program.clone());
+    let mut legs = browser.program_turn().dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1")).unwrap().server_legs;
+    assert_eq!(legs.len(), 1);
+    let host = crate::embed::EmbeddedServer::new(program, crate::support::SCHEDULER).unwrap();
+    host.start("Dash", crate::effects::response::EventRequest { client_id: Some("c1".to_string()), mount: Some(Vec::new()), ..Default::default() }).expect("an empty mount sets the session up");
+    let answered = match host.start("Social", legs.remove(0)) {
+        Ok(crate::embed::ServerProgress::Done(answer)) => format!("{answer:?}"),
+        Ok(_) => panic!("no host ask"),
+        Err(error) => format!("{error:?}"),
+    };
+    let row = key.map(|_| "k1");
+    let state = host.kernel().program_turn().get_state("Facade", row).map(|held| held.current_state.to_string());
+    let made = host.kernel().entity_source().find("SocialRun", "k1").unwrap().is_some();
+    (answered, state, made)
+}
+
+#[test]
+fn a_posted_delivery_the_server_cannot_map_is_refused_by_name_and_makes_no_row() {
+    for key in [None, Some("@payload.key")] {
+        let (answered, state, made) = posted_mapped(json!([{ "payloadMapping": { "n": ["+", 1, "x"] } }]), key);
+        assert!(answered.contains("mapping-failed") && answered.contains("`n`"), "per {key:?}: {answered}");
+        assert_ne!(state.as_deref(), Some("touched"), "per {key:?}");
+        assert!(!made, "per {key:?}");
+    }
+}
+
+#[test]
+fn control_a_posted_delivery_its_guard_refuses_is_not_refused_for_its_mapping() {
+    for key in [None, Some("@payload.key")] {
+        let listens = json!([{ "guard": ["=", "@payload.key", "no"], "payloadMapping": { "n": ["+", 1, "x"] } }]);
+        let (answered, state, made) = posted_mapped(listens, key);
+        assert!(!answered.contains("mapping-failed"), "per {key:?}: {answered}");
+        assert_ne!(state.as_deref(), Some("touched"), "per {key:?}");
+        assert!(!made, "per {key:?}");
+    }
+}
+
+#[test]
+fn a_posted_delivery_is_judged_and_mapped_by_the_listen_whose_when_admits_it() {
+    for key in [None, Some("@payload.key")] {
+        let listens = json!([
+            { "guard": ["=", "@payload.key", "no"], "payloadMapping": { "n": ["+", 1, "x"] } },
+            { "payloadMapping": { "n": 1 } }
+        ]);
+        let (answered, state, _) = posted_mapped(listens, key);
+        assert_eq!(state.as_deref(), Some("touched"), "per {key:?}: {answered}");
+    }
+}
+
+#[test]
+fn a_posted_delivery_is_checked_on_what_the_server_maps() {
+    for key in [None, Some("@payload.key")] {
+        let (answered, state, made) = posted_mapped(json!([{ "payloadMapping": { "n": "one" } }]), key);
+        assert!(answered.contains("Payload validation failed"), "per {key:?}: {answered}");
+        assert_ne!(state.as_deref(), Some("touched"), "per {key:?}");
+        assert!(!made, "per {key:?}");
+    }
+}
+
+#[test]
+fn control_a_posted_delivery_that_maps_steps_its_listener() {
+    for key in [None, Some("@payload.key")] {
+        let (answered, state, _) = posted_mapped(json!([{ "payloadMapping": { "n": 1 } }]), key);
+        assert_eq!(state.as_deref(), Some("touched"), "per {key:?}: {answered}");
+    }
+}
+
 /// The host names the row from what was sent, so a mapping that leaves the key out does not make two messages one.
 #[test]
 fn two_messages_whose_mapping_drops_the_key_step_two_rows() {

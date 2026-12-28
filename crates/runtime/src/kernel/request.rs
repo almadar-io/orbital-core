@@ -664,10 +664,13 @@ impl crate::kernel::Turn<'_> {
                 let refusal = orbital_core_base::failure::Refusal::TRAIT_NOT_FOUND;
                 return Err(RequestFailure::of(refusal.code, refusal.status, format!("Trait not found: {trait_name}")));
             }
-            if let Some(rejected) = rejected(&[(trait_name.as_str(), request.event.as_str())]) {
+            let delivery = request.delivery.clone().map(|delivery| delivery.resolved(request.payload.as_ref()));
+            // A posted delivery a `with` listen hears is checked by its owner, on what that mapping makes (EXEC-QUEUE-3).
+            let mapped_there = delivery.as_ref().is_some_and(|record| self.posted_maps(&trait_name, &request.event, record));
+            if let Some(rejected) = (!mapped_there).then(|| rejected(&[(trait_name.as_str(), request.event.as_str())])).flatten() {
                 return Ok(Opened::Answered(Box::new(rejected)));
             }
-            RequestPlan::Targeted { trait_name, delivery: request.delivery.clone().map(|delivery| delivery.resolved(request.payload.as_ref())) }
+            RequestPlan::Targeted { trait_name, delivery }
         } else {
             let handlers = match request.traits.as_ref() {
                 Some(declared) => declared.iter().map(|carried| carried.r#trait.clone()).collect(),

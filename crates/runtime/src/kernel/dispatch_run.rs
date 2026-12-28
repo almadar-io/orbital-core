@@ -157,6 +157,28 @@ struct SeedPlan {
     program: bool,
 }
 
+/// What the owner made of a posted delivery its `when` admitted (EXEC-QUEUE-3).
+enum Posted {
+    /// No `with` is the server's to apply: the payload stays as it arrived.
+    AsSent,
+    /// The admitting listen's `with` over what was sent, checked against the trigger's declaration.
+    Mapped(Arc<Value>),
+    Unmapped(Arc<crate::kernel::envelope::MappingFailed>),
+}
+
+impl Posted {
+    fn apply(self, item: &mut CascadeItem) {
+        match self {
+            Posted::AsSent => {}
+            Posted::Mapped(payload) => {
+                item.payload = payload;
+                item.mapping_failed = None;
+            }
+            Posted::Unmapped(failed) => item.mapping_failed = Some(failed),
+        }
+    }
+}
+
 struct SeedRun {
     eid: String,
     event_name: String,
@@ -486,9 +508,11 @@ impl crate::kernel::Turn<'_> {
             ));
             // The receiving listener's `when` guard, judged here against the emit it heard (EXEC-QUEUE-9): a guard that
             // does not pass takes the envelope and runs nothing, as a local listen does (owner 2026-11-12, G-ORB-325).
-            if !kernel.envelope_listen_passes(envelope)? {
-                tracing::debug!(envelope = %envelope.id, event = %envelope.event, "envelope:listen-guard-blocked");
-                *judged.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(EnvelopeVerdict::Accepted);
+            if let Some(verdict) = kernel.judge_envelope(envelope, &admitted.targets)? {
+                if matches!(verdict, EnvelopeVerdict::Rejected(_)) {
+                    release_admission(&admission);
+                }
+                *judged.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(verdict);
                 return Ok(Progress::Done(Vec::new()));
             }
             let run = kernel.run_of_envelope(envelope.event.clone(), envelope.payload.clone(), admitted)?;
@@ -496,41 +520,58 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    /// Whether the listener `envelope` was sent to passes its `when` guard; an envelope naming no heard emit, or a
-    /// listener with no guard, passes.
-    fn envelope_listen_passes(&self, envelope: &Envelope) -> Result<bool, KernelError> {
+    /// The verdict that ends `envelope` before it runs, when its listener's `when`, `with` or payload says so
+    /// (EXEC-QUEUE-3, -9). The listen judged is the first of its input whose `when` admits what was heard.
+    fn judge_envelope(&self, envelope: &Envelope, targets: &[String]) -> Result<Option<EnvelopeVerdict>, KernelError> {
+        let unchecked = || super::envelope::listen_unmapped(envelope).then(|| self.envelope_payload_refusal(envelope, targets)).flatten();
         let (Some(listen), Some(source_trait), Some(target)) =
             (&envelope.listen, envelope.from.trait_name.as_deref(), envelope.to.trait_name.as_deref())
         else {
-            return Ok(true);
+            return Ok(unchecked());
         };
         let source = self.kernel().emit_source(source_trait);
-        let Some(guard) = self.kernel()
-            .program()
-            .listeners
-            .matching(&listen.event, &source)
-            .into_iter()
-            .find(|l| l.trait_name == target && l.triggers == envelope.event)
-            .and_then(|l| l.guard)
-        else {
-            return Ok(true);
+        let mut heard = self.kernel().program().listeners.matching(&listen.event, &source);
+        heard.retain(|l| l.trait_name == target && l.triggers == envelope.event);
+        if heard.is_empty() {
+            return Ok(unchecked());
+        }
+        let mut admitted = None;
+        for candidate in &heard {
+            let Some(guard) = candidate.guard.as_deref() else {
+                admitted = Some(candidate);
+                break;
+            };
+            let Ok(viewer) = self.arm_user_value(None, None) else {
+                break;
+            };
+            let from = self
+                .current_state_of(target, None)
+                .ok_or_else(|| KernelError::Internal(format!("listening trait {target} has no state")))?;
+            let passes = self.listen_guard_passes(crate::kernel::ListenGuard {
+                guard,
+                trait_name: target,
+                row: crate::process_result::RUNTIME_SINGLETON,
+                source_payload: &listen.payload,
+                from: &from,
+                now: self.stamp_now(),
+                user: &viewer,
+                view: &crate::kernel::DispatchView::default(),
+            })?;
+            if passes {
+                admitted = Some(candidate);
+                break;
+            }
+        }
+        let Some(admitted) = admitted else {
+            tracing::debug!(envelope = %envelope.id, event = %envelope.event, "envelope:listen-guard-blocked");
+            return Ok(Some(EnvelopeVerdict::Accepted));
         };
-        let Ok(viewer) = self.arm_user_value(None, None) else {
-            return Ok(false);
-        };
-        let from = self
-            .current_state_of(target, None)
-            .ok_or_else(|| KernelError::Internal(format!("listening trait {target} has no state")))?;
-        self.listen_guard_passes(crate::kernel::ListenGuard {
-            guard: &guard,
-            trait_name: target,
-            row: crate::process_result::RUNTIME_SINGLETON,
-            source_payload: &listen.payload,
-            from: &from,
-            now: self.stamp_now(),
-            user: &viewer,
-            view: &crate::kernel::DispatchView::default(),
-        })
+        // A `with` always makes an object: no payload means its sender could not map what was heard.
+        if envelope.payload.is_null() && admitted.payload_mapping.is_some() {
+            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, envelope = %envelope.id, event = %envelope.event, "envelope:mapping-failed");
+            return Ok(Some(EnvelopeVerdict::Rejected(DeliverRefusal { kind: DeliverRefusalKind::MappingFailed, id: envelope.id.clone() })));
+        }
+        Ok(unchecked())
     }
 
     #[cfg(test)]
@@ -544,8 +585,12 @@ impl crate::kernel::Turn<'_> {
             Ok(admitted) => admitted,
             Err(verdict) => return InboundStart::Declined(verdict),
         };
-        let run = match self.run_of_envelope(envelope.event, envelope.payload, admitted) {
-            Ok(run) => run,
+        match self.judge_envelope(&envelope, &admitted.targets) {
+            Ok(Some(verdict)) => return InboundStart::Declined(verdict),
+            Ok(None) => {}
+            Err(error) => return InboundStart::Admitted(Box::new(Err(error.into()))),
+        }
+        let run = match self.run_of_envelope(envelope.event, envelope.payload, admitted) {            Ok(run) => run,
             Err(error) => return InboundStart::Admitted(Box::new(Err(error.into()))),
         };
         InboundStart::Admitted(Box::new(self.drive_entry(RuntimeKernel::continuation_of(run))))

@@ -56,6 +56,7 @@ impl SentUnit {
             asker_row: None,
             own: false,
             seeded: None,
+            mapping_failed: None,
         };
         let at = row.map(|row| Box::new((trait_name.to_string(), row.to_string())));
         SentUnit { item, at, steps: 0, memory: Default::default(), context, ticket: None }
@@ -82,6 +83,7 @@ impl SentUnit {
             asker_row: None,
             own: false,
             seeded: None,
+            mapping_failed: None,
         };
         SentUnit { item, at: Some(Box::new((trait_name.to_string(), row.to_string()))), steps: 0, memory: Default::default(), context: Arc::default(), ticket: None }
     }
@@ -1313,7 +1315,7 @@ impl OwnerPool {
     /// Take the first event delivery out of `id`'s mailbox: its event and payload. An event named in `except` is skipped and stays. Calls, resumes and the rest stay.
     pub(crate) fn take_event(&self, id: &ProcessId, except: &[String]) -> Option<(String, Value)> {
         let opener = self.held_for_opener.load(std::sync::atomic::Ordering::Acquire);
-        let delivery = |message: &OwnerMessage| matches!(message, OwnerMessage::Deliver(sent) if !except.contains(&sent.item.event));
+        let delivery = |message: &OwnerMessage| matches!(message, OwnerMessage::Deliver(sent) if !except.contains(&sent.item.event) && sent.item.mapping_failed.is_none());
         let Queued { message: taken, owed, .. } = self.procs.with(id, |proc| {
             if opener {
                 let at = proc.opener_mail.iter().position(delivery)?;

@@ -110,6 +110,7 @@ impl RuntimeKernel {
             asker_row: None,
             own: false,
             seeded: None,
+            mapping_failed: None,
         }
     }
 
@@ -137,7 +138,8 @@ impl RuntimeKernel {
                 };
             }
             UnitReply::Refused(_) | UnitReply::Cut { .. } => return VecDeque::new(),
-            UnitReply::Blocked { quiet, settled } => {
+            UnitReply::Blocked { quiet, settled, refused } => {
+                queued.extend(refused.iter().map(|item| (item.trait_name.clone(), row_of(item))));
                 let quiet = quiet.take();
                 Self::row_drops_of(quiet.as_ref().map(|(t, r)| (t.as_str(), r.as_str())), std::mem::take(settled), &called.sender_row)
             }
@@ -279,8 +281,12 @@ impl RuntimeKernel {
     /// its state: it waits for the instance's next state change (EXEC-QUEUE-12). A guard that blocked an arm, a
     /// completion, a lifecycle event and a trait's own emit to itself are not.
     fn is_postponed_delivery(&self, item: &CascadeItem, result: &ProcessEventResult) -> bool {
-        result.guards.is_empty()
-            && !item.completion
+        result.guards.is_empty() && Self::postponable(item)
+    }
+
+    /// Whether `item` waits for a state change when its state has no arm for it.
+    fn postponable(item: &CascadeItem) -> bool {
+        !item.completion
             && item.repaint.is_none()
             && item.event != keyed_rows::ROW_INIT_EVENT
             && !orbital_core_base::events::is_bus_excluded_event(&item.event)
@@ -606,31 +612,70 @@ impl crate::kernel::Turn<'_> {
     /// Whether a posted message a browser-run emitter sent steps `trait_name`: the `when` of the listen that heard it, which
     /// the browser leaves to the owner of the listener's state (EXEC-QUEUE-3, EXEC-DIST-17). A listener the browser runs was
     /// judged there; a request no listen names is no delivery.
-    fn posted_listen_admits(&self, trait_name: &str, row: &str, event: &str, delivery: &Value, view: &crate::kernel::DispatchView) -> Result<bool, Fault> {
-        if self.kernel().effect_executor.environment().is_client() || self.kernel().browser_placed(trait_name) {
-            return Ok(true);
+    /// `None` when the posted `when` refuses. Else what the server's mapping, by the first listen that admits, makes of
+    /// what was sent: the one result its payload check and its step both use.
+    fn judge_posted(&self, trait_name: &str, row: &str, event: &str, delivery: &Value, view: &crate::kernel::DispatchView) -> Result<Option<Posted>, Fault> {
+        let Some(record) = DeliveryRecord::from_value(delivery) else { return Ok(Some(Posted::AsSent)) };
+        let heard = self.posted_listens(trait_name, event, &record);
+        if heard.is_empty() {
+            return Ok(Some(Posted::AsSent));
         }
-        let Some(record) = DeliveryRecord::from_value(delivery) else { return Ok(true) };
-        let Some(emitter) = record.source.r#trait.as_deref() else { return Ok(true) };
-        if self.kernel().trait_dispatch_mode(emitter) != Some(DispatchMode::HybridClientOnly) {
-            return Ok(true);
-        }
-        let mut heard = self.program().listeners.matching(&record.event, &record.source);
-        heard.retain(|l| l.trait_name == trait_name && l.triggers == event);
-        if heard.iter().any(|l| l.guard.is_none()) || heard.is_empty() {
-            return Ok(true);
-        }
-        let viewer = self.arm_user_value(None, None)?;
-        let Some(from) = self.current_state_of(trait_name, Some(row)) else { return Ok(false) };
-        let sent = record.payload.unwrap_or(Value::Null);
-        let _steps = self.enter_unit_steps(trait_name, event, row);
-        for guard in heard.iter().filter_map(|l| l.guard.as_deref()) {
+        let sent = record.payload.clone().unwrap_or(Value::Null);
+        let mut admitted = None;
+        for listen in &heard {
+            let Some(guard) = listen.guard.as_deref() else {
+                admitted = Some(listen);
+                break;
+            };
+            let viewer = self.arm_user_value(None, None)?;
+            let Some(from) = self.current_state_of(trait_name, Some(row)) else { return Ok(None) };
+            let _steps = self.enter_unit_steps(trait_name, event, row);
             let at = crate::kernel::ListenGuard { guard, trait_name, row, source_payload: &sent, from: &from, now: self.stamp_now(), user: &viewer, view };
             if self.listen_guard_passes(at)? {
-                return Ok(true);
+                admitted = Some(listen);
+                break;
             }
         }
-        Ok(false)
+        let Some(listen) = admitted else { return Ok(None) };
+        if !heard.iter().any(|l| l.payload_mapping.is_some()) {
+            return Ok(Some(Posted::AsSent));
+        }
+        let ctx = self.listen_mapping_context(&sent, None);
+        let mut mapped = match self.mapped_for_listener(&ctx, trait_name, listen.payload_mapping.as_deref(), &sent) {
+            Ok(mapped) => mapped,
+            Err(failed) => return Ok(Some(Posted::Unmapped(Arc::new(failed)))),
+        };
+        self.kernel().require_payload([(trait_name, event)], &mut mapped).map_err(Fault::Kernel)?;
+        Ok(Some(Posted::Mapped(Arc::new(mapped))))
+    }
+
+    /// Whether `trait_name` in `state` has a transition on `event`.
+    fn has_arm(&self, trait_name: &str, state: &str, event: &str) -> bool {
+        self.program().trait_definitions.get(trait_name).is_some_and(|definition| {
+            orbital_core_eval::state_machine::core::StateMachineCore::find_transitions_from_state(&definition.state_machine, state)
+                .iter()
+                .any(|arm| arm.event == event)
+        })
+    }
+
+    /// Whether a delivery whose `with` failed, reaching a row not made yet, is refused without making it. One the row's
+    /// first state would postpone waits instead (EXEC-QUEUE-14).
+    fn refuses_unmade(&self, trait_name: &str, event: &str, postponable: bool) -> bool {
+        !(postponable && self.kernel().get_initial_state(trait_name).is_some_and(|initial| !self.has_arm(trait_name, &initial, event)))
+    }
+
+    /// The refusal of a delivery whose listen's `with` failed (EXEC-QUEUE-3): queued for its emitter's listeners. With
+    /// none, or for a `DELIVERY_REJECTED` delivery itself, the dispatch fails naming the field.
+    fn refuse_mapping(&self, item: &CascadeItem, failed: &crate::kernel::envelope::MappingFailed, out: &mut Vec<CascadeItem>) -> Result<(), KernelError> {
+        if let crate::kernel::envelope::MappingFailed::Payload(refusal) = failed {
+            return Err(KernelError::PayloadInvalid(refusal.clone()));
+        }
+        let reason = failed.reason();
+        tracing::warn!(trait_name = %item.trait_name, event = %item.event, %reason, "delivery:mapping-failed");
+        let rejected_itself = emitted_event(&item.delivery) == Some(orbital_core_base::envelope::DELIVERY_REJECTED);
+        let emitter = RuntimeKernel::delivery_emitter(item).filter(|_| !rejected_itself);
+        let kind = orbital_core_base::envelope::DeliverRefusalKind::MappingFailed;
+        self.refuse_delivery_of(kind, &item.trait_name, &item.event, emitter.as_deref(), &reason, out).map(|_| ())
     }
 
     /// Whether a seed of `event` to `trait_name` at `row` makes that keyed row when it is absent (EXEC-STEP-1a).
@@ -641,16 +686,22 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// A sent or called seed at its owner: `None` when its posted `when` refuses it, else whether its row is to be made.
-    fn seed_at_owner(&self, item: &CascadeItem, first: bool, row: &str, view: &crate::kernel::DispatchView) -> Result<Option<bool>, Fault> {
-        if first && !self.posted_listen_admits(&item.trait_name, row, &item.event, &item.delivery, view)? {
-            return Ok(None);
+    /// A sent or called seed at its owner: `None` when its posted `when` refuses it, else whether its row is to be made
+    /// and what the owner made of its payload.
+    fn seed_at_owner(&self, item: &CascadeItem, first: bool, row: &str, view: &crate::kernel::DispatchView) -> Result<Option<(bool, Posted)>, Fault> {
+        let mut posted = Posted::AsSent;
+        if first {
+            let Some(judged) = self.judge_posted(&item.trait_name, row, &item.event, &item.delivery, view)? else {
+                return Ok(None);
+            };
+            posted = judged;
         }
-        Ok(Some(
-            // A held instance has its row: its store is not asked, which may be waiting on this very process.
-            self.seed_names_row(&item.trait_name, row, &item.event)
-                && self.keyed_instance_missing(&item.trait_name, row)
-                && self.keyed_row_absent(&item.trait_name, row)?,
-        ))
+        // A held instance has its row: its store is not asked, which may be waiting on this very process.
+        let absent = self.seed_names_row(&item.trait_name, row, &item.event)
+            && self.keyed_instance_missing(&item.trait_name, row)
+            && self.keyed_row_absent(&item.trait_name, row)?;
+        let unmade = matches!(posted, Posted::Unmapped(_)) && self.refuses_unmade(&item.trait_name, &item.event, RuntimeKernel::postponable(item));
+        Ok(Some((absent && !unmade, posted)))
     }
 
     pub(super) fn step_seed(
@@ -705,6 +756,14 @@ impl crate::kernel::Turn<'_> {
                             }
                             asked = true;
                             if self.keyed_row_absent(scope, eid)? && self.keyed_instance_missing(scope, eid) {
+                                // A posted delivery refused for its mapping makes no row (EXEC-QUEUE-3).
+                                if *scope == seed_scopes[0] && !*heard {
+                                    let view = memory.view(&keyed_rows::memory_scope(scope, eid, true), seed_delivery);
+                                    match self.judge_posted(scope, eid, event_name, seed_delivery, &view)? {
+                                        Some(Posted::Unmapped(_)) if self.refuses_unmade(scope, event_name, true) => break,
+                                        _ => {}
+                                    }
+                                }
                                 self.create_keyed_row(scope, eid)?;
                                 inits.push_back(RuntimeKernel::row_init(scope, eid.to_string()));
                             }
@@ -780,6 +839,7 @@ impl crate::kernel::Turn<'_> {
                                 asker,
                                 own: false,
                                 seeded: Some(PostedSeed::sent(*idx == 0)),
+                                mapping_failed: None,
                             };
                             match owner {
                                 super::owners::UnitOwner::Send(pool, to) => {
@@ -814,10 +874,46 @@ impl crate::kernel::Turn<'_> {
                     }
                     let remembered = keyed_rows::memory_scope(scope, eid, self.kernel().is_keyed_row(scope, eid));
                     let view = memory.view(&remembered, seed_delivery);
-                    if *idx == 0 && !*heard && tick.is_none() && contained.is_none() && !self.posted_listen_admits(scope, eid, event_name, seed_delivery, &view)? {
-                        debug!(trait_name = %scope, event = %event_name, "request:listen-guard-blocked");
-                        *idx = seed_scopes.len();
-                        return Ok(Flow::More);
+                    if *idx == 0 && !*heard && tick.is_none() && contained.is_none() {
+                        match self.judge_posted(scope, eid, event_name, seed_delivery, &view)? {
+                            None => {
+                                debug!(trait_name = %scope, event = %event_name, "request:listen-guard-blocked");
+                                *idx = seed_scopes.len();
+                                return Ok(Flow::More);
+                            }
+                            Some(Posted::AsSent) => {}
+                            Some(Posted::Mapped(mapped)) => *payload = mapped,
+                            // It runs as the delivery it is, so it waits or is refused as any other (EXEC-QUEUE-14).
+                            Some(Posted::Unmapped(failed)) => {
+                                let item = CascadeItem {
+                                    trait_name: scope.clone(),
+                                    event: event_name.clone(),
+                                    payload: Arc::clone(payload),
+                                    delivery: Arc::clone(seed_delivery),
+                                    source_payload: Arc::clone(payload),
+                                    listen_guard: None,
+                                    // A delivery that will be refused fans nothing out.
+                                    fans_out: false,
+                                    on_one_state: false,
+                                    repaint: None,
+                                    completion: false,
+                                    listen_key: None,
+                                    row: Some(eid.clone()),
+                                    asker: None,
+                                    asker_row: None,
+                                    own: false,
+                                    // Its posted `when` is judged again when a postponed one is released (EXEC-QUEUE-3).
+                                    seeded: Some(PostedSeed::sent(*idx == 0)),
+                                    mapping_failed: Some(failed),
+                                };
+                                let mut main = Cascade::new(VecDeque::from([item]));
+                                if let Some(owed) = owed.take() {
+                                    main.drops.extend(owed.0);
+                                }
+                                *stage = Stage::Main(main);
+                                return Ok(Flow::More);
+                            }
+                        }
                     }
                     *heard = true;
                     self.note_step(scope, memory.delivered(), own.iter().chain(fanned.iter()));
@@ -894,6 +990,7 @@ impl crate::kernel::Turn<'_> {
                             own: false,
                             // The posted `when` is judged again when it is processed (EXEC-QUEUE-3).
                             seeded: Some(PostedSeed::sent(*idx == 0)),
+                            mapping_failed: None,
                         };
                         if self.kernel().is_postponed_delivery(&waiting, r) {
                             debug!(trait_name = %scope, row = %eid, event = %event_name, state = %r.previous_state, owner = ?self.owner_index(), "delivery:postponed");
@@ -1186,7 +1283,10 @@ impl crate::kernel::Turn<'_> {
             let keyed = self.kernel().is_keyed_row(&item.trait_name, &row);
             let view = memory.view(&keyed_rows::memory_scope(&item.trait_name, &row, keyed), &item.delivery);
             let makes = match self.seed_at_owner(&item, first, &row, &view) {
-                Ok(Some(makes)) => makes,
+                Ok(Some((makes, posted))) => {
+                    posted.apply(&mut item);
+                    makes
+                }
                 Ok(None) => return Ok(true),
                 Err(fault) => {
                     cascade.queue.push_front(item);
@@ -1303,7 +1403,8 @@ impl crate::kernel::Turn<'_> {
                             false
                         }
                     };
-                    let missing = here && self.keyed_instance_missing(&item.trait_name, &row);
+                    let unmade = item.mapping_failed.is_some() && self.refuses_unmade(&item.trait_name, &item.event, RuntimeKernel::postponable(&item));
+                    let missing = here && !unmade && self.keyed_instance_missing(&item.trait_name, &row);
                     if missing {
                         let mut refused = Vec::new();
                         let made = {
@@ -1503,7 +1604,10 @@ impl crate::kernel::Turn<'_> {
         let unjudged = seeded.filter(|seed| !seed.placed);
         let makes = match unjudged {
             Some(PostedSeed { first, .. }) => match self.seed_at_owner(&item, first, &called.row, &called.view) {
-                Ok(Some(makes)) => makes,
+                Ok(Some((makes, posted))) => {
+                    posted.apply(&mut item);
+                    makes
+                }
                 Ok(None) => {
                     called.reply(Ok(UnitReply::Refused(Vec::new())), Vec::new());
                     return Ok(Flow::Done);
@@ -1517,7 +1621,10 @@ impl crate::kernel::Turn<'_> {
                     return Ok(Flow::Done);
                 }
             },
-            None => called.creates && self.keyed_instance_missing(&item.trait_name, &called.row),
+            None => {
+                let unmade = item.mapping_failed.is_some() && self.refuses_unmade(&item.trait_name, &item.event, RuntimeKernel::postponable(&item));
+                called.creates && !unmade && self.keyed_instance_missing(&item.trait_name, &called.row)
+            }
         };
         item.seeded = item.seeded.map(PostedSeed::placed);
         if makes {
@@ -1705,10 +1812,28 @@ impl crate::kernel::Turn<'_> {
                     if from.is_some() {
                         self.hop_guard_refused(&item);
                     }
-                    let quiet = keyed.then(|| (item.trait_name.clone(), row.clone()));
-                    return Ok(UnitReply::Blocked { quiet, settled: self.take_settled_rows() });
+                    let unmade = item.mapping_failed.is_some() && self.keyed_instance_missing(&item.trait_name, &row);
+                    let quiet = (keyed && !unmade).then(|| (item.trait_name.clone(), row.clone()));
+                    return Ok(UnitReply::Blocked { quiet, settled: self.take_settled_rows(), refused: Vec::new() });
                 }
                 Ok(true) => {}
+            }
+        }
+        // EXEC-QUEUE-3: a failed `with` refuses the delivery its `when` admitted. One its state has no arm for waits
+        // first and is judged when released (EXEC-QUEUE-14).
+        if let Some(failed) = item.mapping_failed.clone() {
+            let waits = RuntimeKernel::postponable(&item) && from.as_deref().is_some_and(|from| !self.has_arm(&item.trait_name, from, &item.event));
+            if !waits {
+                let mut refused = Vec::new();
+                if let Err(error) = self.refuse_mapping(&item, &failed, &mut refused) {
+                    return Err(UnitFailed { fault: error.into(), requeue: None });
+                }
+                for sent in refused.iter_mut().filter(|sent| sent.asker.is_none()) {
+                    sent.asker = works_for.clone();
+                    sent.asker_row = works_row.clone();
+                }
+                let quiet = (keyed && !self.keyed_instance_missing(&item.trait_name, &row)).then(|| (item.trait_name.clone(), row.clone()));
+                return Ok(UnitReply::Blocked { quiet, settled: self.take_settled_rows(), refused });
             }
         }
         // EXEC-STEP-1a: a `$MOUNT .. per` delivery its `when` let through names the row this viewer's page has open.
@@ -1956,7 +2081,8 @@ impl crate::kernel::Turn<'_> {
                 cascade.queue.extend(items);
                 return Ok(true);
             }
-            Ok(UnitReply::Blocked { quiet, settled }) => {
+            Ok(UnitReply::Blocked { quiet, settled, refused }) => {
+                cascade.queue.extend(refused);
                 cascade.drops = RuntimeKernel::row_drops_of(quiet.as_ref().map(|(t, r)| (t.as_str(), r.as_str())), settled, outer_eid);
                 return Ok(true);
             }
@@ -2068,8 +2194,9 @@ struct RunChain<'a> {
 enum UnitReply {
     /// The called unit's row was refused at `@create`: the refusal for the emitter's listeners.
     Refused(Vec<CascadeItem>),
-    /// The listener's `when` guard did not pass: the row's quiet check, if keyed, and the rows whose asks settled.
-    Blocked { quiet: Option<(String, String)>, settled: Vec<(String, String)> },
+    /// The listener's `when` guard did not pass, or its `with` failed: the row's quiet check, if keyed, the rows whose
+    /// asks settled, and the refusal for the emitter's listeners.
+    Blocked { quiet: Option<(String, String)>, settled: Vec<(String, String)>, refused: Vec<CascadeItem> },
     /// The called unit created its row and stepped the row's `ROW_INIT` (`init`) ahead of the delivery (EXEC-SEED-2).
     Initialised { init: Box<Result<UnitReply, UnitFailed>>, then: InitThen },
     /// The dispatch reached its cap at this delivery.

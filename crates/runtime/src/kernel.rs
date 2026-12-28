@@ -289,6 +289,8 @@ struct CascadeItem {
     on_one_state: bool,
     /// A dispatch's seed sent to its owner, which judges and makes it there (EXEC-STEP-1a).
     seeded: Option<PostedSeed>,
+    /// The listen's `with` failed: the delivery is refused when its step would run (EXEC-QUEUE-3).
+    mapping_failed: Option<Arc<envelope::MappingFailed>>,
 }
 
 #[derive(Clone, Copy)]
