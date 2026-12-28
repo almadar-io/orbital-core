@@ -592,7 +592,7 @@ impl crate::kernel::Turn<'_> {
         let drew = result.drew.as_deref().map(|drew| drew.redraws.as_slice()).unwrap_or_default();
         let (drawing, scopes) = self.watched_drawing(trait_name, result.event.as_deref().unwrap_or(event), reader, &ctx, drew)?;
         let unresolved = drew.iter().map(|redraw| EffectResult::executed(Effect::RenderUi { slot: redraw.slot.clone(), content: redraw.content.clone() })).collect();
-        let Painted { drawn, sources, mut effect_results } = self.paint((trait_name, event, row), unresolved, scopes, Some(&drawing), &ctx)?;
+        let Painted { drawn, sources, mut effect_results, .. } = self.paint((trait_name, event, row), unresolved, scopes, Some(&drawing), &ctx)?;
         self.stamp_render_fields(trait_name, &mut effect_results);
         self.record_renders(trait_name, row, sources, &mut effect_results, drawn.as_ref().unwrap_or(&ctx), Some(&drawing));
         Ok(effect_results)

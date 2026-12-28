@@ -60,6 +60,7 @@
   "error.traitMountFailed": "تعذّر بدء {{trait}}",
   "error.serverRefused": "رفض الخادم هذه الصفحة",
   "error.retry": "حاول مرة أخرى",
+  "error.noAnswer": "لم يصلنا رد. حاول مرة أخرى لإعادة تحميل الصفحة.",
   "error.notFound": "غير موجود",
   "error.loadFailed": "فشل التحميل: {{message}}",
   "error.configMissing": "لم يتم العثور على الإعداد: {{id}}",

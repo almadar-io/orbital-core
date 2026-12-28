@@ -2135,3 +2135,30 @@ fn control_a_pageless_program_that_embeds_nothing_names_none_at_start() {
     let core = opened(client_render_ui_schema());
     assert!(!core.is_embedded("RenderTrait"));
 }
+
+fn unapplied_frame(notice: Option<crate::client::client_kernel::FailedNotice>) -> ClientOut {
+    ClientOut::Failed {
+        input: 0,
+        orbital: None,
+        trait_name: None,
+        event: None,
+        message: "offline".to_string(),
+        cause: None,
+        notice,
+        item: Some(crate::client::client_kernel::FeedFolded::Dispatch { orbital: "Main".into(), trait_name: None, event: "X".into(), payload: None }),
+    }
+}
+
+#[test]
+fn an_unanswered_live_frame_states_the_notice() {
+    let mut core = ClientCore::new(peer_buttons_schema(), None, crate::support::SCHEDULER);
+    core.fold(unapplied_frame(Some(crate::client::client_kernel::FailedNotice { message_key: "error.noAnswer" })), 0);
+    assert!(core.notice.is_some());
+}
+
+#[test]
+fn control_a_frame_refused_for_another_reason_states_none() {
+    let mut core = ClientCore::new(peer_buttons_schema(), None, crate::support::SCHEDULER);
+    core.fold(unapplied_frame(None), 0);
+    assert!(core.notice.is_none());
+}

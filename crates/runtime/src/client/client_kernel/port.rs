@@ -12,7 +12,7 @@ use super::{Beginning, ClientKernel, Flight};
 use crate::client::bridge::{plan_reseed, resync_leg, ByTopology, HostTopology, SessionHeld};
 use crate::client::feed::{self, Seen};
 use crate::client::http::{BridgeError, FeedItem};
-use crate::client::refusal::{answer_of_leg, topology_of_register};
+use crate::client::refusal::{answer_of_leg, got_no_answer, topology_of_register};
 use crate::effects::frame_delta::FrameIdentity;
 use crate::effects::response::{EventRequest, EventResponse, LegResidence, MountSeed, PageSight, TransitionRejection};
 use orbital_core_base::dispatch_mode::DispatchMode;
@@ -38,8 +38,8 @@ pub enum LegAnswer {
     Answered { status: u16, body: String },
     /// No answer came: the network failed.
     Unreachable { message: String },
-    /// Answering [`ClientOut::Register`] only: this client has no host (a preview, an offline page). It paints and posts
-    /// nothing; every planned leg is dropped.
+    /// This client has no host. Answering [`ClientOut::Register`] (a preview, an offline page): it paints and posts
+    /// nothing; every planned leg is dropped. Answering a post: that leg needs a server this page does not have.
     NoHost,
 }
 
@@ -214,6 +214,8 @@ pub enum ClientIn {
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         subject: Option<String>,
     },
+    /// Mount the open page again, as a new mount.
+    Reopen,
     /// Return to the page visited before the current one, with its params (a system back).
     Back,
     /// Open the entry before the current page in its orbital's trail (`navigate-back`); nothing when there is none.
@@ -349,10 +351,16 @@ pub enum ClientOut {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         cause: Option<FailedCause>,
+        /// Set when a post got no usable answer: what the person is told, with [`ClientIn::Reopen`] behind its button.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        notice: Option<FailedNotice>,
         #[serde(skip_serializing_if = "Option::is_none")]
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         item: Option<FeedFolded>,
     },
+    /// A request made after a [`FailedNotice`] succeeded: the host takes the notice away.
+    NoticeCleared { input: u64 },
     /// How many milliseconds after the last [`ClientPort::run`]'s instant to post [`ClientIn::Wake`]; `None` while
     /// nothing timed is ever due. `picture`: a `"frame"` tick waits, so post one as the host draws its next picture too,
     /// whichever comes first (EXEC-TICK-11).
@@ -418,6 +426,7 @@ impl ClientIn {
             | ClientIn::NavLabel { .. }
             | ClientIn::NavItems { .. }
             | ClientIn::Location { .. }
+            | ClientIn::Reopen
             | ClientIn::HostAsked { .. }
             | ClientIn::Emit { .. } => true,
             ClientIn::Registered { .. }
@@ -443,7 +452,7 @@ impl ClientOut {
     }
 
     fn failed(input: u64, orbital: Option<String>, message: String) -> Self {
-        ClientOut::Failed { input, orbital, trait_name: None, event: None, message, cause: None, item: None }
+        ClientOut::Failed { input, orbital, trait_name: None, event: None, message, cause: None, notice: None, item: None }
     }
 
     /// [`Self::failed`] for `error`, naming the refusal or the missing answer that caused it.
@@ -453,7 +462,16 @@ impl ClientOut {
             BridgeError::Network(message) => Some(FailedCause::Unreachable { message: message.clone() }),
             _ => None,
         };
-        ClientOut::Failed { input, orbital, trait_name: None, event: None, message: error.to_string(), cause, item: None }
+        ClientOut::Failed { input, orbital, trait_name: None, event: None, message: error.to_string(), cause, notice: None, item: None }
+    }
+
+    /// [`Self::failed_by`] for a post's outcome: with the notice when it got no usable answer.
+    fn unanswered(input: u64, orbital: Option<String>, error: &BridgeError) -> Self {
+        let mut out = Self::failed_by(input, orbital, error);
+        if let ClientOut::Failed { notice, .. } = &mut out {
+            *notice = got_no_answer(error).then_some(FailedNotice { message_key: "error.noAnswer" });
+        }
+        out
     }
 }
 
@@ -585,6 +603,14 @@ impl Pages {
             })
             .collect()
     }
+}
+
+/// What a person is told when a post got no usable answer: a UI string key every host translates.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedNotice {
+    pub message_key: &'static str,
 }
 
 /// Why a post failed.
@@ -852,6 +878,19 @@ struct PortState {
     trace: Option<PortTrace>,
     /// The operation of each input still open, while hops are on.
     ops: HashMap<u64, OpId>,
+    /// The notice standing, if one is.
+    noticed: Option<Noticed>,
+    /// The input of the last mount begun.
+    mounting: Option<u64>,
+}
+
+/// What takes a standing [`FailedNotice`] away.
+#[derive(Clone, Copy)]
+enum Noticed {
+    /// A mount got no answer: what it left blank is only painted by another mount.
+    Mount,
+    /// A request from this ask on that succeeds.
+    Since(u64),
 }
 
 /// Selective receive: which of the inputs waiting may run now.
@@ -1093,6 +1132,13 @@ impl ClientPort {
             state.locales.remove(input);
             state.ops.remove(input);
         }
+        if let ClientOut::Failed { input, notice: Some(_), .. } = &out {
+            if state.mounting == Some(*input) {
+                state.noticed = Some(Noticed::Mount);
+            } else if !matches!(state.noticed, Some(Noticed::Mount)) {
+                state.noticed = Some(Noticed::Since(state.next_ask));
+            }
+        }
         state.outbox.push_back(out);
         drop(state);
         self.kernel.hop(HopKind::PaintAsked, painted, HopFacts::default());
@@ -1211,7 +1257,7 @@ impl ClientPort {
                     if let Posted::Job { flight: Some(flight), .. } = posted {
                         self.kernel.finish_flight(flight);
                     }
-                    self.out(ClientOut::failed_by(waiting, None, &e));
+                    self.out(ClientOut::unanswered(waiting, None, &e));
                 }
             }
         }
@@ -1387,6 +1433,14 @@ impl ClientPort {
 
     /// Mount `seeds` for `route`: each seed's lifecycle event, then one mount leg per owning orbital ([`ClientIn::Mount`]).
     fn mount(&self, input: u64, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value) {
+        {
+            let mut state = self.state.lock();
+            state.mounting = Some(input);
+            // A page mounting again paints what a failed mount left blank, so its requests may take the notice away.
+            if route.is_some() && state.noticed.is_some() {
+                state.noticed = Some(Noticed::Since(state.next_ask));
+            }
+        }
         match self.kernel.begin_route_mount_seeded(route, crumb, seeds, payload) {
             Ok(begun) => {
                 let seeds = begun
@@ -1652,13 +1706,7 @@ impl ClientPort {
             Posted::Job { flight, job } => return self.start(input, flight, job),
             Posted::Release(left) => return self.post_release(left),
             Posted::Answer { number, answer } => return self.settle_request(input, number, *answer),
-            Posted::Reenter => {
-                let current = self.state.lock().pages.current.take();
-                return match current {
-                    Some(visit) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Keep, false),
-                    None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
-                };
-            }
+            Posted::Reenter => return self.enter_again(input),
         };
         match message {
             ClientIn::Registered { answer } => {
@@ -1720,6 +1768,7 @@ impl ClientPort {
                     None => self.out(ClientOut::failed(input, Some(orbital.clone()), format!("orbital {orbital} has no route page to open"))),
                 }
             }
+            ClientIn::Reopen => self.reopen(input),
             ClientIn::ViewerChanged => self.viewer_changed(input),
             ClientIn::Credential { credential, subject } => self.credential_changed(input, credential, subject),
             ClientIn::NavigateBack => self.navigate_up(input),
@@ -1792,7 +1841,7 @@ impl ClientPort {
                 let answer = match answer {
                     LegAnswer::Answered { status, body } => answer_of_leg(status, &body),
                     LegAnswer::Unreachable { message } => Err(BridgeError::Network(message)),
-                    LegAnswer::NoHost => Err(BridgeError::InvalidRequest("no host answers a post: `noHost` answers the register only".into())),
+                    LegAnswer::NoHost => Err(BridgeError::InvalidRequest("this host has no server".into())),
                 };
                 self.answered(input, ask, answer);
             }
@@ -1817,12 +1866,20 @@ impl ClientPort {
     }
 
     fn viewer_changed(&self, input: u64) {
-        let reopen = {
-            let mut state = self.state.lock();
-            state.pages.viewer_generation += 1;
-            state.pages.current.take()
-        };
-        match reopen {
+        self.state.lock().pages.viewer_generation += 1;
+        self.enter_again(input);
+    }
+
+    fn reopen(&self, input: u64) {
+        if let Some(mounted) = self.state.lock().pages.mounted.as_mut() {
+            mounted.number += 1;
+        }
+        self.enter_again(input);
+    }
+
+    fn enter_again(&self, input: u64) {
+        let current = self.state.lock().pages.current.take();
+        match current {
             Some(visit) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Keep, false),
             None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
         }
@@ -2200,6 +2257,11 @@ impl ClientPort {
         self.kernel.hop(HopKind::Answer, op, HopFacts { name: Some("leg"), t_in_ns: sent_ns, t_out_ns, outcome, declared_by: leg_transition(&target), ..Default::default() });
         let mut state = self.state.lock();
         let folds = state.requests.out.get(&number).is_some_and(|sent| sent.request.purpose.folds());
+        // A release, sight or loss notice is answered without saying the person's request went through.
+        if folds && matches!(&answer, Ok(response) if response.success) && matches!(state.noticed, Some(Noticed::Since(from)) if ask >= from) {
+            state.noticed = None;
+            state.outbox.push_back(ClientOut::NoticeCleared { input });
+        }
         // A mount the revival waits for takes its turn when it fails too: one revival covers every request refused before it.
         let revives = state.revivals.each().into_iter().any(|(_, revival)| revival.as_ref().is_some_and(|revival| revival.mounts.contains_key(&number)));
         if folds && (revives || matches!(answer, Ok(_) | Err(BridgeError::SessionEnded(_)))) {
@@ -2552,7 +2614,7 @@ impl ClientPort {
                 self.out(match done {
                     Ok(responses) => ClientOut::done(input, responses, job.take_surfaced()),
                     Err(e) => {
-                        let mut failed = ClientOut::failed_by(input, job.failed_on().map(str::to_string), &e);
+                        let mut failed = ClientOut::unanswered(input, job.failed_on().map(str::to_string), &e);
                         if let ClientOut::Failed { message, .. } = &mut failed {
                             for (orbital, e) in job.also_failed() {
                                 message.push_str("; ");

@@ -60,6 +60,7 @@
   "error.traitMountFailed": "{{trait}} se ni zagnal",
   "error.serverRefused": "Strežnik je zavrnil to stran",
   "error.retry": "Poskusite znova",
+  "error.noAnswer": "Nismo prejeli odgovora. Poskusite znova, da ponovno naložite stran.",
   "error.notFound": "Ni najdeno",
   "error.loadFailed": "Nalaganje ni uspelo: {{message}}",
   "error.configMissing": "Konfiguracija ni najdena za: {{id}}",

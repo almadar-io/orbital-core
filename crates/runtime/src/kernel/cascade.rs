@@ -87,6 +87,7 @@ impl RuntimeKernel {
             listen_guard: None,
             fans_out: false,
             repaint: Some(job),
+            on_one_state: false,
             completion: false,
             listen_key: None,
             row: None,
@@ -491,6 +492,12 @@ impl crate::kernel::Turn<'_> {
                 item.row = Some(RUNTIME_SINGLETON.to_string());
             }
         }
+        // EXEC-TICK-2, -5: a step whose state and row are two ids hands both to its own arm.
+        if result.is_some_and(|r| r.state_entity_id == RUNTIME_SINGLETON && r.entity_id != RUNTIME_SINGLETON) {
+            for item in &mut own {
+                item.on_one_state = true;
+            }
+        }
         if let Some(result) = result.filter(|r| r.executed) {
             let mut repaints = self.kernel().first_repaints(trait_name, result, Arc::default());
             repaints.append(&mut own);
@@ -531,6 +538,7 @@ impl crate::kernel::Turn<'_> {
                 asker: None,
                 asker_row: None,
                 own: true,
+                on_one_state: false,
                 seeded: None,
             });
         }
@@ -640,6 +648,7 @@ impl crate::kernel::Turn<'_> {
                 repaint: None,
                 completion: false,
                 row: (l.key.is_none() && source.instance_key.is_some()).then(|| RUNTIME_SINGLETON.to_string()),
+                on_one_state: false,
                 listen_key: l.key.map(|expr| ListenKey { expr, emitter: source_trait.to_string() }),
                 asker: None,
                 asker_row: None,

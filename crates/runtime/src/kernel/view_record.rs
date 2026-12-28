@@ -639,7 +639,7 @@ impl crate::kernel::Turn<'_> {
             // A client is sent the frames of the traits its page declares; a boot trait's are the program's (EXEC-DIST-8, -9).
             let viewer = self.thread_session().is_some();
             let programs = |trait_name: &str| viewer && self.kernel().program_wide(trait_name);
-            for (trait_name, outcome) in outcomes.iter().filter(|(trait_name, outcome)| !programs(trait_name) && !self.step_row_hidden(trait_name, &outcome.entity_id, &outcome.entity_data)) {
+            for (trait_name, outcome) in outcomes.iter().filter(|(trait_name, outcome)| !programs(trait_name) && !self.outcome_row_hidden(trait_name, outcome)) {
                 if let Some(fields) = outcome
                     .entity_data
                     .fields()
@@ -675,7 +675,7 @@ impl crate::kernel::Turn<'_> {
             self.with_session_frames(|frames| seed(frames, eid));
             // A scheduled row's frames are in its own record, not the session's.
             let seeded = |trait_name: &str, outcome: &ProcessEventResult| {
-                self.kernel().a_scheduled_row(trait_name, &outcome.entity_id) && !programs(trait_name) && !self.row_hidden(trait_name, &outcome.entity_id, &outcome.entity_data)
+                self.kernel().a_scheduled_row(trait_name, &outcome.entity_id) && !programs(trait_name) && !self.held_row_judged(trait_name, outcome).unwrap_or_else(|| self.row_hidden(trait_name, &outcome.entity_id, &outcome.entity_data))
             };
             for (trait_name, outcome) in outcomes.iter().filter(|(trait_name, outcome)| seeded(trait_name, outcome)) {
                 self.with_frames(trait_name, &outcome.entity_id, |frames| seed(frames, &outcome.entity_id));
@@ -824,7 +824,7 @@ impl crate::kernel::Turn<'_> {
             if !outcome.executed || self.kernel().program_wide(writer) {
                 continue;
             }
-            let judged = outcome.drew.as_deref().map(|drew| drew.saves_refused.as_slice()).unwrap_or_default();
+            let judged = outcome.drew.as_deref().map(|drew| &drew.saves_refused[..]).unwrap_or_default();
             for (at, (entity_type, row)) in outcome.effect_results.iter().filter_map(saved_update).enumerate() {
                 saved.push(SavedUpdate { writer, row_key: &outcome.entity_id, entity_type, saved: row, refused: judged.get(at).copied() });
             }
@@ -944,7 +944,7 @@ impl crate::kernel::Turn<'_> {
     /// is told to drop it (EXEC-DIST-21).
     fn cut_hidden_rows(&self, outcomes: &[(String, ProcessEventResult)], writes: &mut Vec<(String, FrameWrite)>) {
         for (trait_name, outcome) in telling_steps(outcomes) {
-            if self.step_or_held_row_hidden(trait_name, &outcome.entity_id, &outcome.entity_data) {
+            if self.held_row_judged(trait_name, outcome).unwrap_or_else(|| self.step_or_held_row_hidden(trait_name, &outcome.entity_id, &outcome.entity_data)) {
                 self.cut_row(trait_name, &outcome.entity_id, writes);
             }
         }
@@ -958,10 +958,11 @@ impl crate::kernel::Turn<'_> {
             return;
         }
         if let Some(row) = entity_id {
-            response.states.retain(|trait_name, _| !self.row_hidden(trait_name, row, &SharedEntity::null()));
+            let judged = |name: &str| outcomes.iter().rev().find(|(of, outcome)| of == name && outcome.entity_id == row).and_then(|(_, outcome)| self.held_row_judged(name, outcome));
+            response.states.retain(|trait_name, _| !judged(trait_name).unwrap_or_else(|| self.row_hidden(trait_name, row, &SharedEntity::null())));
         }
         let hidden: Vec<(&str, &str)> = telling_steps(outcomes)
-            .filter(|(trait_name, outcome)| self.step_row_hidden(trait_name, &outcome.entity_id, &outcome.entity_data))
+            .filter(|(trait_name, outcome)| self.outcome_row_hidden(trait_name, outcome))
             .map(|(trait_name, outcome)| (trait_name.as_str(), outcome.entity_id.as_str()))
             .collect();
         if hidden.is_empty() {

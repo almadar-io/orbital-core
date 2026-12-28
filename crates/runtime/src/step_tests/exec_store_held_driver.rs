@@ -187,6 +187,10 @@ impl Chat {
             payload: Some(from_json_value::<Value>(&payload).unwrap()),
             ..Default::default()
         };
+        self.ask(request)
+    }
+
+    fn ask(&mut self, request: EventRequest) -> Result<String, String> {
         // The request's own answer is told apart from the driver's work by its ticket (`None`: still in hand).
         let mut own = None;
         let mut work = vec![(true, self.server.start("Main", request).map_err(|e| format!("{e:?}")))];
@@ -433,6 +437,26 @@ fn a_sibling_row_whose_store_answers_later_pushes_its_watcher_the_saved_row() {
 fn control_a_sibling_row_pushes_a_watcher_its_read_refuses_no_saved_field() {
     let read = stored_sibling_pushed("bob");
     assert!(!read.contains("news"), "{read}");
+}
+
+/// What `who` is answered for its own step of row `k1` of `Line`, a row process over an entity the driver keeps.
+fn row_step_answer(who: &str) -> String {
+    let mut chat = Chat::over(stored_sibling_row_program());
+    chat.tables.insert("notes".to_string(), vec![json!({ "id": "k1", "channel": "c1", "title": "open" })]);
+    let request = EventRequest { event: "WRITE".to_string(), target_trait: Some("Line".to_string()), entity_id: Some("k1".to_string()), client_id: Some(who.to_string()), ..Default::default() };
+    chat.ask(request).expect("the step is answered")
+}
+
+#[test]
+fn a_members_row_step_is_answered_with_the_row_it_left() {
+    let told = row_step_answer("ann");
+    assert!(told.contains("SAID") && told.contains("news"), "{told}");
+}
+
+#[test]
+fn control_a_non_members_row_step_is_answered_with_none_of_the_row() {
+    let told = row_step_answer("bob");
+    assert!(!told.contains("SAID") && !told.contains("news"), "{told}");
 }
 
 #[test]

@@ -650,6 +650,47 @@ fn an_entity_id_runs_the_tick_for_that_row_alone() {
     assert_eq!(emitted(&response), ["BG_PULSE"]);
 }
 
+/// A non-keyed trait whose row tick emits `PING` in `open`; only its arm in `open` emits `HIT`.
+fn pinger() -> OrbitalSchema {
+    from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Board",
+            "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Pinger", "linkedEntity": "Cell",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "open" }],
+                    "events": [{ "key": "START", "name": "START" }, { "key": "PING", "name": "PING" }],
+                    "transitions": [
+                        { "from": "idle", "to": "open", "event": "START" },
+                        { "from": "open", "to": "open", "event": "PING", "effects": [["emit", "HIT", {}]] }
+                    ]
+                },
+                "ticks": [{ "name": "beat", "interval": 10, "runsInBackground": true, "appliesTo": ["open"], "effects": [["emit", "PING", {}]] }],
+                "emits": [{ "event": "PING" }, { "event": "HIT" }]
+            }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn hits(rows: &[&str]) -> usize {
+    let server = EmbeddedServer::new(pinger(), crate::support::SCHEDULER).unwrap();
+    drive(&server, start("Pinger"), rows);
+    emitted(&drive(&server, tick("Pinger", None), rows)).iter().filter(|event| **event == "HIT").count()
+}
+
+#[test]
+fn a_row_ticks_own_emit_reaches_the_non_keyed_traits_one_state() {
+    assert_eq!(hits(&["a", "b"]), 2);
+}
+
+#[test]
+fn control_a_rowless_ticks_own_emit_reaches_the_non_keyed_traits_one_state() {
+    assert_eq!(hits(&[]), 1);
+}
+
 #[test]
 fn edge_a_tick_over_a_persistent_entity_with_no_rows_fires_nothing() {
     let schema: OrbitalSchema = from_json_value(&json!({

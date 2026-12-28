@@ -45,6 +45,8 @@ impl crate::kernel::Turn<'_> {
 pub(super) struct ComposedStep<'a> {
     pub(super) trait_name: &'a str,
     pub(super) entity_id: Option<&'a str>,
+    /// The id the state is held under, when it is not the row's (EXEC-TICK-5).
+    pub(super) state_id: Option<&'a str>,
     pub(super) event_name: &'a str,
     pub(super) payload: Arc<Value>,
     pub(super) view: Option<&'a DispatchView>,
@@ -451,13 +453,13 @@ impl crate::kernel::Turn<'_> {
         view: Option<&DispatchView>,
         follow_on: bool,
     ) -> Result<ProcessEventResult, Fault> {
-        self.process_event_composed(ComposedStep { trait_name, entity_id, event_name, payload, view, follow_on, callsite: None })
+        self.process_event_composed(ComposedStep { trait_name, entity_id, state_id: None, event_name, payload, view, follow_on, callsite: None })
     }
 
     /// [`Self::process_event_in_dispatch`] with an explicit `@callsitePayload` (a repaint of an embedded
     /// child under its composer's payload); `None` reads the payload the trait was last composed with.
     pub(super) fn process_event_composed(&self, step: ComposedStep<'_>) -> Result<ProcessEventResult, Fault> {
-        let ComposedStep { trait_name, entity_id, event_name, .. } = step;
+        let ComposedStep { trait_name, entity_id, state_id, event_name, .. } = step;
         let started = self.cost_begin();
         let notice_mark = self.cost_notice_mark(&started);
         let began = super::scheduler::clock_ns();
@@ -488,7 +490,7 @@ impl crate::kernel::Turn<'_> {
             entry.1 += spent;
         }
         if hop_began.is_some() && !self.scratch().guards_only.load(core::sync::atomic::Ordering::Relaxed) {
-            self.step_hop(trait_name, entity_id, event_name, &stepped, hop_began, self.hop_clock());
+            self.step_hop(trait_name, state_id.or(entity_id), event_name, &stepped, hop_began, self.hop_clock());
         }
         let mut result = stepped?;
         if started.is_some() {
@@ -554,7 +556,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     fn process_event_unmetered(&self, step: ComposedStep<'_>) -> Result<ProcessEventResult, Fault> {
-        let ComposedStep { trait_name, entity_id, event_name, payload, view, follow_on, callsite } = step;
+        let ComposedStep { trait_name, entity_id, state_id, event_name, payload, view, follow_on, callsite } = step;
         // An id-less event (`entity_id: None`) still needs somewhere to keep
         // `@entity` writes across transitions, so the kernel keys a per-trait
         // frame under the literal id "singleton" — one frame per (trait,
@@ -564,6 +566,7 @@ impl crate::kernel::Turn<'_> {
         // `@intrinsic` fields) as the one allow-list for what belongs in the
         // frame tier on both paths.
         let entity_id = entity_id.unwrap_or(RUNTIME_SINGLETON);
+        let state_id = state_id.unwrap_or(entity_id);
         let stamp = self.begin_dispatch();
         let _transition = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_EFFECTS, "transition", trait_name = %trait_name, event = %event_name).entered();
         let _log_tags = self.kernel().settings.log_tags.read().clone().map(orbital_core_base::logging::log_tags);
@@ -587,7 +590,7 @@ impl crate::kernel::Turn<'_> {
         let handed = {
             let scratch = self.scratch();
             let mut slot = scratch.suspended_commit.write();
-            if slot.as_ref().is_some_and(|c| c.trait_name == trait_name && c.entity_id == entity_id) {
+            if slot.as_ref().is_some_and(|c| c.trait_name == trait_name && c.entity_id == state_id) {
                 slot.take()
             } else {
                 None
@@ -598,10 +601,10 @@ impl crate::kernel::Turn<'_> {
         let current_state = match replay.as_ref().and_then(|r| r.commit.as_ref()) {
             Some(commit) => commit.from.clone(),
             None => {
-                match self.held_state(trait_name, entity_id) {
+                match self.held_state(trait_name, state_id) {
                     Some(state) => state,
                     None => self
-                        .create_instance(trait_name, entity_id, stamp.now as i64)
+                        .create_instance(trait_name, state_id, stamp.now as i64)
                         .map_err(|e| KernelError::Internal(e.to_string()))?,
                 }
             }
@@ -724,14 +727,14 @@ impl crate::kernel::Turn<'_> {
                 (Some(commit), Some(new_state)) => self.kernel().commit_replayed(commit, new_state, ctx.now_millis() as i64),
                 (Some(commit), None) => self.kernel().return_unmoved(&commit),
                 (None, Some(new_state)) => {
-                    self.write_states(trait_name, entity_id, |states| states.commit_transition(&definition, Some(entity_id), new_state, ctx.now_millis() as i64))
-                        .ok_or_else(|| KernelError::ProcessNotFound { trait_name: trait_name.to_string(), entity_id: entity_id.to_string() })?
+                    self.write_states(trait_name, state_id, |states| states.commit_transition(&definition, Some(state_id), new_state, ctx.now_millis() as i64))
+                        .ok_or_else(|| KernelError::ProcessNotFound { trait_name: trait_name.to_string(), entity_id: state_id.to_string() })?
                         .map_err(|e| KernelError::Internal(e.to_string()))?;
                 }
                 (None, None) => {}
             }
             if step == 0 {
-                step = self.number_step(trait_name, entity_id);
+                step = self.number_step(trait_name, state_id);
             }
         }
 
@@ -768,7 +771,7 @@ impl crate::kernel::Turn<'_> {
             // canonical resolver — `@payload` is a typed payload so `X` is arbitrary; no
             // per-field special-cases. The entity is the post-Set effective entity.
             ctx.set_entity_shared(effective_entity.clone());
-            let Painted { drawn, sources, mut effect_results } = self.paint((trait_name, event_name, entity_id), effect_results, scopes, drawing.as_deref(), &ctx)?;
+            let Painted { drawn, sources, mut effect_results, row_refused } = self.paint((trait_name, event_name, entity_id), effect_results, scopes, drawing.as_deref(), &ctx)?;
             let shown = drawn.as_ref().unwrap_or(&ctx);
             let mut failure = failure;
             if failure.is_none() {
@@ -810,11 +813,11 @@ impl crate::kernel::Turn<'_> {
                 // state it entered. The replay runs the step again from `from` (G-CROSS-259).
                 *self.scratch().suspended_commit.write() = Some(ProvisionalCommit {
                     trait_name: trait_name.to_string(),
-                    entity_id: entity_id.to_string(),
+                    entity_id: state_id.to_string(),
                     from: current_state,
                     to: new_state,
                     entity_before,
-                    process: self.row_process(trait_name, entity_id),
+                    process: self.row_process(trait_name, state_id),
                     step,
                 });
                 return Err(Fault::Suspended);
@@ -833,7 +836,7 @@ impl crate::kernel::Turn<'_> {
                 "Event processed successfully"
             );
 
-            let drew = self.drew((trait_name, entity_id), drawing.as_deref(), &sources, saves_refused);
+            let drew = self.drew((trait_name, entity_id), drawing.as_deref(), &sources, (saves_refused, row_refused));
             self.record_renders(trait_name, entity_id, sources, &mut effect_results, shown, drawing.as_deref());
 
             Ok(ProcessEventResult {
@@ -858,7 +861,7 @@ impl crate::kernel::Turn<'_> {
                 fired_arm: result.fired_arm,
                 transition_index: result.transition_index,
                 entity_id: entity_id.to_string(),
-                state_entity_id: entity_id.to_string(),
+                state_entity_id: state_id.to_string(),
                 guards: result.guards.clone(),
                 effect_runs,
                 cascade_dropped: Vec::new(),
@@ -945,7 +948,7 @@ impl crate::kernel::Turn<'_> {
 
             Ok(ProcessEventResult {
                 ran_as: self.run_viewer(),
-                step: self.number_step(trait_name, entity_id),
+                step: self.number_step(trait_name, state_id),
                 cost: None,
                 notices: Vec::new(),
                 event: None,
@@ -961,7 +964,7 @@ impl crate::kernel::Turn<'_> {
                 fired_arm: None,
                 transition_index: None,
                 entity_id: entity_id.to_string(),
-                state_entity_id: entity_id.to_string(),
+                state_entity_id: state_id.to_string(),
                 guards: result.guards.clone(),
                 effect_runs: Vec::new(),
                 cascade_dropped: Vec::new(),

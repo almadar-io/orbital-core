@@ -5966,6 +5966,31 @@ mod tick_live_item_tests {
     }
 
     #[test]
+    fn the_session_window_holds_the_frame_without_the_refused_row() {
+        let server = board(json!(["=", "@entity.owner", "@user.id"]));
+        bind(&server, "ana");
+        server.mount_client("ana", "Desk", vec!["Watcher".to_string()]);
+        let stream = server.open_live_stream("ana", None).unwrap();
+        let send = |owner: &str| {
+            server.live_release(&row_item(owner, crate::effects::LiveTarget::Peers, None)).expect("the item is released");
+            server.live_stream_next(stream).expect("the stream does not fail")
+        };
+        let theirs = send("bo");
+        assert!(theirs != "null" && !theirs.contains("row-bo"), "{theirs}");
+        assert!(send("ana").contains("row-ana"), "control: the client's own row");
+    }
+
+    #[test]
+    fn control_the_session_window_holds_nothing_for_an_item_addressed_elsewhere() {
+        let server = board(json!(true));
+        let ana = server.open_live_stream("ana", None).unwrap();
+        let bo = server.open_live_stream("bo", None).unwrap();
+        server.live_release(&row_item("bo", crate::effects::LiveTarget::Origin, Some("bo"))).expect("the item is released");
+        assert_eq!(server.live_stream_next(ana).expect("the stream does not fail"), "null");
+        assert_ne!(server.live_stream_next(bo).expect("the stream does not fail"), "null");
+    }
+
+    #[test]
     fn control_the_host_send_door_answers_none_for_an_item_addressed_elsewhere() {
         let server = board(json!(true));
         let item = row_item("bo", crate::effects::LiveTarget::Origin, Some("bo"));

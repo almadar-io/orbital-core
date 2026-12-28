@@ -14,7 +14,7 @@ use orbital_core_base::json_value::from_json_value;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::client::client_kernel::{ClientIn, ClientKernel, ClientOut, PortDriver, PortWork, TraitOutput};
+use crate::client::client_kernel::{ClientIn, ClientKernel, ClientOut, FailedNotice, PortDriver, PortWork, TraitOutput};
 use crate::client::helpers::{get_string, SlotContent};
 use crate::client::http::BridgeError;
 use crate::effects::response::EventResponse;
@@ -120,6 +120,8 @@ pub struct ClientCore {
     pub status_message: Option<(String, bool)>,
     /// The last page mount's failure; a new mount clears it.
     pub mount_fault: Option<MountFault>,
+    /// The unanswered post the person is told of; a new mount clears it. Its button is [`Self::retry`].
+    pub notice: Option<FailedNotice>,
     /// Why the client circuit could not start (the kernel refused the program); the host paints it.
     pub circuit_fault: Option<String>,
     /// The traits the current mount is entering.
@@ -262,6 +264,7 @@ impl ClientCore {
             status_message: None,
             mount_fault: None,
             circuit_fault: None,
+            notice: None,
             mounting_traits: Vec::new(),
             pending_events: Vec::new(),
             pending_host_asks: Vec::new(),
@@ -302,6 +305,13 @@ impl ClientCore {
             driver.post(keeper.kept());
             self.driver = Some(driver.keeping(keeper));
         }
+        self
+    }
+
+    /// Answer the client's `gpu/` asks through `answerers` ([`PortDriver::answering_gpu`]).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub fn answering_gpu(mut self, answerers: crate::client::client_kernel::GpuAnswerers) -> Self {
+        self.driver = self.driver.take().map(|driver| driver.answering_gpu(answerers));
         self
     }
 
@@ -394,6 +404,7 @@ impl ClientCore {
             | ClientIn::Location { .. }
             | ClientIn::Back
             | ClientIn::NavigateBack
+            | ClientIn::Reopen
             | ClientIn::ViewerChanged
             | ClientIn::Credential { .. } => Asked::Mount { traits: Vec::new() },
             _ => Asked::Frame,
@@ -446,7 +457,7 @@ impl ClientCore {
     }
 
     /// Run what was posted and paint every out; hand back the I/O that blocks (register, legs) for the host to do off the
-    /// thread that paints and answer with [`Self::answer`]. A core with no bridge answers its legs here, as unreachable.
+    /// thread that paints and answer with [`Self::answer`]. A core with no bridge refuses its legs here.
     pub fn run(&mut self) -> Vec<HostCall> {
         self.run_work(false)
     }
@@ -471,7 +482,7 @@ impl ClientCore {
                     PortWork::Leg { ask, .. } if !bridged => {
                         again = true;
                         if let Some(driver) = self.driver.as_ref().filter(|_| self.client() == Some(client.as_str())) {
-                            driver.answer(ask, Err(BridgeError::Network("this host has no server".to_string())));
+                            driver.answer(ask, Err(BridgeError::InvalidRequest("this host has no server".to_string())));
                         }
                     }
                     PortWork::Leg { ask, orbital, leg } => calls.push(HostCall { client: client.clone(), io: HostIo::Leg { ask, orbital, leg } }),
@@ -632,21 +643,30 @@ impl ClientCore {
                 self.painted |= item.is_some();
                 self.end_input(input);
             }
-            ClientOut::Failed { input, message, item: Some(item), .. } => {
+            ClientOut::Failed { input, message, item: Some(item), notice, .. } => {
                 tracing::warn!(target: "almadar::client", ?item, %message, "a live frame was not applied");
+                if notice.is_some() {
+                    self.notice = notice;
+                }
                 self.painted = true;
                 self.end_input(input);
             }
-            ClientOut::Failed { input, message, trait_name, .. } => {
+            ClientOut::Failed { input, message, trait_name, notice, .. } => {
                 tracing::error!(target: "almadar::client", input, trait = ?trait_name, %message, "port input failed");
-                match self.asked.get(&input) {
-                    Some(Asked::Mount { traits }) if !traits.is_empty() => self.fail_mount(trait_name.as_deref(), message.clone()),
-                    _ => {}
+                let mounting = matches!(self.asked.get(&input), Some(Asked::Mount { traits }) if !traits.is_empty());
+                if notice.is_some() {
+                    if mounting {
+                        self.drop_mounting();
+                    }
+                    self.notice = notice;
+                } else if mounting {
+                    self.fail_mount(trait_name.as_deref(), message.clone());
                 }
                 self.report_fault(&message);
                 self.painted = true;
                 self.end_input(input);
             }
+            ClientOut::NoticeCleared { .. } => self.painted |= self.notice.take().is_some(),
             ClientOut::Trail { trail, .. } => {
                 self.trail = trail;
                 self.painted = true;
@@ -765,22 +785,29 @@ impl ClientCore {
 
     fn begin_mount(&mut self, traits: Vec<String>) {
         self.mount_fault = None;
+        self.notice = None;
         self.mounting_traits = traits;
     }
 
     /// Record that the mount in flight failed with `message`, rolling back what its traits painted (the web's `slotFlush.rollback`).
     /// `failed` is the trait the kernel named.
     pub fn fail_mount(&mut self, failed: Option<&str>, message: String) {
+        self.drop_mounting();
+        self.mount_fault = Some(MountFault { trait_name: self.named_or_entering(failed), message });
+    }
+
+    fn drop_mounting(&mut self) {
         let mounting = &self.mounting_traits;
         for contents in self.ui_slots.values_mut() {
-            contents.retain(|content| {
-                content
-                    .source_trait
-                    .as_ref()
-                    .is_none_or(|source| !mounting.contains(source))
-            });
+            contents.retain(|content| content.source_trait.as_ref().is_none_or(|source| !mounting.contains(source)));
         }
-        self.mount_fault = Some(MountFault { trait_name: self.named_or_entering(failed), message });
+    }
+
+    /// The notice's Try again: the open page mounts again. The next [`Self::run`] does it.
+    pub fn retry(&mut self) {
+        self.notice = None;
+        self.painted = true;
+        self.post(ClientIn::Reopen);
     }
 
     fn named_or_entering(&self, failed: Option<&str>) -> String {

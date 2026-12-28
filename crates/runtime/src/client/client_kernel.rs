@@ -1105,9 +1105,13 @@ mod jobs;
 mod legs;
 mod port;
 mod port_driver;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+mod gpu_worker;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub use gpu_worker::GpuAnswerers;
 
 pub use port_driver::{FileKept, PortDriver, PortKeeper, PortWork};
-pub use port::{ClientIn, ClientOut, ClientPort, Crumb, FailedCause, FeedFolded, HistoryStep, LazyAnswer, LegAnswer, MountedSeed, NavItem, TraitOutput, TrailEntry};
+pub use port::{ClientIn, ClientOut, ClientPort, Crumb, FailedCause, FailedNotice, FeedFolded, HistoryStep, LazyAnswer, LegAnswer, MountedSeed, NavItem, TraitOutput, TrailEntry};
 
 #[cfg(test)]
 mod tests;

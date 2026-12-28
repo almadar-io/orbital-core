@@ -5690,3 +5690,117 @@ fn control_a_press_its_traits_guard_refuses_reaches_no_server_run_listener() {
     program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][1]["guard"] = serde_json::json!(["=", "@payload.channel", "c1"]);
     assert_eq!(posted_in(from_json_value(&program).unwrap(), press()).0.len(), 1, "one its arm takes is handed on once");
 }
+
+fn paged_books_schema() -> OrbitalSchema {
+    from_json_value(&(serde_json::json!({
+        "name": "books", "typeContractVersion": 1, "orbitals": [{
+            "name": "Books",
+            "entity": { "name": "Invoice", "persistence": "persistent", "read_policy": true, "collection": "invoices",
+                "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "InvoiceList", "linkedEntity": "Invoice",
+                "stateMachine": {
+                    "states": [{ "name": "loading", "isInitial": true }],
+                    "transitions": [{ "from": "loading", "to": "loading", "event": "INIT", "effects": [["fetch", "Invoice", {}]] }] } }],
+            "pages": [{ "name": "BooksPage", "path": "/", "traits": [{ "ref": "InvoiceList" }] }]
+        }]
+    })))
+    .unwrap()
+}
+
+fn noticed(outs: &[ClientOut]) -> bool {
+    outs.iter().any(|out| matches!(out, ClientOut::Failed { notice: Some(FailedNotice { message_key: "error.noAnswer" }), .. }))
+}
+
+fn cleared(outs: &[ClientOut]) -> bool {
+    outs.iter().any(|out| matches!(out, ClientOut::NoticeCleared { .. }))
+}
+
+fn posts(outs: &[ClientOut]) -> bool {
+    outs.iter().any(|out| matches!(out, ClientOut::Post { .. }))
+}
+
+/// Reopen mounts the open page again; `answered_by` drains the Post outs, so the second round counts its own answers.
+#[test]
+fn an_unanswered_mount_states_the_notice_and_reopen_posts_it_again() {
+    let port = ClientPort::new(paged_books_schema(), "port-test", crate::support::SCHEDULER).unwrap();
+    port.post(ClientIn::Start);
+    let outs = answered_by(&port, || LegAnswer::Unreachable { message: "offline".into() });
+    assert!(noticed(&outs), "{outs:?}");
+    assert!(!cleared(&outs), "{outs:?}");
+    let asked = std::cell::Cell::new(0);
+    port.post(ClientIn::Reopen);
+    let outs = answered_by(&port, || {
+        asked.set(asked.get() + 1);
+        ok_answer()
+    });
+    assert!(asked.get() > 0, "{outs:?}");
+    assert!(!noticed(&outs), "{outs:?}");
+    assert!(cleared(&outs), "a later request succeeded: {outs:?}");
+}
+
+#[test]
+fn control_the_open_pages_address_posts_nothing_and_a_local_failure_states_no_notice() {
+    let port = ClientPort::new(paged_books_schema(), "port-test", crate::support::SCHEDULER).unwrap();
+    port.post(ClientIn::Start);
+    answered_by(&port, || LegAnswer::Unreachable { message: "offline".into() });
+    port.post(ClientIn::Location { path: "/".into() });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(!posts(&outs), "{outs:?}");
+    port.post(ClientIn::Dispatch { trait_name: "Nowhere".into(), entity_id: None, event: "ADD".into(), payload: None });
+    let outs = answered_by(&port, ok_answer);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { notice: None, .. })), "{outs:?}");
+}
+
+fn press_init(port: &ClientPort) {
+    port.post(ClientIn::Dispatch { trait_name: "InvoiceList".into(), entity_id: None, event: "INIT".into(), payload: None });
+}
+
+fn offline() -> LegAnswer {
+    LegAnswer::Unreachable { message: "offline".into() }
+}
+
+/// A failed mount left the page blank: a later press or timer that succeeds paints none of it, so the notice stays.
+#[test]
+fn a_failed_mounts_notice_outlives_a_later_successful_request() {
+    let port = ClientPort::new(paged_books_schema(), "port-test", crate::support::SCHEDULER).unwrap();
+    port.post(ClientIn::Start);
+    assert!(noticed(&answered_by(&port, offline)));
+    let asked = std::cell::Cell::new(0);
+    press_init(&port);
+    let outs = answered_by(&port, || {
+        asked.set(asked.get() + 1);
+        ok_answer()
+    });
+    assert!(asked.get() > 0, "{outs:?}");
+    assert!(!cleared(&outs), "{outs:?}");
+}
+
+#[test]
+fn control_a_presses_notice_is_cleared_by_a_later_success() {
+    let port = ClientPort::new(paged_books_schema(), "port-test", crate::support::SCHEDULER).unwrap();
+    port.post(ClientIn::Start);
+    answered_by(&port, ok_answer);
+    press_init(&port);
+    assert!(noticed(&answered_by(&port, offline)));
+    press_init(&port);
+    let outs = answered_by(&port, ok_answer);
+    assert!(cleared(&outs), "{outs:?}");
+}
+
+#[test]
+fn a_release_legs_success_leaves_the_notice_standing() {
+    let port = ClientPort::new(paged_books_schema(), "port-test", crate::support::SCHEDULER).unwrap();
+    port.post(ClientIn::Start);
+    answered_by(&port, ok_answer);
+    press_init(&port);
+    assert!(noticed(&answered_by(&port, offline)));
+    let asked = std::cell::Cell::new(0);
+    port.post(ClientIn::Leave { mount_key: None });
+    let outs = answered_by(&port, || {
+        asked.set(asked.get() + 1);
+        ok_answer()
+    });
+    assert!(asked.get() > 0, "the release leg was posted: {outs:?}");
+    assert!(!cleared(&outs), "{outs:?}");
+}

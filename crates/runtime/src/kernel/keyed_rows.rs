@@ -270,6 +270,7 @@ impl crate::kernel::Turn<'_> {
             row: None,
             asker: Some(asker),
             asker_row: None,
+            on_one_state: false,
             own: false,
             seeded: None,
         })

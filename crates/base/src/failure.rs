@@ -102,6 +102,22 @@ impl Refusal {
     pub const INVALID_RESPONSE: Refusal = Refusal::new("INVALID_RESPONSE", 502);
     pub const TICK_NOT_FOUND: Refusal = Refusal::new("TICK_NOT_FOUND", 404);
     pub const PROCESS_NOT_FOUND: Refusal = Refusal::new("PROCESS_NOT_FOUND", 404);
+
+    /// The 5xx refusals that state why the request was refused. [`Self::EVENT_PROCESSING_ERROR`] and
+    /// [`Self::DISPATCH_CRASHED`] are not among them: they are the host's own fault.
+    pub const STATED_AT_SERVER_STATUS: [Refusal; 11] = [
+        Self::PROGRAM_UNRESOLVED,
+        Self::LAZY_LOAD_FAILED,
+        Self::LANGUAGE_DATA_UNAVAILABLE,
+        Self::NESTED_CROSSING,
+        Self::LOAD_REFUSED,
+        Self::DISPATCH_ENDED,
+        Self::DISPATCH_REFUSED,
+        Self::DISPATCH_TIMEOUT,
+        Self::DISPATCH_NO_REPLY,
+        Self::PROGRAM_REREGISTERED,
+        Self::INVALID_RESPONSE,
+    ];
 }
 
 /// Why a request is refused at its session (EXEC-DIST-9, EXEC-DIST-19): the code and status every producer and every

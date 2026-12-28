@@ -104,6 +104,7 @@ impl RuntimeKernel {
             completion: false,
             listen_key: None,
             row: Some(row),
+            on_one_state: false,
             asker: None,
             asker_row: None,
             own: false,
@@ -236,7 +237,7 @@ impl RuntimeKernel {
         let seed = run.seed.as_ref()?;
         let next = |cascade: &Cascade| {
             let item = cascade.queue.front().filter(|item| cascade.called.is_none() && cascade.drops.is_empty() && item.listen_key.is_none())?;
-            Some((item.trait_name.clone(), item.row.clone().unwrap_or_else(|| seed.eid.clone())))
+            Some((item.trait_name.clone(), item.state_id(item.row.as_deref().unwrap_or(&seed.eid)).to_string()))
         };
         match &seed.stage {
             Stage::Called(_) => Self::called_instance(run),
@@ -251,7 +252,7 @@ impl RuntimeKernel {
     pub(super) fn called_instance(run: &DispatchRun) -> Option<(String, String)> {
         match run.seed.as_ref().map(|seed| &seed.stage) {
             Some(Stage::Called(called)) => match called.item.as_ref().or(called.then.as_ref()) {
-                Some(item) => Some((item.trait_name.clone(), called.row.clone())),
+                Some(item) => Some((item.trait_name.clone(), item.state_id(&called.row).to_string())),
                 None => called.drops.front().map(|drop| (drop.trait_name.clone(), drop.row.clone())),
             },
             _ => None,
@@ -769,6 +770,7 @@ impl crate::kernel::Turn<'_> {
                                 source_payload: Arc::clone(payload),
                                 listen_guard: None,
                                 fans_out: true,
+                                on_one_state: false,
                                 repaint: None,
                                 completion: false,
                                 listen_key: None,
@@ -879,6 +881,7 @@ impl crate::kernel::Turn<'_> {
                             delivery: Arc::clone(seed_delivery),
                             source_payload: Arc::clone(payload),
                             listen_guard: None,
+                            on_one_state: false,
                             // Its listeners are fanned below, on arrival.
                             fans_out: false,
                             repaint: None,
@@ -1034,6 +1037,7 @@ impl crate::kernel::Turn<'_> {
             Some(event) => match self.process_event_composed(crate::kernel::dispatch::ComposedStep {
                 trait_name: &child,
                 entity_id: Some(eid),
+                state_id: None,
                 event_name: event,
                 payload: Arc::new(Value::object(ValueMap::default())),
                 view: None,
@@ -1161,9 +1165,13 @@ impl crate::kernel::Turn<'_> {
         let mut creates = false;
         if item.listen_key.is_none() && item.repaint.is_none() {
             // An item with no row of its own steps the run's row, as the cascade below reads it (EXEC-STEP-1a).
-            match self.unit_owner_in(&item.trait_name, Some(item.row.as_deref().unwrap_or(eid)), mode.parks, scope.session().map(|session| &**session)).map_err(Fault::from)? {
+            match self.unit_owner_in(&item.trait_name, Some(item.state_id(item.row.as_deref().unwrap_or(eid))), mode.parks, scope.session().map(|session| &**session)).map_err(Fault::from)? {
                 super::owners::UnitOwner::Send(pool, owner) => {
                     tracing::trace!(trait_name = %item.trait_name, row = %item.row.as_deref().unwrap_or(eid), event = %item.event, to = ?owner, from = ?self.owner_index(), "owner:send");
+                    // The receiver's run has no row of its own: a row tick's arm takes its row along.
+                    if item.on_one_state && item.row.is_none() {
+                        item.row = Some(eid.to_string());
+                    }
                     let emitter = RuntimeKernel::delivery_emitter(&item);
                     self.send_unit(&pool, owner, Outbound { item, at: None, emitter }, cascade, &RunState { memory, outcomes }, scope);
                     return Ok(true);
@@ -1328,7 +1336,8 @@ impl crate::kernel::Turn<'_> {
             }
         }
         // A queued singleton row is an unkeyed edge from a keyed row's emit (EXEC-STEP-1a), never a keyed row.
-        let keyed = match item.row.as_deref() {
+        // The trait's one state is no keyed row, so no quiet check drops the row the tick ran on.
+        let keyed = !item.on_one_state && match item.row.as_deref() {
             Some(row) => row != crate::process_result::RUNTIME_SINGLETON,
             None => self.kernel().is_keyed_row(&item.trait_name, eid),
         };
@@ -1652,7 +1661,8 @@ impl crate::kernel::Turn<'_> {
         let UnitStep { item, row, keyed, queued_row, view, at_cap, delivered, room: _ } = unit;
         let eid = row.as_str();
         // `None` is a source that only emits and is no registered trait: it steps nothing.
-        let from = self.current_state_of(&item.trait_name, Some(eid));
+        let state_id = item.on_one_state.then_some(crate::process_result::RUNTIME_SINGLETON);
+        let from = self.current_state_of(&item.trait_name, Some(state_id.unwrap_or(eid)));
         // The instance's row is asked for ahead of the step, so a turn parks here before the step begins.
         self.ask_step_row(&item.trait_name, eid);
         if self.step_io().suspended() {
@@ -1719,14 +1729,16 @@ impl crate::kernel::Turn<'_> {
         self.note_step(&item.trait_name, delivered, pending.iter());
         // A source trait may not exist as a processable trait (e.g. a render-only
         // layout that only emits) — skip its own processing but still fan out.
-        let mut result = match self.process_event_in_dispatch(
-            &item.trait_name,
-            Some(eid),
-            &item.event,
-            Arc::clone(&item.payload),
-            Some(&view),
-            true,
-        ) {
+        let mut result = match self.process_event_composed(crate::kernel::dispatch::ComposedStep {
+            trait_name: &item.trait_name,
+            entity_id: Some(eid),
+            state_id,
+            event_name: &item.event,
+            payload: Arc::clone(&item.payload),
+            view: Some(&view),
+            follow_on: true,
+            callsite: None,
+        }) {
             Ok(r) => Some(r),
             Err(Fault::Kernel(KernelError::TraitNotFound(_))) => {
                 debug!(trait_name = %item.trait_name, event = %item.event, owner = ?self.owner_index(), "delivery:trait-not-found");
@@ -1785,7 +1797,7 @@ impl crate::kernel::Turn<'_> {
             self.postpone_message(CascadeItem { listen_key: None, row: Some(row.clone()), ..item.clone() }, steps, memory);
         }
         let released = match result.as_ref() {
-            Some(r) if r.executed && r.previous_state != r.new_state => self.release_postponed(&item.trait_name, &row),
+            Some(r) if r.executed && r.previous_state != r.new_state => self.release_postponed(&item.trait_name, state_id.unwrap_or(&row)),
             _ => Vec::new(),
         };
         let CascadeItem {
@@ -1835,7 +1847,7 @@ impl crate::kernel::Turn<'_> {
     /// Keep `item` for its instance until its next state change, as a message of who sent it: its chain stays open while it
     /// waits (EXEC-INBOUND-1). At the bound the oldest goes, counted. Only the owner's turn that judged it calls this.
     fn postpone_message(&self, item: CascadeItem, steps: usize, memory: DispatchMemory) {
-        let instance = (item.trait_name.clone(), item.row.clone().unwrap_or_default());
+        let instance = (item.trait_name.clone(), item.state_id(item.row.as_deref().unwrap_or_default()).to_string());
         let Some(holder) = self.postponed_key(&instance.0, &instance.1) else { return };
         let row = instance.1.clone();
         let context = self.carrier_for_item(&self.envelope(), item.asker.as_ref(), item.asker_row.as_ref());

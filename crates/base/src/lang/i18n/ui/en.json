@@ -61,6 +61,7 @@
   "error.traitMountFailed": "{{trait}} failed to start",
   "error.serverRefused": "The server refused this page",
   "error.retry": "Try again",
+  "error.noAnswer": "We did not get an answer. Try again to reload this page.",
   "error.notFound": "Not found",
   "error.loadFailed": "Failed to load: {{message}}",
   "error.configMissing": "Configuration not found for: {{id}}",

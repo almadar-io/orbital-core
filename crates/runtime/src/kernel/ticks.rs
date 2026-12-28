@@ -435,7 +435,7 @@ impl crate::kernel::Turn<'_> {
         let effective_entity = entity_data.merged(&captured_entity_data);
 
         ctx.set_entity_shared(effective_entity.clone());
-        let Painted { drawn, sources, mut effect_results } = self.paint((trait_name, "tick", entity_id), effect_results, scopes, drawing.as_deref(), &ctx)?;
+        let Painted { drawn, sources, mut effect_results, row_refused } = self.paint((trait_name, "tick", entity_id), effect_results, scopes, drawing.as_deref(), &ctx)?;
         let shown = drawn.as_ref().unwrap_or(&ctx);
         let mut failure = thrown;
         if failure.is_none() {
@@ -459,7 +459,7 @@ impl crate::kernel::Turn<'_> {
             self.write_trait_frame(trait_name, entity_type, entity_id, &captured_entity_data);
         }
 
-        let drew = self.drew((trait_name, entity_id), drawing.as_deref(), &sources, saves_refused);
+        let drew = self.drew((trait_name, entity_id), drawing.as_deref(), &sources, (saves_refused, row_refused));
         self.record_renders(trait_name, entity_id, sources, &mut effect_results, shown, drawing.as_deref());
 
         // Only an emit's envelope reads the source, so a tick that emits nothing builds none.

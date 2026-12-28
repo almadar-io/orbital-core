@@ -285,9 +285,18 @@ struct CascadeItem {
     asker_row: Option<Arc<str>>,
     /// The emitter's own arm for its emit: it steps the instance that emitted, in the session that step ran in.
     own: bool,
+    /// The own arm of a row tick of a non-keyed trait: its state is the trait's one, its row the item's (EXEC-TICK-5).
+    on_one_state: bool,
     /// A dispatch's seed sent to its owner, which judges and makes it there; `true` for the request's own target, whose
     /// posted `when` is judged (EXEC-STEP-1a).
     seeded: Option<bool>,
+}
+
+impl CascadeItem {
+    /// The id the stepped instance's state is held under, when its row is `row`.
+    fn state_id<'a>(&self, row: &'a str) -> &'a str {
+        if self.on_one_state { crate::process_result::RUNTIME_SINGLETON } else { row }
+    }
 }
 
 /// The most deliveries one instance keeps postponed; a later one drops the oldest.

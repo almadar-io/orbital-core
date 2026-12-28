@@ -3,7 +3,7 @@
 use std::prelude::v1::*;
 
 use crate::client::http::BridgeError;
-use orbital_core_base::failure::SessionRefusal;
+use orbital_core_base::failure::{Refusal, SessionRefusal};
 use serde::Serialize;
 
 /// A host's refusal, as a client acts on it.
@@ -72,6 +72,22 @@ pub fn answer_of_leg(status: u16, body: &str) -> Result<crate::effects::response
     orbital_core_base::json_value::program_from_json(body.as_bytes()).map_err(|e| BridgeError::Parse(e.to_string()))
 }
 
+/// Whether a post got no usable answer, which the person is told with a notice: nothing came back, what came back was
+/// unreadable, or the host answered 500, 502, 503 or 504 without stating a refusal of the kernel's own by its `code`.
+pub fn got_no_answer(error: &BridgeError) -> bool {
+    match error {
+        BridgeError::Network(_) | BridgeError::Parse(_) => true,
+        BridgeError::Refused { status: status @ (500 | 502..=504), body } => !states_refusal(*status, body),
+        _ => false,
+    }
+}
+
+fn states_refusal(status: u16, body: &str) -> bool {
+    let Ok(answer) = orbital_core_base::json_value::from_json_str::<serde_json::Value>(body) else { return false };
+    let code = answer.get("code").and_then(serde_json::Value::as_str);
+    Refusal::STATED_AT_SERVER_STATUS.iter().any(|stated| stated.status == status && Some(stated.code) == code)
+}
+
 /// A host's answer to `POST /api/orbitals/register` by its HTTP `status` and `body`: what it declared, or why it
 /// refused. A host with no register route (`404`, `405`) declares nothing, and its circuit state is carried on every
 /// leg.
@@ -103,6 +119,22 @@ mod tests {
         let answer = r#"{"code":"SESSION_ENDED","error":"session s1 ended"}"#;
         assert_eq!(refusal_of_answer(409, answer), HostRefusal::SessionEnded { reason: "session s1 ended".to_string() });
         assert_eq!(refusal_of_answer(409, r#"{"code":"SESSION_ENDED"}"#), HostRefusal::SessionEnded { reason: "the session ended".to_string() });
+    }
+
+    #[test]
+    fn only_a_missing_answer_or_an_unstated_server_fault_is_no_answer() {
+        let refused = |status, body: &str| got_no_answer(&BridgeError::Refused { status, body: body.to_string() });
+        assert!(got_no_answer(&BridgeError::Network("offline".to_string())));
+        for status in [500, 502, 503, 504] {
+            assert!(refused(status, ""), "{status}");
+        }
+        assert!(refused(500, r#"{"code":"EVENT_PROCESSING_ERROR"}"#));
+        assert!(!refused(503, r#"{"code":"PROGRAM_REREGISTERED"}"#));
+        for status in [403, 404, 409, 429, 501] {
+            assert!(!refused(status, ""), "{status}");
+        }
+        assert!(!got_no_answer(&BridgeError::InvalidRequest("this host has no server".to_string())));
+        assert!(!got_no_answer(&BridgeError::SessionEnded("gone".to_string())));
     }
 
     #[test]

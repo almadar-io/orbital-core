@@ -14,7 +14,9 @@ pub(crate) struct Drew {
     /// Each `render-ui` it ran: what a watching session draws again for its own viewer. Kept only for a shown row.
     pub(crate) redraws: Vec<Redraw>,
     /// [`crate::kernel::Turn::saves_refused`]
-    pub(crate) saves_refused: Vec<bool>,
+    pub(crate) saves_refused: Box<[bool]>,
+    /// Whether the asker may not read the row this step left; `None` where the seal judges it.
+    pub(crate) row_refused: Option<bool>,
 }
 
 /// One `render-ui` a step ran, as a watching session draws it again for its own viewer: its slot, its unresolved content
@@ -62,6 +64,8 @@ pub(super) struct Painted {
     pub(super) drawn: Option<BindingContext>,
     pub(super) sources: Vec<RenderSource>,
     pub(super) effect_results: Vec<EffectResult>,
+    /// [`Drew::row_refused`]
+    pub(super) row_refused: Option<bool>,
 }
 
 impl Drawing {
@@ -132,7 +136,10 @@ impl crate::kernel::Turn<'_> {
         let mut sources = render_sources(&effect_results, &scopes);
         // A step nobody asked for draws for no one: the push to each page that has the row open judges it.
         // The row judged is the one drawn, as this step leaves it: its frame is written only after the paint.
-        let hidden = self.asking_session().is_some() && self.row_refused(trait_name, entity_id, &ctx.entity, Some(ctx));
+        let judged = self.asking_session().is_some().then(|| self.row_refused(trait_name, entity_id, &ctx.entity, Some(ctx)));
+        let hidden = judged == Some(true);
+        // No row, no verdict: the seal judges the one it finds held.
+        let row_refused = judged.filter(|_| !ctx.entity.is_null() && self.kernel().reads_by_membership() && self.judges_row(trait_name, entity_id));
         let mut shared = sources.iter_mut();
         let effect_results = effect_results
             .into_iter()
@@ -159,7 +166,7 @@ impl crate::kernel::Turn<'_> {
                 }
             })
             .collect();
-        Ok(Painted { drawn, sources, effect_results })
+        Ok(Painted { drawn, sources, effect_results, row_refused })
     }
 
     /// `effect`, which its viewer receives, with its arguments resolved over what that viewer may read; `None` when it
@@ -473,10 +480,27 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// What a step of `trait_name`'s `row` leaves for whoever shows it on; `None` when that is nothing.
-    pub(super) fn drew(&self, (trait_name, row): (&str, &str), drawing: Option<&Drawing>, sources: &[(String, Value, Option<LocalScope>)], saves_refused: Vec<bool>) -> Option<Box<Drew>> {
+    pub(super) fn drew(&self, (trait_name, row): (&str, &str), drawing: Option<&Drawing>, sources: &[(String, Value, Option<LocalScope>)], (saves_refused, row_refused): (Vec<bool>, Option<bool>)) -> Option<Box<Drew>> {
         let shown = !sources.is_empty() && self.kernel().a_shown_row(trait_name, row);
         let redraws = if shown { Drawing::redraws(drawing, sources) } else { Vec::new() };
-        (!redraws.is_empty() || !saves_refused.is_empty()).then(|| Box::new(Drew { redraws, saves_refused }))
+        (!redraws.is_empty() || !saves_refused.is_empty() || row_refused.is_some()).then(|| Box::new(Drew { redraws, saves_refused: saves_refused.into_boxed_slice(), row_refused }))
+    }
+
+    /// [`Self::step_row_hidden`] of the row `outcome` left, as its step judged it where it could wait.
+    pub(in crate::kernel) fn outcome_row_hidden(&self, trait_name: &str, outcome: &ProcessEventResult) -> bool {
+        let judged = outcome.drew.as_deref().and_then(|drew| drew.row_refused);
+        judged.unwrap_or_else(|| self.step_row_hidden(trait_name, &outcome.entity_id, &outcome.entity_data))
+    }
+
+    /// The step's verdict while the row held now holds nothing but what the step judged.
+    pub(in crate::kernel) fn held_row_judged(&self, trait_name: &str, outcome: &ProcessEventResult) -> Option<bool> {
+        let judged = outcome.drew.as_deref()?.row_refused?;
+        let held = self.held_frame_entity(trait_name, &outcome.entity_id);
+        let same = match held.fields() {
+            Some(fields) => fields.iter().all(|(field, value)| outcome.entity_data.get(field.as_str()).is_some_and(|left| left.equals_sharing(value))),
+            None => held.is_null(),
+        };
+        same.then_some(judged)
     }
 
     /// For each row `results` saved by an update, in their order: whether the viewer this step answers may not read it.

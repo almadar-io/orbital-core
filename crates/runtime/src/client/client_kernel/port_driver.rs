@@ -120,7 +120,10 @@ pub struct PortDriver {
     keeper: Option<Arc<dyn PortKeeper>>,
     feed: Mutex<FeedSlot>,
     /// The host's wake, held so a client started afresh tells it too.
-    landed: crate::kernel::handle_slot::HandleSlot<dyn Fn() + Send + Sync>,
+    landed: Arc<crate::kernel::handle_slot::HandleSlot<dyn Fn() + Send + Sync>>,
+    /// Who answers the client's `gpu/` asks; none: the kernel answers them `unsupported`.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    gpu: Option<(super::GpuAnswerers, super::gpu_worker::GpuWorker)>,
 }
 
 /// The open stream. No stream is drained or dropped while the slot is locked.
@@ -153,7 +156,10 @@ impl PortDriver {
         halves: crate::config::ProgramHalves,
         scheduler: crate::config::HostScheduler,
     ) -> Result<Self, crate::kernel::EntryError> {
-        Ok(Self { port: ClientPort::reading_lazy(schema.clone(), client_id, lazy.clone(), halves, scheduler)?, bridge, schema, lazy, halves, scheduler, keeper: None, feed: Mutex::default(), landed: Default::default() })
+        Ok(Self { port: ClientPort::reading_lazy(schema.clone(), client_id, lazy.clone(), halves, scheduler)?, bridge, schema, lazy, halves, scheduler, keeper: None, feed: Mutex::default(), landed: Default::default(),
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            gpu: None,
+        })
     }
 
     /// The one hook of a host that drives this port from its own loop: `told` is called on the answering thread when an
@@ -174,6 +180,10 @@ impl PortDriver {
             next.post(keeper.kept());
             next = next.keeping(Arc::clone(keeper));
         }
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        if let Some((answerers, _)) = &self.gpu {
+            next = next.answering_gpu(Arc::clone(answerers));
+        }
         if let Some(told) = self.landed.get() {
             next.on_landed(told);
         }
@@ -181,6 +191,14 @@ impl PortDriver {
             next.post(ClientIn::Credential { credential, subject: self.port.settled_subject() });
         }
         Ok(next)
+    }
+
+    /// Answer the client's `gpu/` asks through an answerer of its own (EXEC-GPU-1), off the thread that runs the port.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub fn answering_gpu(mut self, answerers: super::GpuAnswerers) -> Self {
+        let worker = super::gpu_worker::GpuWorker::start(&self.port, answerers(), Arc::clone(&self.landed));
+        self.gpu = Some((answerers, worker));
+        self
     }
 
     /// Keep what the port asks to keep across a restart in `keeper`.
@@ -257,7 +275,20 @@ impl PortDriver {
             bridge.settle_landed();
         }
         self.post_feed();
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        if let Some((_, worker)) = &self.gpu {
+            worker.settle(&self.port);
+        }
         self.port.run(now_ms);
+        self.feed_gpu();
+    }
+
+    /// What the last run asked of the device goes to it at once.
+    fn feed_gpu(&self) {
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        if let Some((_, worker)) = &self.gpu {
+            worker.feed(&self.port);
+        }
     }
 
     /// The next thing the host must do; what is answered here is answered on the way.
@@ -300,6 +331,7 @@ impl PortDriver {
                 other => return Some(PortWork::Out(Box::new(other))),
             }
         }
+        self.feed_gpu();
         None
     }
 
@@ -370,7 +402,7 @@ impl PortDriver {
                         waited = true;
                         let response = match &self.bridge {
                             Some(bridge) => bridge.send_request(&orbital, &leg),
-                            None => Err(BridgeError::Network("this host has no server".to_string())),
+                            None => Err(BridgeError::InvalidRequest("this host has no server".to_string())),
                         };
                         self.answer(ask, response);
                     }
