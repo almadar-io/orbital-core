@@ -300,9 +300,9 @@ impl PortDriver {
                     self.port.run(now_ms);
                 }
                 ClientOut::Register => return Some(PortWork::Register),
-                ClientOut::ReadLazy { ask, file } => {
-                    let message = format!("this host reads no lazy programs, so {file} cannot open");
-                    self.port.post(ClientIn::LazyRead { ask, answer: LazyAnswer::Unreadable { message } });
+                ClientOut::ReadLazy { ask, files } => {
+                    let answers = files.iter().map(|_| LazyAnswer::Unreadable { message: "this host reads no lazy programs".to_string() }).collect();
+                    self.port.post(ClientIn::LazyRead { ask, answers });
                     self.port.run(now_ms);
                 }
                 ClientOut::Post { ask, orbital, leg } => return Some(PortWork::Leg { ask, orbital, leg }),

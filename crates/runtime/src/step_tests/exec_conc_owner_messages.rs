@@ -815,9 +815,27 @@ fn control_a_send_the_rows_owner_ran_first_is_stepped_first() {
 
 /// `Desk` sends `WORK` and `OPEN` to the row `key` of `Line`. `Line` handles `WORK` only once `OPEN` took it to `ready`.
 fn postponing_program() -> OrbitalSchema {
+    from_json_value(&postponing_json()).unwrap()
+}
+
+/// [`postponing_program`] with `Watch` hearing the refusal of a `WORK` that `Desk` sent and no one will step.
+fn watched_postponing_program() -> OrbitalSchema {
+    let mut program = postponing_json();
+    let orbital = &mut program["orbitals"][0];
+    orbital["traits"].as_array_mut().unwrap().push(json!({
+        "name": "Watch", "linkedEntity": "Job",
+        "listens": [{ "event": "DELIVERY_REJECTED", "triggers": "REFUSED", "source": { "kind": "trait", "trait": "Desk" } }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "heard" }, { "name": "twice" }], "transitions": [
+            { "from": "idle", "to": "heard", "event": "REFUSED", "guard": ["and", ["=", "@payload.reason", "mailbox-full"], ["=", "@payload.event", "WORK"]] },
+            { "from": "heard", "to": "twice", "event": "REFUSED" }] } }));
+    orbital["pages"][0]["traits"].as_array_mut().unwrap().push(json!({ "ref": "Watch" }));
+    from_json_value(&program).unwrap()
+}
+
+fn postponing_json() -> serde_json::Value {
     let key = json!([{ "name": "key", "type": "string" }]);
     let listen = |event: &str| json!({ "event": event, "triggers": event, "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } });
-    from_json_value(&json!({ "name": "postponing", "typeContractVersion": 1, "orbitals": [{
+    json!({ "name": "postponing", "typeContractVersion": 1, "orbitals": [{
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
         "traits": [
@@ -831,8 +849,7 @@ fn postponing_program() -> OrbitalSchema {
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }, { "name": "done" }], "transitions": [
                   { "from": "idle", "to": "ready", "event": "OPEN" },
                   { "from": "ready", "to": "done", "event": "WORK" }] } }],
-        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
-    .unwrap()
+        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] })
 }
 
 fn settled(kernel: &RuntimeKernel) {
@@ -993,6 +1010,29 @@ fn the_sixty_fifth_postponed_message_drops_the_oldest_and_counts_it() {
     settled(&kernel);
     assert_eq!(table(&kernel, "messagesPostponed"), 65);
     assert_eq!(table(&kernel, "messagesPostponedDropped"), 1);
+}
+
+/// `Watch`'s state after `Desk` sent `count` `WORK`s that `Line` holds.
+fn watch_after_held(count: usize) -> String {
+    let kernel = served_with(watched_postponing_program());
+    for _ in 0..count {
+        detached(&kernel, "Desk", "SEND_WORK", json!({ "key": "y" }));
+    }
+    settled(&kernel);
+    kernel.program_turn().snapshot_trait("Watch", None).state.to_string()
+}
+
+// EXEC-QUEUE-14: the sender of the dropped message hears it, once, as `DELIVERY_REJECTED` `mailbox-full`.
+#[test]
+fn the_sender_of_a_message_dropped_at_the_bound_hears_mailbox_full() {
+    assert_eq!(watch_after_held(65), "heard");
+}
+
+// Control: at the bound nothing is dropped and nothing is refused.
+#[test]
+fn control_sixty_four_held_messages_refuse_nothing() {
+    let watch = watch_after_held(64);
+    assert!(watch != "heard" && watch != "twice", "{watch}");
 }
 
 /// [`asker_rows_program`] with a second hop: `Line` answers `HIT` by emitting `NEXT` to `Then`'s row, which goes to

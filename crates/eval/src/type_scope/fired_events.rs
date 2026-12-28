@@ -150,7 +150,9 @@ fn collect_schema_events(
                     | Some(ListenSource::Orbital { trait_name, .. }) => trait_name,
                     _ => continue,
                 };
-                if listen.key.is_some() {
+                // A refused `per` key, a failed mapping or a drop at the postponed bound tells the source.
+                let postponable = source.as_str() != td.name.as_str() && listen.event.to_string() != DELIVERY_REJECTED;
+                if listen.key.is_some() || postponable {
                     fired
                         .by_effect
                         .insert((source.clone(), DELIVERY_REJECTED.to_string()));
@@ -637,7 +639,7 @@ mod tests {
         .unwrap()
     }
 
-    /// EXEC-STEP-1a: the kernel produces `DELIVERY_REJECTED` from the emitting trait of a `per` edge.
+    /// EXEC-STEP-1a, EXEC-QUEUE-14: the kernel produces `DELIVERY_REJECTED` from the emitting trait of an edge.
     #[test]
     fn the_source_trait_of_a_per_edge_produces_delivery_rejected() {
         let fired = collect_schema_fired_events(&keyed_listen_schema(Some(serde_json::json!("@payload.key"))));
@@ -648,9 +650,11 @@ mod tests {
     }
 
     #[test]
-    fn control_an_edge_without_per_produces_no_delivery_rejected() {
+    fn the_source_trait_of_an_edge_without_per_produces_delivery_rejected() {
         let fired = collect_schema_fired_events(&keyed_listen_schema(None));
-        assert!(!fired.contains_any_trait("DELIVERY_REJECTED"));
+        assert!(fired.contains_for_trait("Sender", "DELIVERY_REJECTED"));
+        assert!(!fired.contains_for_trait("Receiver", "DELIVERY_REJECTED"));
+        assert!(!fired.contains_for_trait("Bystander", "DELIVERY_REJECTED"));
     }
 
     /// A list whose search control sits behind `(if @config.bodySearch …)`, both in a transition

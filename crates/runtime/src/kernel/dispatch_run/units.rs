@@ -1972,7 +1972,8 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Keep `item` for its instance until its next state change, as a message of who sent it: its chain stays open while it
-    /// waits (EXEC-INBOUND-1). At the bound the oldest goes, counted. Only the owner's turn that judged it calls this.
+    /// waits (EXEC-INBOUND-1). At the bound the oldest goes, counted, and its sender is told. Only the owner's turn that
+    /// judged it calls this.
     fn postpone_message(&self, item: CascadeItem, steps: usize, memory: DispatchMemory) {
         let instance = (item.trait_name.clone(), item.state_id(item.row.as_deref().unwrap_or_default()).to_string());
         let Some(holder) = self.postponed_key(&instance.0, &instance.1) else { return };
@@ -1991,8 +1992,38 @@ impl crate::kernel::Turn<'_> {
         let dropped = self.kernel().records.postpone(holder.at(&row), instance, Box::new(sent));
         let mail = &self.kernel().postponed;
         mail.postponed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if dropped.is_some() {
+        if let Some(dropped) = dropped {
             mail.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.refuse_dropped(*dropped);
+        }
+    }
+
+    /// Tell the sender of a delivery dropped at the bound: `DELIVERY_REJECTED` `mailbox-full` to the emitter's declared
+    /// listeners, mailed as the sender's own run (EXEC-QUEUE-14). A dropped `DELIVERY_REJECTED` is not refused again.
+    fn refuse_dropped(&self, dropped: super::owners::SentUnit) {
+        let super::owners::SentUnit { item, context, steps, memory, .. } = dropped;
+        let Some(emitter) = RuntimeKernel::delivery_emitter(&item) else { return };
+        if emitted_event(&item.delivery) == Some(orbital_core_base::envelope::DELIVERY_REJECTED) {
+            return;
+        }
+        let Some(sender) = crate::kernel::dispatch_scope::table_key(context.session()) else { return };
+        let refused = self.refusal_of(&item.trait_name, &item.event, orbital_core_base::envelope::DeliverRefusalKind::MailboxFull);
+        let (now, _) = self.stamp();
+        let context = context.released_at(now);
+        let mut heard = Vec::new();
+        {
+            let _sender = self.enter_context(&context);
+            self.queue_refusal(&self.kernel().emit_source(&emitter), &emitter, &refused, &mut heard);
+        }
+        if heard.is_empty() {
+            tracing::warn!(trait_name = %item.trait_name, event = %item.event, emitter = %emitter, "delivery:dropped-at-the-bound, no trait listens for its refusal");
+        }
+        let pool = self.kernel().owner_pool();
+        for item in heard {
+            let context = Arc::new(context.released_at(now));
+            let ticket = context.lineage().map(|lineage| lineage.ticket());
+            let sent = super::owners::SentUnit { item, at: None, steps, memory: memory.clone(), context, ticket };
+            pool.mail(super::process::ProcessId::from(&sender), super::owners::OwnerMessage::Deliver(Box::new(sent)));
         }
     }
 

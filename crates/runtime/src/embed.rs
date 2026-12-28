@@ -757,12 +757,30 @@ impl EmbeddedKernel {
 
     /// Load the pending lazy orbital `orbital` from `schema`, the file its host read (EXEC-LOAD-2), as [`Self::register_lazy`]
     /// loads a program: its traits then dispatch and its ticks run.
-    pub fn load_lazy_orbital(&self, orbital: &str, mut schema: OrbitalSchema) -> Result<(), String> {
+    pub fn load_lazy_orbital(&self, orbital: &str, schema: OrbitalSchema) -> Result<(), String> {
+        self.load_lazy_orbitals(vec![(orbital.to_string(), schema)])
+    }
+
+    /// [`Self::load_lazy_orbital`] for every part the host read together, as one registration; a part that cannot be loaded
+    /// fails alone.
+    pub fn load_lazy_orbitals(&self, parts: Vec<(String, OrbitalSchema)>) -> Result<(), String> {
+        if parts.is_empty() {
+            return Ok(());
+        }
         let _call = self.kernel.host_drain();
-        orbital_core_eval::link::link(&mut schema).map_err(|e| crate::kernel::KernelError::LinkFailed(e).to_string())?;
-        self.kernel.load_orbital_from(orbital, crate::LazyProgram { schema }).map_err(|e| e.to_string())?;
+        let mut refused = Vec::new();
+        let mut linked = Vec::new();
+        for (orbital, mut schema) in parts {
+            match orbital_core_eval::link::link(&mut schema) {
+                Ok(_) => linked.push((orbital, crate::LazyProgram { schema })),
+                Err(e) => refused.push(crate::kernel::KernelError::LinkFailed(e).to_string()),
+            }
+        }
+        if let Err(e) = self.kernel.load_orbitals_from(linked) {
+            refused.push(e.to_string());
+        }
         *self.trait_owners.lock() = Arc::new(TraitOwners::from_kernel(&self.kernel));
-        Ok(())
+        if refused.is_empty() { Ok(()) } else { Err(refused.join("; ")) }
     }
 
     fn dispatch_wire(&self, orbital: &str, dispatch: ClientDispatch) -> Result<DispatchWire, String> {

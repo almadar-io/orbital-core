@@ -228,8 +228,9 @@ pub enum ClientIn {
     /// The host's address moved to `path` outside the kernel (an address-bar back or forward): its page opens as by
     /// [`ClientIn::Navigate`], and the host is asked to change nothing in its address.
     Location { path: String },
-    /// The host read the lazy file [`ClientOut::ReadLazy`] `ask` named; the navigation waiting on it continues.
-    LazyRead { ask: u64, answer: LazyAnswer },
+    /// The host read the lazy files [`ClientOut::ReadLazy`] `ask` named, one answer per file in their order; the navigation
+    /// waiting on them continues.
+    LazyRead { ask: u64, answers: Vec<LazyAnswer> },
     /// The host finished the `host-ask` of `op`: `succeeded` when it answered `ok`. A success of an operator whose
     /// definition ends the host credential drops the identity the host kept ([`ClientOut::KeepIdentity`]).
     HostAsked { op: String, succeeded: bool },
@@ -256,9 +257,9 @@ pub enum ClientOut {
     /// Register the program this client runs with the host (the same resolved program the host started the kernel
     /// with), and post the answer as [`ClientIn::Registered`].
     Register,
-    /// Read the lazy program `file` (a path beside the program's own), and post it as [`ClientIn::LazyRead`] `ask`: the
-    /// page a navigation resolved to lives in it. A host whose kernel reads lazy files itself is never asked.
-    ReadLazy { ask: u64, file: String },
+    /// Read the lazy programs `files` (paths beside the program's own), and post them as [`ClientIn::LazyRead`] `ask`: the
+    /// page a navigation resolved to lives in them. A host whose kernel reads lazy files itself is never asked.
+    ReadLazy { ask: u64, files: Vec<String> },
     /// Post `leg` to `orbital` raw, and post its answer as [`ClientIn::Answer`] `ask`.
     Post { ask: u64, orbital: String, leg: Box<EventRequest> },
     /// What a dispatch or a wake (input `input`) painted before anything was posted, and the traits now awaiting its legs.
@@ -791,8 +792,8 @@ fn leg_transition(target: &Option<(String, String)>) -> DeclaredByRef<'_> {
 /// pending ones.
 struct LazyWait {
     input: u64,
-    orbital: String,
-    rest: Vec<(String, String)>,
+    /// Each orbital asked for, with its file, in the order the files were named.
+    parts: Vec<(String, String)>,
     open: Option<PendingOpen>,
 }
 
@@ -1207,13 +1208,14 @@ impl ClientPort {
         }
     }
 
-    /// Ask the host to read lazy orbital `orbital`'s `file`; the navigation `open` waits for it.
-    fn read_lazy(&self, input: u64, orbital: String, file: String, rest: Vec<(String, String)>, open: Option<PendingOpen>) {
+    /// Ask the host to read the files of the lazy `parts` (orbital, file); the navigation `open` waits for them.
+    fn read_lazy(&self, input: u64, parts: Vec<(String, String)>, open: Option<PendingOpen>) {
         let mut state = self.state.lock();
         let ask = state.next_ask;
         state.next_ask += 1;
-        state.lazy.insert(ask, LazyWait { input, orbital, rest, open });
-        state.outbox.push_back(ClientOut::ReadLazy { ask, file });
+        let files = parts.iter().map(|(_, file)| file.clone()).collect();
+        state.lazy.insert(ask, LazyWait { input, parts, open });
+        state.outbox.push_back(ClientOut::ReadLazy { ask, files });
     }
 
     /// Ask for the lazy files `path`'s page needs that no prefetch has asked for yet.
@@ -1222,15 +1224,14 @@ impl ClientPort {
         if runtime.reads_lazy_files() {
             return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
         }
-        let mut files: Vec<(String, String)> = {
+        let files: Vec<(String, String)> = {
             let mut state = self.state.lock();
             runtime.route_lazy_files(path).into_iter().filter(|(orbital, _)| state.prefetching.insert(orbital.clone())).collect()
         };
         if files.is_empty() {
             return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
         }
-        let (orbital, file) = files.remove(0);
-        self.read_lazy(input, orbital, file, files, None);
+        self.read_lazy(input, files, None);
     }
 
     /// The host's register answer, read: the kernel learns the topology and the posts that waited go out; a refusal is
@@ -1315,39 +1316,53 @@ impl ClientPort {
         Ok(())
     }
 
-    /// The host read a lazy file: load its program and continue the navigation that waited on it.
-    fn lazy_read(&self, input: u64, ask: u64, answer: LazyAnswer) {
-        let Some(LazyWait { input: owner, orbital, mut rest, open }) = self.state.lock().lazy.remove(&ask) else {
+    /// The host read the lazy files: load their programs together and continue the navigation that waited on them. A file
+    /// that could not be read or loaded fails alone: the others are loaded.
+    fn lazy_read(&self, input: u64, ask: u64, answers: Vec<LazyAnswer>) {
+        let Some(LazyWait { input: owner, parts, open }) = self.state.lock().lazy.remove(&ask) else {
             return self.out(ClientOut::failed(input, None, format!("a lazy read came for ask {ask}, which no navigation is waiting on")));
         };
-        self.state.lock().prefetching.remove(&orbital);
-        // A prefetch and a navigation can both ask for one file: the answer that comes second finds it loaded.
-        let pending = self.kernel.embedded.kernel().lazy_orbital_pending(&orbital);
-        let loaded = match answer {
-            _ if !pending => Ok(()),
-            LazyAnswer::Read { text, islands } => orbital_core_base::schema::parse_schema(&text)
-                .map_err(|e| e.to_string())
-                .and_then(|schema| self.kernel.embedded.load_lazy_orbital(&orbital, schema))
-                .and_then(|()| self.kernel.embedded.kernel().install_more_islands(&islands)),
-            LazyAnswer::Unreadable { message } => Err(message),
-        };
-        let loaded = loaded.and_then(|()| self.watch_loaded());
-        let Some(open) = open else {
-            if let Err(reason) = loaded {
-                tracing::warn!(target: "almadar::client", orbital = %orbital, reason = %reason, "prefetch: the lazy program could not be read; the navigation to it reads it again");
+        {
+            let mut state = self.state.lock();
+            for (orbital, _) in &parts {
+                state.prefetching.remove(orbital);
             }
-            if !rest.is_empty() {
-                let (next, file) = rest.remove(0);
-                return self.read_lazy(owner, next, file, rest, None);
+        }
+        let runtime = self.kernel.embedded.kernel();
+        let mut failures = Vec::new();
+        if answers.len() != parts.len() {
+            failures.push(format!("the host answered {} of {} lazy files", answers.len(), parts.len()));
+        }
+        let mut programs = Vec::new();
+        let mut more_islands = Vec::new();
+        for ((orbital, file), answer) in parts.into_iter().zip(answers) {
+            // A prefetch and a navigation can both ask for one file: the answer that comes second finds it loaded.
+            if !runtime.lazy_orbital_pending(&orbital) {
+                continue;
+            }
+            match answer {
+                LazyAnswer::Read { text, islands } => match orbital_core_base::schema::parse_schema(&text) {
+                    Ok(schema) => {
+                        programs.push((orbital, schema));
+                        more_islands.extend(islands);
+                    }
+                    Err(e) => failures.push(format!("{file}: {e}")),
+                },
+                LazyAnswer::Unreadable { message } => failures.push(format!("{file}: {message}")),
+            }
+        }
+        let loaded = self.kernel.embedded.load_lazy_orbitals(programs);
+        let installed = runtime.install_more_islands(&more_islands);
+        failures.extend([loaded, installed, self.watch_loaded()].into_iter().filter_map(Result::err));
+        let failed = (!failures.is_empty()).then(|| failures.join("; "));
+        let Some(open) = open else {
+            if let Some(reason) = failed {
+                tracing::warn!(target: "almadar::client", reason = %reason, "prefetch: a lazy program could not be read; the navigation to it reads it again");
             }
             return self.out(ClientOut::done(owner, Vec::new(), Vec::new()));
         };
-        if let Err(reason) = loaded {
+        if let Some(reason) = failed {
             return self.out(ClientOut::failed(owner, None, format!("Could not open {}: {reason}", open.path)));
-        }
-        if !rest.is_empty() {
-            let (next, file) = rest.remove(0);
-            return self.read_lazy(owner, next, file, rest, Some(open));
         }
         self.open_page(owner, &open.path, open.explicit.as_ref(), open.crumb.as_deref(), open.step, open.redirected);
     }
@@ -1532,9 +1547,8 @@ impl ClientPort {
     fn load_route_files(&self, input: u64, path: &str, explicit: Option<&Value>, crumb: Option<&str>, step: HistoryStep, redirected: bool) -> bool {
         let runtime = self.kernel.embedded.kernel();
         if !runtime.reads_lazy_files() {
-            let mut files = runtime.route_lazy_files(path);
+            let files = runtime.route_lazy_files(path);
             if !files.is_empty() {
-                let (orbital, file) = files.remove(0);
                 let open = PendingOpen {
                     path: path.to_string(),
                     explicit: explicit.cloned(),
@@ -1542,18 +1556,22 @@ impl ClientPort {
                     step,
                     redirected,
                 };
-                self.read_lazy(input, orbital, file, files, Some(open));
+                self.read_lazy(input, files, Some(open));
                 return false;
             }
         } else {
+            let mut programs = Vec::new();
+            let mut failures = Vec::new();
             for (orbital, file) in runtime.route_lazy_files(path) {
-                let loaded = runtime
-                    .read_lazy_in_place(&file)
-                    .and_then(|program| self.kernel.embedded.load_lazy_orbital(&orbital, program.schema));
-                if let Err(e) = loaded {
-                    self.out(ClientOut::failed(input, None, format!("Could not open {path} ({file}): {e}")));
-                    return false;
+                match runtime.read_lazy_in_place(&file) {
+                    Ok(program) => programs.push((orbital, program.schema)),
+                    Err(e) => failures.push(format!("{file}: {e}")),
                 }
+            }
+            failures.extend(self.kernel.embedded.load_lazy_orbitals(programs).err());
+            if !failures.is_empty() {
+                self.out(ClientOut::failed(input, None, format!("Could not open {path}: {}", failures.join("; "))));
+                return false;
             }
         }
         true
@@ -1739,7 +1757,7 @@ impl ClientPort {
                 self.navigate(input, path, params.as_ref(), crumb.as_deref(), step)
             }
             ClientIn::Location { path } => self.open_page(input, &path, None, None, HistoryStep::Keep, false),
-            ClientIn::LazyRead { ask, answer } => self.lazy_read(input, ask, answer),
+            ClientIn::LazyRead { ask, answers } => self.lazy_read(input, ask, answers),
             ClientIn::Prefetch { path } => self.prefetch(input, &path),
             ClientIn::HostAsked { op, succeeded } => {
                 if succeeded && orbital_core_base::language::registry::try_get_operator(&op).is_some_and(|operator| operator.ends_host_credential) {
@@ -2241,8 +2259,9 @@ impl ClientPort {
 
     fn answered(&self, input: u64, ask: u64, answer: Result<EventResponse, BridgeError>) {
         let lazy = self.state.lock().lazy.remove(&ask);
-        if let Some(LazyWait { input: owner, orbital, .. }) = lazy {
-            return self.out(ClientOut::failed(owner, None, format!("a leg answer came for the lazy read of {orbital}")));
+        if let Some(LazyWait { input: owner, parts, .. }) = lazy {
+            let orbitals = parts.iter().map(|(orbital, _)| orbital.as_str()).collect::<Vec<_>>().join(", ");
+            return self.out(ClientOut::failed(owner, None, format!("a leg answer came for the lazy read of {orbitals}")));
         }
         let arrived = {
             let mut state = self.state.lock();

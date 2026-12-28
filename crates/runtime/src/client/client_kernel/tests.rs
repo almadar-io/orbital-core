@@ -3071,11 +3071,11 @@ fn a_ported_navigate_to_a_lazy_page_asks_the_host_to_read_it_then_opens_it() {
     port.post(navigate("/late"));
     port.run(0);
     let outs = taken(&port);
-    let ask = outs.iter().find_map(|out| if let ClientOut::ReadLazy { ask, file } = out { Some((*ask, file.clone())) } else { None });
-    let (ask, file) = ask.unwrap_or_else(|| panic!("the port asks for the lazy file: {outs:?} pending {:?}", port.kernel().embedded.kernel().lazy_pending()));
-    assert_eq!(file, "lazy/Late.orb");
+    let ask = outs.iter().find_map(|out| if let ClientOut::ReadLazy { ask, files } = out { Some((*ask, files.clone())) } else { None });
+    let (ask, files) = ask.unwrap_or_else(|| panic!("the port asks for the lazy file: {outs:?} pending {:?}", port.kernel().embedded.kernel().lazy_pending()));
+    assert_eq!(files, ["lazy/Late.orb"]);
     assert!(pages_opened(&outs).is_empty(), "nothing opens before the program is read: {outs:?}");
-    port.post(ClientIn::LazyRead { ask, answer: LazyAnswer::Read { text: late_program_text(), islands: Vec::new() } });
+    port.post(ClientIn::LazyRead { ask, answers: vec![LazyAnswer::Read { text: late_program_text(), islands: Vec::new() }] });
     port.run(0);
     let outs = taken(&port);
     assert_eq!(pages_opened(&outs), [(Some("LatePage".to_string()), HistoryStep::Replace, Value::object(ValueMap::default()))], "{outs:?}");
@@ -3095,7 +3095,7 @@ fn lazy_page_opened(program: String) -> ClientPort {
     port.post(navigate("/late"));
     port.run(0);
     let ask = taken(&port).iter().find_map(|out| if let ClientOut::ReadLazy { ask, .. } = out { Some(*ask) } else { None }).unwrap();
-    port.post(ClientIn::LazyRead { ask, answer: LazyAnswer::Read { text: program, islands: Vec::new() } });
+    port.post(ClientIn::LazyRead { ask, answers: vec![LazyAnswer::Read { text: program, islands: Vec::new() }] });
     port.run(0);
     taken(&port);
     port
@@ -3134,7 +3134,7 @@ fn edge_an_unreadable_lazy_file_fails_the_navigation_and_an_eager_page_asks_for_
     let input = port.post(navigate("/late"));
     port.run(0);
     let ask = taken(&port).iter().find_map(|out| if let ClientOut::ReadLazy { ask, .. } = out { Some(*ask) } else { None }).unwrap();
-    port.post(ClientIn::LazyRead { ask, answer: LazyAnswer::Unreadable { message: "404".into() } });
+    port.post(ClientIn::LazyRead { ask, answers: vec![LazyAnswer::Unreadable { message: "404".into() }] });
     port.run(0);
     let outs = taken(&port);
     assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, message, .. } if *i == input && message.contains("/late") && message.contains("404"))), "{outs:?}");
@@ -3797,7 +3797,7 @@ fn a_ported_prefetch_reads_a_lazy_page_once_and_the_navigation_reads_nothing_and
     let asks: Vec<u64> = outs.iter().filter_map(|out| if let ClientOut::ReadLazy { ask, .. } = out { Some(*ask) } else { None }).collect();
     assert_eq!(asks.len(), 1, "{outs:?}");
     assert!(pages_opened(&outs).is_empty(), "a prefetch opens nothing: {outs:?}");
-    port.post(ClientIn::LazyRead { ask: asks[0], answer: LazyAnswer::Read { text: late_program_text(), islands: Vec::new() } });
+    port.post(ClientIn::LazyRead { ask: asks[0], answers: vec![LazyAnswer::Read { text: late_program_text(), islands: Vec::new() }] });
     port.run(0);
     taken(&port);
     port.post(navigate("/late"));
@@ -3805,6 +3805,56 @@ fn a_ported_prefetch_reads_a_lazy_page_once_and_the_navigation_reads_nothing_and
     let outs = taken(&port);
     assert!(!outs.iter().any(|out| matches!(out, ClientOut::ReadLazy { .. })), "{outs:?}");
     assert_eq!(pages_opened(&outs).len(), 1, "{outs:?}");
+}
+
+/// [`lazy_routed_port`] whose lazy page also places a trait a second lazy orbital owns.
+fn two_part_port() -> ClientPort {
+    let mut program = serde_json::to_value(routed_program()).unwrap();
+    program["lazyPages"] = serde_json::json!([
+        { "path": "/late", "name": "LatePage", "orbital": "Late", "orbRef": "lazy/Late.orb", "places": ["LateTrait", "LaterTrait"], "traits": [{ "name": "LateTrait", "dispatchMode": "hybridClientOnly", "embeds": [] }] },
+        { "path": "/later", "name": "LaterPage", "orbital": "Later", "orbRef": "lazy/Later.orb", "places": ["LaterTrait"], "traits": [{ "name": "LaterTrait", "dispatchMode": "hybridClientOnly", "embeds": [] }] }
+    ]);
+    let port = ClientPort::new(from_json_value(&program).unwrap(), "nav-test", crate::support::SCHEDULER).unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.run(0);
+    taken(&port);
+    port
+}
+
+/// Opens `/late` on [`two_part_port`], answers its one ask with `second` for the second file, and answers the outs and
+/// how many parts were still pending as each part landed.
+fn two_parts_answered(second: LazyAnswer) -> (ClientPort, Vec<ClientOut>, Vec<usize>) {
+    let port = two_part_port();
+    let pending = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&pending);
+    port.kernel().embedded.kernel().on_lazy_loaded(Arc::new(move |kernel: &crate::kernel::RuntimeKernel, _: &OrbitalSchema| seen.lock().push(kernel.lazy_pending().len())));
+    port.post(navigate("/late"));
+    port.run(0);
+    let outs = taken(&port);
+    let asks: Vec<(u64, Vec<String>)> = outs.iter().filter_map(|out| if let ClientOut::ReadLazy { ask, files } = out { Some((*ask, files.clone())) } else { None }).collect();
+    assert_eq!(asks.len(), 1, "one ask names every file the page needs: {outs:?}");
+    assert_eq!(asks[0].1, ["lazy/Late.orb", "lazy/Later.orb"]);
+    port.post(ClientIn::LazyRead { ask: asks[0].0, answers: vec![LazyAnswer::Read { text: late_program_text(), islands: Vec::new() }, second] });
+    port.run(0);
+    let outs = taken(&port);
+    let pending = pending.lock().clone();
+    (port, outs, pending)
+}
+
+#[test]
+fn the_files_one_page_needs_are_asked_together_and_published_once() {
+    let text = late_program_text().replace("Late", "Later").replace("/late", "/later").replace("Memo", "Jot");
+    let (_port, outs, pending) = two_parts_answered(LazyAnswer::Read { text, islands: Vec::new() });
+    assert_eq!(pending, [0, 0], "a part was published without the other");
+    assert_eq!(pages_opened(&outs).len(), 1, "{outs:?}");
+}
+
+#[test]
+fn a_missing_file_fails_alone() {
+    let (port, outs, _) = two_parts_answered(LazyAnswer::Unreadable { message: "404".into() });
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { message, .. } if message.contains("lazy/Later.orb: 404"))), "{outs:?}");
+    assert!(pages_opened(&outs).is_empty(), "{outs:?}");
+    assert_eq!(port.kernel().embedded.kernel().lazy_pending(), ["Later"]);
 }
 
 struct RegisterCountingBridge {
