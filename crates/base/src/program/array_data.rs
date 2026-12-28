@@ -55,6 +55,10 @@ impl<'a> Iterator for ListIter<'a> {
         let left = self.end - self.at;
         (left, Some(left))
     }
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        self.at = self.at.saturating_add(n).min(self.end);
+        self.next()
+    }
 }
 
 impl ExactSizeIterator for ListIter<'_> {}
@@ -314,6 +318,18 @@ mod tests {
         assert_eq!(f, bf);
         assert_eq!(i, bi);
         assert_eq!(f, f.clone());
+    }
+
+    #[test]
+    fn a_jump_in_a_list_answers_what_the_walk_answers() {
+        let list = ArrayData::f64(vec![1.0, 2.0, 3.0, 4.0]);
+        let mut it = list.view().iter();
+        assert_eq!(it.nth(1).as_deref(), Some(&Value::Number(2.0)));
+        assert_eq!(it.next().as_deref(), Some(&Value::Number(3.0)));
+        assert!(it.nth(1).is_none());
+        assert!(it.next().is_none());
+        assert!(list.view().iter().nth(usize::MAX).is_none());
+        assert_eq!(list.view().iter().skip(2).count(), 2);
     }
 
     #[test]
