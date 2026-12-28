@@ -340,12 +340,15 @@ impl crate::kernel::Turn<'_> {
 
     /// Which page a client shows and what mounts for it: the named page, else the most specific page a route matches,
     /// else the `[initial]` page, else the first route page in declaration order; an undeclared "/" opens that same page
-    /// and any other unmatched route resolves to the `[notFound]` page.
+    /// and any other unmatched route resolves to the `[notFound]` page. A route's lazy parts are loaded first (EXEC-LOAD-2).
     pub fn page_circuit(
         &self,
         page: Option<&str>,
         route: Option<&str>,
     ) -> Result<PageCircuit, String> {
+        if let (None, Some(route)) = (page, route) {
+            self.load_route(route).map_err(|error| error.to_string())?;
+        }
         let pages = self.kernel().route_pages();
         let address = match (page, route) {
             (None, Some(route)) => Some(self.kernel().route_address(route)),

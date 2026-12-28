@@ -675,9 +675,12 @@ impl RuntimeKernel {
     /// loaded page whose traits are all held, or to none. A page may list a trait another lazy orbital owns: that
     /// orbital's file is needed too.
     pub fn route_lazy_files(&self, route_path: &str) -> Vec<(String, String)> {
-        let loaded = self.route_patterns();
         let registered = self.program();
         let pending = &registered.lazy_pending;
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let loaded = self.route_patterns();
         let patterns = loaded.iter().map(String::as_str).chain(pending.iter().flat_map(Stub::route_patterns));
         let matched = orbital_core_base::route::best_path_match(route_path, patterns).map(str::to_string);
         let Some(best) = matched.or_else(|| self.resolved_route_pattern(route_path)) else { return Vec::new() };
@@ -703,6 +706,16 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn load_trait(&self, trait_name: &str) -> Result<(), KernelError> {
         self.kernel().ensure_trait_loaded(trait_name)?;
         self.run_own_judgements();
+        Ok(())
+    }
+
+    /// Load every part the page `route` opens needs (EXEC-LOAD-2). A browser's host reads the files itself, before it opens
+    /// the page.
+    pub(super) fn load_route(&self, route: &str) -> Result<(), KernelError> {
+        if self.kernel().reads_lazy_files() {
+            self.kernel().ensure_route_loaded(route)?;
+            self.run_own_judgements();
+        }
         Ok(())
     }
 
@@ -997,6 +1010,67 @@ mod tests {
         kernel.load_orbital_from("Late", LazyProgram { schema: late }).unwrap();
         assert_eq!(needed("/late"), ["People"], "the page is held, what it lists is not yet");
         assert!(needed("/").is_empty(), "control: a page whose traits are all held needs nothing");
+    }
+
+    /// A server reads the parts of a page before it announces the page: the first visit after a start finds none loaded.
+    #[test]
+    fn the_first_visit_of_a_page_loads_every_part_the_page_lists_a_trait_of() {
+        struct Parts;
+        impl LazySource for Parts {
+            fn read(&self, file: &str) -> Result<LazyProgram, String> {
+                let named = |name: &str| {
+                    let mut def = hear(false);
+                    def["name"] = name.into();
+                    def
+                };
+                let (name, part) = match file {
+                    "lazy/Late.orb" => ("Late", orbital("Late", "Memo", named("Hear"), serde_json::json!([{ "name": "LatePage", "path": "/late", "traits": [{ "ref": "Hear" }, { "ref": "Bridge" }] }]))),
+                    "lazy/People.orb" => ("People", orbital("People", "Human", named("Bridge"), serde_json::json!([{ "name": "PeoplePage", "path": "/people", "traits": [{ "ref": "Bridge" }] }]))),
+                    other => return Err(format!("{other}: no such file")),
+                };
+                let mut schema = program(vec![part], serde_json::json!([]));
+                schema.name = name.into();
+                Ok(LazyProgram { schema })
+            }
+        }
+        let started = || {
+            let kernel = bare_kernel();
+            kernel.set_lazy_source(Arc::new(Parts));
+            let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
+            let page = |orbital: &str, name: &str, path: &str, own: &str, places: serde_json::Value| {
+                serde_json::json!({
+                    "path": path, "name": name, "orbital": orbital, "orbRef": format!("lazy/{orbital}.orb"), "places": places,
+                    "traits": [{ "name": own, "dispatchMode": "persistedAwaited", "embeds": [] }]
+                })
+            };
+            let pages = serde_json::json!([
+                page("Late", "LatePage", "/late", "Hear", serde_json::json!(["Hear", "Bridge"])),
+                page("People", "PeoplePage", "/people", "Bridge", serde_json::json!(["Bridge"])),
+            ]);
+            kernel.register_schema(program(vec![main], pages)).unwrap();
+            kernel
+        };
+        let announced = |kernel: &Arc<RuntimeKernel>, route: &str| {
+            let (page, payload) = kernel.program_turn().route_mount_announcement(route, None).unwrap().expect("the route has a page");
+            (page, payload.get("traits").cloned())
+        };
+        let kernel = started();
+        // The request names the page's own orbital: that part alone is loaded when the page is announced.
+        kernel.ensure_orbital_loaded("Late").unwrap();
+        let (page, traits) = announced(&kernel, "/late");
+        assert_eq!(page, "LatePage");
+        assert_eq!(traits, Some(Value::array(vec![Value::string("Hear"), Value::string("Bridge")])));
+        assert!(kernel.lazy_pending().is_empty());
+
+        let kernel = started();
+        kernel.ensure_orbital_loaded("Late").unwrap();
+        let request: crate::effects::response::EventRequest = from_json_value(&serde_json::json!({ "event": "INIT", "clientId": "page-1", "route": "/late", "mount": [{ "trait": "Hear", "event": "INIT" }] })).unwrap();
+        kernel.host_turn(Some("page-1")).record_request_mount("Late", &request);
+        assert!(kernel.trait_mounted("Hear") && kernel.trait_mounted("Bridge"), "the client holds every trait of the page it opened");
+
+        let control = started();
+        assert_eq!(announced(&control, "/people").0, "PeoplePage");
+        assert_eq!(control.lazy_pending(), ["Late"], "control: a part the page needs nothing of stays unloaded");
     }
 
     #[test]
