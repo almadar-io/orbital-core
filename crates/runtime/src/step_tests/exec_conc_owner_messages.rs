@@ -885,7 +885,10 @@ fn browser_posting_program(guarded: bool) -> OrbitalSchema {
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }, { "name": "done" }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "ARM", "effects": [["set", "@entity.mode", "open"]] },
                   { "from": "idle", "to": "ready", "event": "OPEN", "effects": [["set", "@entity.mode", "shut"]] },
-                  { "from": "ready", "to": "done", "event": "WORK" }] } }],
+                  { "from": "ready", "to": "done", "event": "WORK" },
+                  { "from": "idle", "to": "half", "event": "HALF" },
+                  { "from": "half", "to": "ready", "event": "GO" },
+                  { "from": "half", "to": "ready", "event": "OPEN", "effects": [["set", "@entity.mode", "shut"]] }] } }],
         "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Page" }, { "ref": "Line" }] }] }] }))
     .unwrap()
 }
@@ -926,6 +929,31 @@ fn a_held_browser_delivery_is_judged_by_its_listens_when_again_as_it_is_processe
     posted.join().unwrap();
     settled(&kernel);
     assert_eq!(line_of_s1(&kernel), "ready");
+}
+
+/// The guarded delivery held in `idle`, then held a second time in `half`, then released by `then`.
+fn held_twice_then(then: &str) -> String {
+    let kernel = served_with(browser_posting_program(true));
+    let send = |event: &str| crate::support::door::run_as(&kernel.host_turn(Some("s1")), Some("s1"), "Line", None, event, Value::Null).unwrap();
+    send("ARM");
+    let posted = post_work_from_s1(&kernel);
+    until("the posted delivery is held", || table(&kernel, "messagesPostponed") == 1);
+    send("HALF");
+    until("the delivery is held again", || table(&kernel, "messagesPostponed") == 2);
+    send(then);
+    posted.join().unwrap();
+    settled(&kernel);
+    line_of_s1(&kernel)
+}
+
+#[test]
+fn a_browser_delivery_held_twice_is_still_judged_by_its_listens_when() {
+    assert_eq!(held_twice_then("OPEN"), "ready");
+}
+
+#[test]
+fn control_a_browser_delivery_held_twice_steps_while_its_when_still_holds() {
+    assert_eq!(held_twice_then("GO"), "done");
 }
 
 // Control: the same event with no delivery is the viewer's own call, answered at once and never held.

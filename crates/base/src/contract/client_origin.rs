@@ -57,6 +57,14 @@ impl BrowserFields {
         }
     }
 
+    /// Whether `field` is one of these, `id` included only when named.
+    pub fn names(&self, field: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Named(names) => names.contains(field),
+        }
+    }
+
     pub fn union(&mut self, other: &Self) {
         match (&mut *self, other) {
             (Self::All, _) => {}
@@ -77,6 +85,8 @@ pub struct ClientOrigin {
     credential_refused: ByTrait,
     /// The fields of each trait's frame the browser reads, by trait name.
     pub reads: HashMap<String, BrowserFields>,
+    /// The fields of each trait's frame a step the browser runs writes, by trait name.
+    pub writes: HashMap<String, BrowserFields>,
     /// The events some effect's pattern prop names.
     pub pattern_events: HashSet<String>,
     /// By event, the traits that render a pattern whose event-subscription prop names it literally.
@@ -116,6 +126,9 @@ fn sorted_entries(map: &ByTrait) -> Vec<(&str, &str, Origin)> {
 struct Part {
     reads: HashSet<String>,
     whole: bool,
+    /// What its `set`s target.
+    writes: HashSet<String>,
+    writes_whole: bool,
     /// Events the part emits or routes a completion to, on its own trait.
     emits: Vec<String>,
     /// An emit whose event is an expression.
@@ -130,6 +143,14 @@ impl Part {
             BrowserFields::All
         } else {
             BrowserFields::Named(self.reads.clone())
+        }
+    }
+
+    fn written(&self) -> BrowserFields {
+        if self.writes_whole {
+            BrowserFields::All
+        } else {
+            BrowserFields::Named(self.writes.clone())
         }
     }
 
@@ -169,7 +190,12 @@ impl Part {
                 let skip = match (head, items.get(1)) {
                     (Some("set"), Some(SExpression::String(target))) if target.starts_with("@entity") => {
                         // The browser holds what a step it runs writes, so a carried row keeps that field (seed_leg).
-                        self.read_text(target);
+                        let mut set = Part::default();
+                        set.read_text(target);
+                        self.whole |= set.whole;
+                        self.writes_whole |= set.whole;
+                        self.writes.extend(set.reads.iter().cloned());
+                        self.reads.extend(set.reads);
                         2
                     }
                     (Some("emit"), Some(SExpression::String(event))) if !event.starts_with('@') => {
@@ -579,9 +605,9 @@ pub fn client_origin(
     let heard = client_ticks.iter().chain(&browser_ticks).map(|(name, part)| (name, part)).chain(&pressed);
     admission.admit_legs(traits, &collected, &client_traits, heard, legs);
 
-    let reads = browser_reads(traits, residence, &collected, &client_ticks, &reachable);
+    let (reads, writes) = browser_reads(traits, residence, &collected, &client_ticks, &reachable);
     let (pattern_events, pattern_listeners) = pattern_facts_of(traits);
-    ClientOrigin { sendable: admission.sendable, credential_refused: admission.refused, reads, pattern_events, pattern_listeners }
+    ClientOrigin { sendable: admission.sendable, credential_refused: admission.refused, reads, writes, pattern_events, pattern_listeners }
 }
 
 /// The `(trait, event)` steps that need a server: their own effects do, or a step their emits reach does. What a page with
@@ -945,16 +971,18 @@ impl Admission {
     }
 }
 
-/// The fields of each trait's frame the browser reads.
+/// The fields of each trait's frame the browser reads, and those its steps write.
 fn browser_reads(
     traits: &[&TraitDefinition],
     residence: &Residence,
     collected: &Collected,
     client_ticks: &[(String, Part)],
     reachable: &HashSet<(String, String)>,
-) -> HashMap<String, BrowserFields> {
+) -> (HashMap<String, BrowserFields>, HashMap<String, BrowserFields>) {
     let mut reads: HashMap<String, BrowserFields> = HashMap::new();
+    let mut writes: HashMap<String, BrowserFields> = HashMap::new();
     for def in traits {
+        let mut written = BrowserFields::Named(HashSet::new());
         let mut fields = collected.render_reads.get(&def.name).map_or(BrowserFields::Named(HashSet::new()), Part::fields);
         let mut ran = false;
         let runs_here = client_run(def);
@@ -962,12 +990,14 @@ fn browser_reads(
             if reachable.contains(&(def.name.clone(), event.clone())) {
                 ran = true;
                 fields.union(&part.fields());
+                written.union(&part.written());
             }
         }
         for (name, part) in client_ticks {
             if *name == def.name {
                 ran = true;
                 fields.union(&part.fields());
+                written.union(&part.written());
             }
         }
         for listen in def.listens.iter().flat_map(|l| l.iter()).filter(|_| runs_here) {
@@ -988,8 +1018,9 @@ fn browser_reads(
             fields.union(&part.fields());
         }
         reads.insert(def.name.clone(), fields);
+        writes.insert(def.name.clone(), written);
     }
-    reads
+    (reads, writes)
 }
 
 #[cfg(test)]

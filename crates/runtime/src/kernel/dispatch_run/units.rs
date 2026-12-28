@@ -4,6 +4,7 @@ use super::*;
 use crate::kernel::cascade::SteppedEvent;
 use crate::kernel::dispatch_scope::Holder;
 use crate::kernel::keyed_rows::RowDrop;
+use crate::kernel::PostedSeed;
 use crate::kernel::hop::{DeclaredByRef, DeclaredKind, HopFacts, HopKind, HopOutcome, HopProcess, HopReason};
 
 /// Which calls to another owner park the run instead of waiting for the reply.
@@ -778,7 +779,7 @@ impl crate::kernel::Turn<'_> {
                                 asker_row: asker.is_some().then(|| Arc::from(eid.as_str())),
                                 asker,
                                 own: false,
-                                seeded: Some(*idx == 0),
+                                seeded: Some(PostedSeed::sent(*idx == 0)),
                             };
                             match owner {
                                 super::owners::UnitOwner::Send(pool, to) => {
@@ -892,7 +893,7 @@ impl crate::kernel::Turn<'_> {
                             asker,
                             own: false,
                             // The posted `when` is judged again when it is processed (EXEC-QUEUE-3).
-                            seeded: Some(*idx == 0),
+                            seeded: Some(PostedSeed::sent(*idx == 0)),
                         };
                         if self.kernel().is_postponed_delivery(&waiting, r) {
                             debug!(trait_name = %scope, row = %eid, event = %event_name, state = %r.previous_state, owner = ?self.owner_index(), "delivery:postponed");
@@ -1180,7 +1181,7 @@ impl crate::kernel::Turn<'_> {
                 super::owners::UnitOwner::Call(pool, to) => call = Some((pool, to)),
             }
         }
-        if let (Some(first), None) = (item.seeded, &call) {
+        if let (Some(PostedSeed { first, placed: false }), None) = (item.seeded, &call) {
             let row = item.row.clone().unwrap_or_else(|| eid.to_string());
             let keyed = self.kernel().is_keyed_row(&item.trait_name, &row);
             let view = memory.view(&keyed_rows::memory_scope(&item.trait_name, &row, keyed), &item.delivery);
@@ -1198,7 +1199,7 @@ impl crate::kernel::Turn<'_> {
                     return Err(fault);
                 }
             }
-            item.seeded = None;
+            item.seeded = item.seeded.map(PostedSeed::placed);
             let init = makes.then(|| RuntimeKernel::row_init(&item.trait_name, row));
             cascade.queue.push_front(item);
             if let Some(init) = init {
@@ -1499,8 +1500,9 @@ impl crate::kernel::Turn<'_> {
         }
         let Some(mut item) = called.item.take() else { return Ok(Flow::Done) };
         let seeded = item.seeded;
-        let makes = match seeded {
-            Some(first) => match self.seed_at_owner(&item, first, &called.row, &called.view) {
+        let unjudged = seeded.filter(|seed| !seed.placed);
+        let makes = match unjudged {
+            Some(PostedSeed { first, .. }) => match self.seed_at_owner(&item, first, &called.row, &called.view) {
                 Ok(Some(makes)) => makes,
                 Ok(None) => {
                     called.reply(Ok(UnitReply::Refused(Vec::new())), Vec::new());
@@ -1517,7 +1519,7 @@ impl crate::kernel::Turn<'_> {
             },
             None => called.creates && self.keyed_instance_missing(&item.trait_name, &called.row),
         };
-        item.seeded = None;
+        item.seeded = item.seeded.map(PostedSeed::placed);
         if makes {
             let mut refused = Vec::new();
             let made = match &item.listen_key {
@@ -1549,7 +1551,7 @@ impl crate::kernel::Turn<'_> {
             };
         }
         // The judgement's reads are their own unit, which a replay of the step never asks.
-        if seeded.is_some() {
+        if unjudged.is_some() {
             called.item = Some(item);
             return Ok(Flow::More);
         }
@@ -1850,6 +1852,7 @@ impl crate::kernel::Turn<'_> {
         let instance = (item.trait_name.clone(), item.state_id(item.row.as_deref().unwrap_or_default()).to_string());
         let Some(holder) = self.postponed_key(&instance.0, &instance.1) else { return };
         let row = instance.1.clone();
+        let item = CascadeItem { seeded: item.seeded.map(PostedSeed::held), ..item };
         let context = self.carrier_for_item(&self.envelope(), item.asker.as_ref(), item.asker_row.as_ref());
         let ticket = context.lineage().and_then(|lineage| lineage.postponed_ticket());
         let sent = super::owners::SentUnit {

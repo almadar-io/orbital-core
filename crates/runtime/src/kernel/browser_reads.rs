@@ -13,6 +13,8 @@ pub use orbital_core_base::client_origin::BrowserFields;
 /// the events some effect's pattern prop names (`client_view` keeps such an emit).
 pub(super) struct BrowserFacts {
     pub(super) reads: HashMap<String, BrowserFields>,
+    /// The fields of each frame key a step the browser runs writes (EXEC-DIST-11).
+    pub(super) writes: HashMap<String, BrowserFields>,
     pub(super) pattern_events: HashSet<String>,
     /// The payload fields the steps a `(trait, triggers)` listener delivers to read (EXEC-DIST-8, G-CROSS-470).
     pub(super) payload_reads: HashMap<(String, String), BrowserFields>,
@@ -36,9 +38,14 @@ impl RuntimeKernel {
             reads.entry(self.trait_frame_key(trait_name)).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(fields);
             reads.entry(trait_name.clone()).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(fields);
         }
+        let mut writes: HashMap<String, BrowserFields> = HashMap::new();
+        for (trait_name, fields) in &origin.writes {
+            writes.entry(self.trait_frame_key(trait_name)).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(fields);
+            writes.entry(trait_name.clone()).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(fields);
+        }
         let payload_reads = payload_reads_of(program.trait_definitions.values());
         let store_traits = store_traits_of(program);
-        BrowserFacts { reads, pattern_events: origin.pattern_events.clone(), payload_reads, origin, store_traits }
+        BrowserFacts { reads, writes, pattern_events: origin.pattern_events.clone(), payload_reads, origin, store_traits }
     }
 
     /// Whether `event` on `trait_name` needs a server, itself or by a step its emits reach (EXEC-DIST-6). A trait this

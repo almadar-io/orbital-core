@@ -183,9 +183,8 @@ impl RuntimeKernel {
             .and_then(|a| a.downcast_ref::<ServerLegCollector>())
     }
 
-    /// A stateful host's browser holds only the fields it reads of a frame (EXEC-DIST-8), so of a carried row only those
-    /// fold; the fields the host holds alone stay as the session left them. `None` folds the whole row (a stateless host,
-    /// whose browser carries all of the state, or a trait the table does not narrow).
+    /// What a stateful host's browser shows of a carried row (EXEC-DIST-8), for the session's view record. `None` is the
+    /// whole row (a stateless host, or a trait the table does not narrow).
     fn browser_held(&self, trait_name: &str, row: &Value) -> Option<Value> {
         if !self.settings.stateful.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
@@ -193,9 +192,27 @@ impl RuntimeKernel {
         self.narrow_to_browser_held(trait_name, row)
     }
 
+    /// What a stateful host folds of a carried row: the fields a step the browser runs writes in `trait_name`'s frame, since
+    /// only the owner of a state decides from it (EXEC-DIST-17). `None` on a stateless host, which folds the whole row.
+    fn client_written(&self, trait_name: &str, row: &Value) -> Option<Value> {
+        if !self.settings.stateful.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let facts = self.browser_facts();
+        let key = if self.reads_shared_frame(trait_name) { self.trait_frame_key(trait_name) } else { trait_name.to_string() };
+        let written = facts.writes.get(&key);
+        Some(Value::Object(
+            row.as_object()
+                .into_iter()
+                .flat_map(|fields| fields.iter())
+                .filter(|(field, _)| written.is_some_and(|written| written.names(field.as_str())))
+                .map(|(field, value)| (field.clone(), value.clone()))
+                .collect(),
+        ))
+    }
+
     /// `row` less the fields the browser neither reads nor writes (the table of [`Self::browser_held`]); a leg to a
-    /// stateful host carries only these, since the host folds only these (EXEC-DIST-11). `None` when the table does not
-    /// narrow `trait_name`.
+    /// stateful host carries only these (EXEC-DIST-11). `None` when the table does not narrow `trait_name`.
     pub fn narrow_to_browser_held(&self, trait_name: &str, row: &Value) -> Option<Value> {
         let facts = self.browser_facts();
         // A shared frame holds what every trait reading it holds, not only this trait's share.
@@ -1819,24 +1836,15 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// The seeding every server-role host runs before a request that is no mount (EXEC-DIST-11), in one place: the
-    /// entity id the request names, else the id of the row it carries for its target trait, with the carried states and
-    /// rows seeded under it ([`Self::seed_leg`]). Answers that entity id.
+    /// entity id the request names, else the row its listen names, with the carried states and rows seeded under it
+    /// ([`Self::seed_leg`]). Answers that entity id. A carried row's id names the store row a frame reads, never the
+    /// instance that steps (EXEC-DATA-3).
     pub fn seed_carried_request(&self, request: &EventRequest) -> Option<String> {
-        let carried_id = request.target_trait.as_ref().and_then(|target| {
-            request
-                .entity_by_trait
-                .as_ref()?
-                .get(target)?
-                .get_path("id")?
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
-        });
         let mounting = request
             .mount
             .as_ref()
             .is_some_and(|seeds| !seeds.is_empty());
-        let entity_id = request.entity_id.clone().or(carried_id).or_else(|| {
+        let entity_id = request.entity_id.clone().or_else(|| {
             let target = request.target_trait.as_deref()?;
             if mounting || request.delivery.is_some() || request.run_tick.is_some() {
                 return None;
@@ -1933,33 +1941,32 @@ impl crate::kernel::Turn<'_> {
             if row.as_object().is_none_or(|o| o.is_empty()) {
                 continue;
             }
-            let carried_id = row
-                .get_path("id").as_deref()
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .map(str::to_string);
+            let written = self.kernel().client_written(trait_name, row);
+            let fold = written.as_ref().unwrap_or(row);
+            let id_of = |row: &Value| row.get_path("id").as_deref().and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string);
+            let carried_id = id_of(fold);
             // A persisted `[shared]` entity's frame is its one working instance: a detail row's id never addresses it.
             // A `[runtime]` row has no store behind it, so the client's copy is the row and always folds.
             let persisted_shared = registered
                 .entity_definitions
                 .get(&entity_type)
                 .is_some_and(|d| d.shared && d.persistence != Some(Persistence::Runtime));
-            if persisted_shared && carried_id.is_some() {
+            if persisted_shared && id_of(row).is_some() {
                 continue;
             }
             if self.kernel().a_scheduled_row(trait_name, eid) {
                 continue;
             }
             let slot = self.kernel().frame_slot(trait_name, &entity_type, eid);
-            self.set_carried_row(trait_name, slot.clone(), carried_id);
-            let held = self.kernel().browser_held(trait_name, row);
-            self.write_trait_frame(
-                trait_name,
-                &entity_type,
-                eid,
-                &SharedEntity::from_value_ref(held.as_ref().unwrap_or(row)),
-            );
-            self.hold_client_copy(&slot, held.as_ref().unwrap_or(row));
+            // On a host that holds the state, which row a frame reads is the host's unless a browser step writes `id`.
+            if written.is_none() || carried_id.is_some() {
+                self.set_carried_row(trait_name, slot.clone(), carried_id);
+            }
+            if fold.as_object().is_some_and(|fields| !fields.is_empty()) {
+                self.write_trait_frame(trait_name, &entity_type, eid, &SharedEntity::from_value_ref(fold));
+            }
+            let shown = self.kernel().browser_held(trait_name, row);
+            self.hold_client_copy(&slot, shown.as_ref().unwrap_or(row));
         }
     }
 

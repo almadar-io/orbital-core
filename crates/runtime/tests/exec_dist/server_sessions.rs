@@ -946,7 +946,7 @@ fn g_cross_686_a_tab_freed_while_its_dispatch_holds_its_process_drops_it_and_the
     let a_refused = a_refused.expect_err("tab-a's queued request ran in its ended session");
     assert!(a_refused.code == "SESSION_ENDED", "{a_refused}");
     let late = server.resume(flight, answered(requests)).expect_err("the dropped dispatch's waiter was not answered with an error");
-    assert!(late.code == "SESSION_ENDED", "{late}");
+    assert!(late.code == "DISPATCH_ENDED", "{late}");
     assert!(!server.kernel().frame_sessions().contains(&"tab-a".to_string()), "the dropped dispatch re-created tab-a's frame");
     assert_eq!(server.in_flight(), 0);
     let _a_stream = server.open_session_stream("tab-a");

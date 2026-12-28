@@ -287,9 +287,30 @@ struct CascadeItem {
     own: bool,
     /// The own arm of a row tick of a non-keyed trait: its state is the trait's one, its row the item's (EXEC-TICK-5).
     on_one_state: bool,
-    /// A dispatch's seed sent to its owner, which judges and makes it there; `true` for the request's own target, whose
-    /// posted `when` is judged (EXEC-STEP-1a).
-    seeded: Option<bool>,
+    /// A dispatch's seed sent to its owner, which judges and makes it there (EXEC-STEP-1a).
+    seeded: Option<PostedSeed>,
+}
+
+#[derive(Clone, Copy)]
+struct PostedSeed {
+    /// The request's own target, whose posted `when` is judged.
+    first: bool,
+    /// Its owner has judged it and made its row. A held one is judged again (EXEC-QUEUE-3).
+    placed: bool,
+}
+
+impl PostedSeed {
+    fn sent(first: bool) -> Self {
+        Self { first, placed: false }
+    }
+
+    fn placed(self) -> Self {
+        Self { placed: true, ..self }
+    }
+
+    fn held(self) -> Self {
+        Self { placed: false, ..self }
+    }
 }
 
 impl CascadeItem {

@@ -33,6 +33,7 @@ fn schema_with_composer(composer_dispatch: &str) -> OrbitalSchema {
                       "states": [{ "name": "ready", "isInitial": true }],
                       "transitions": [
                           { "from": "ready", "to": "ready", "event": "INIT", "guard": ["!=", "@entity.content", "never"] },
+                          { "from": "ready", "to": "ready", "event": "TYPE", "effects": [["set", "@entity.content", "@payload.content"]] },
                           { "from": "ready", "to": "ready", "event": "SEND", "guard": ["validate/required", "@entity.content"],
                             "effects": [["emit", "SAVE", { "content": "@entity.content" }]] }
                       ]
@@ -696,11 +697,21 @@ fn a_stateful_leg_keeps_the_fields_the_browser_never_held() {
 }
 
 #[test]
-fn control_a_stateful_leg_still_folds_a_field_the_browser_reads() {
+fn a_stateful_leg_folds_no_field_only_the_browser_reads() {
     let server = EmbeddedServer::new(browser_held_schema(), crate::support::SCHEDULER).unwrap();
     server.set_stateful(true);
     let shown = shown_after_a_leg(&server, json!({ "shown": "s2", "kept": "" }));
-    assert_eq!(shown["shown"], "s2", "the browser's copy of a field it reads is the leg's");
+    assert_eq!(shown["shown"], "s1", "no step of the browser writes `shown`");
+}
+
+#[test]
+fn a_stateful_leg_folds_no_unwritten_field_into_a_shared_frame() {
+    let mut schema = serde_json::to_value(browser_held_schema()).unwrap();
+    schema["orbitals"][0]["entity"]["shared"] = json!(true);
+    let server = EmbeddedServer::new(from_json_value(&schema).unwrap(), crate::support::SCHEDULER).unwrap();
+    server.set_stateful(true);
+    let shown = shown_after_a_leg(&server, json!({ "shown": "s2" }));
+    assert_eq!(shown["shown"], "s1");
 }
 
 /// `Second`'s `shown` after `request` carried a row saying `forged` for `row_of`.
@@ -749,8 +760,26 @@ fn a_stateful_mount_folds_no_rider_row_of_a_server_run_trait() {
 }
 
 #[test]
-fn control_a_stateful_leg_folds_its_targets_row() {
-    assert_eq!(second_shows_after(show_to("Second"), "Second"), json!("forged"));
+fn a_stateful_leg_folds_no_row_of_its_server_run_target() {
+    assert_eq!(second_shows_after(show_to("Second"), "Second"), json!("s1"));
+}
+
+// EXEC-DATA-3: a carried row's id names a store row, never the instance that steps.
+#[test]
+fn a_carried_row_id_does_not_choose_the_instance_that_steps() {
+    let server = with_tab(EmbeddedServer::new(topic_schema(), crate::support::SCHEDULER).unwrap(), "TopicOrbital");
+    drive_rows(&server, "TopicOrbital", in_tab(topic_request("SET_TOPIC", Some("app"), None)));
+    let mut read = in_tab(topic_request("READ_BACK", None, None));
+    read.entity_by_trait = Some(ValueMap::from([("Viewer".into(), row(json!({ "id": "r1" })))]));
+    assert_eq!(seen_after(&server, read), json!("app"));
+}
+
+#[test]
+fn control_a_request_naming_an_entity_id_steps_that_instance() {
+    let server = with_tab(EmbeddedServer::new(topic_schema(), crate::support::SCHEDULER).unwrap(), "TopicOrbital");
+    drive_rows(&server, "TopicOrbital", in_tab(topic_request("SET_TOPIC", Some("app"), None)));
+    let read = EventRequest { entity_id: Some("r1".to_string()), ..in_tab(topic_request("READ_BACK", None, None)) };
+    assert_ne!(seen_after(&server, read), json!("app"));
 }
 
 #[test]

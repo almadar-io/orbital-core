@@ -464,7 +464,7 @@ pub struct Core {
     kernel: Arc<RuntimeKernel>,
     flights: Arc<Mutex<HashMap<u64, Flight>>>,
     /// The parked dispatches dropped because their session ended, by flight, with that session: the host's late answer to
-    /// one is refused as `SESSION_ENDED` (EXEC-CONC-9a).
+    /// one is refused as `DISPATCH_ENDED`: its ask may have run, so no client sends it again (EXEC-DIST-19).
     ended_flights: Arc<Mutex<HashMap<u64, String>>>,
     /// Row-set resolves waiting on the host; they share `next_flight`'s ids with the dispatches.
     resolves: Arc<Mutex<HashMap<u64, ResolveContinuation>>>,
@@ -1108,12 +1108,12 @@ impl Core {
         id
     }
 
-    /// The refusal for an answer to `flight`, which no dispatch waits as: `SESSION_ENDED` when its session's end dropped it.
+    /// The refusal for an answer to `flight`, which no dispatch waits as: `DISPATCH_ENDED` when its session's end dropped it.
     fn missing_flight(&self, flight: u64) -> ServerRefusal {
         match self.ended_flights.lock().remove(&flight) {
             Some(session) => ServerRefusal::of(
-                orbital_core_base::failure::SessionRefusal::Ended.refusal(),
-                format!("session {session} ended while its dispatch (flight {flight}) was parked: mount again with the frames the client holds"),
+                Refusal::DISPATCH_ENDED,
+                format!("session {session} ended while its dispatch (flight {flight}) was parked"),
             ),
             None => ServerRefusal::of(Refusal::RESUME_REFUSED, format!("no dispatch is waiting as flight {flight}")),
         }
@@ -4098,7 +4098,7 @@ mod program_context_tests {
     }
 
     #[test]
-    fn a_deliverys_flight_is_refused_session_ended_when_its_session_ends() {
+    fn a_deliverys_flight_is_refused_dispatch_ended_when_its_session_ends() {
         bounded(|| {
             let server = calling_server("runtime", routed_call(json!({})), json!([]));
             mounted(&server, "ana");
@@ -4107,7 +4107,7 @@ mod program_context_tests {
             let (flight, requests) = awaiting(progress);
             server.kernel.free_session("ana");
             let refused = server.resume(flight, requests.into_iter().map(host_reply).collect()).expect_err("the session ended");
-            assert_eq!(refused.code, orbital_core_base::failure::SessionRefusal::Ended.refusal().code);
+            assert_eq!(refused.code, "DISPATCH_ENDED");
         });
     }
 
@@ -5129,7 +5129,7 @@ mod program_context_tests {
             assert!(!none_asking(&server), "control: the session's process is asking");
             server.kernel.free_session("ana");
             let refused = server.resume(flight, random_replies(requests)).expect_err("the session ended");
-            assert_eq!(refused.code, orbital_core_base::failure::SessionRefusal::Ended.refusal().code);
+            assert_eq!((refused.code, refused.status), ("DISPATCH_ENDED", 503));
             server.kernel.settle_host_work();
             assert_eq!(server.in_flight(), 0);
             assert!(none_asking(&server), "the ask is still held");
