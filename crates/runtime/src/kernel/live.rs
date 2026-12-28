@@ -2896,6 +2896,37 @@ mod tests {
     }
 
     #[test]
+    fn a_mailed_messages_emit_reaches_the_host_that_sends_live_items() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config());
+        kernel.serve_here();
+        kernel.collect_published_live();
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "own", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Desk",
+                "osGrants": { "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
+                "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [
+                    { "name": "Poster", "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GO", "effects": [["proc/submit", [{ "post": { "id": "program", "trait": "Painter", "message": { "event": "PING", "payload": {} } } }]]] }] } },
+                    { "name": "Painter", "linkedEntity": "Note", "emits": [{ "event": "PINGED", "scope": "external" }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "PING", "effects": [["emit", "PINGED", {}]] }] } },
+                    { "name": "Viewer", "linkedEntity": "Note", "dispatch": "client",
+                      "listens": [{ "event": "PINGED", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Painter" } }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "HEARD" }] } }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Poster" }, { "ref": "Viewer" }] },
+                    { "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Painter" }] }]
+            }]
+        }))
+        .expect("the program parses");
+        kernel.register_schema(schema).unwrap();
+        kernel.host_turn(Some("tab-a")).dispatch("Poster", None, "GO", Value::Null).unwrap();
+        kernel.settle_host_work();
+        let items = kernel.take_published_live();
+        assert!(items.iter().any(|item| item.event == "PINGED"), "{items:?}");
+    }
+
+    #[test]
     fn control_a_boot_page_traits_emit_reaches_no_peer_that_does_not_listen() {
         assert_eq!(said_to_a_peer_mounting(true, "Deaf"), None);
     }

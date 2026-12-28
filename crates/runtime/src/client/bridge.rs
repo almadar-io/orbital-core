@@ -781,6 +781,8 @@ impl ServerBridge for KernelBridge {
     }
 
     fn settle_landed(&self) {
+        // A host call: on scheduler threads it takes the wake, so the next landing tells the host again.
+        let _call = self.kernel.host_drain();
         self.kernel.settle_host_work();
     }
 
