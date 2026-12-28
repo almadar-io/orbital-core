@@ -199,9 +199,16 @@ impl DispatchTraceRecord {
 }
 
 /// Zero while nothing owes tracing work: one bit for an observer that wants records, one for hop subscribers, the rest a
-/// count of dispatches holding replay steps.
-#[derive(Default)]
-pub struct TraceSwitch(core::sync::atomic::AtomicUsize);
+/// count of dispatches holding replay steps. Beside it, fixed when the kernel is made: whether the host's log levels ask
+/// for [`ns::TRACE_HOP`](orbital_core_base::logging::ns::TRACE_HOP), a reader of hops that never leaves.
+pub struct TraceSwitch(core::sync::atomic::AtomicUsize, bool);
+
+impl Default for TraceSwitch {
+    fn default() -> Self {
+        let logged = tracing::enabled!(target: orbital_core_base::logging::ns::TRACE_HOP, tracing::Level::DEBUG);
+        TraceSwitch(core::sync::atomic::AtomicUsize::new(if logged { HOPS } else { 0 }), logged)
+    }
+}
 
 const WANTED: usize = 1;
 const HOPS: usize = 2;
@@ -209,11 +216,16 @@ const HELD: usize = 4;
 
 impl TraceSwitch {
     pub(crate) fn hops(&self, on: bool) {
-        if on {
+        if on || self.1 {
             self.0.fetch_or(HOPS, core::sync::atomic::Ordering::Release);
         } else {
             self.0.fetch_and(!HOPS, core::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Whether every hop is also a line of the log.
+    pub(crate) fn hops_logged(&self) -> bool {
+        self.1
     }
 
     pub(crate) fn hops_on(&self) -> bool {

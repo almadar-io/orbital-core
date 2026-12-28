@@ -507,7 +507,9 @@ struct Subscribers {
     seq: u64,
 }
 
-/// The subscribers of one program's hops. The program's [`TraceSwitch`] says hops are on exactly while one exists.
+/// The readers of one program's hops: its subscribers, and the log where the host's levels ask for
+/// [`ns::TRACE_HOP`](orbital_core_base::logging::ns::TRACE_HOP). The program's [`TraceSwitch`] says hops are on
+/// exactly while one of them reads.
 pub struct HopFeed {
     switch: Arc<TraceSwitch>,
     subscribers: Mutex<Subscribers>,
@@ -542,10 +544,33 @@ impl HopFeed {
             hop.seq = subscribers.seq;
             subscribers.queues.iter().filter(|queue| queue.offer(hop.clone())).cloned().collect()
         };
+        if self.switch.hops_logged() {
+            log_hop(&hop);
+        }
         for queue in filled {
             (queue.wake)();
         }
     }
+}
+
+fn log_hop(hop: &TraceHop) {
+    let took_us = hop.t_out_ns.map(|out| out.saturating_sub(hop.t_in_ns) / 1_000);
+    tracing::debug!(
+        target: orbital_core_base::logging::ns::TRACE_HOP,
+        op = hop.op.map(|op| op.number()),
+        run = hop.run,
+        kind = hop.kind.as_str(),
+        process = hop.process.kind.as_str(),
+        process_mark = hop.process.ordinal,
+        trait_name = hop.trait_name.as_deref(),
+        event = hop.event.as_deref(),
+        name = hop.name.as_deref(),
+        outcome = hop.outcome.as_str(),
+        replay = hop.replay,
+        in_us = hop.t_in_ns / 1_000,
+        took_us,
+        "hop",
+    );
 }
 
 /// One subscription; dropping it unsubscribes.
@@ -634,6 +659,85 @@ mod tests {
 
     fn kernel() -> Arc<RuntimeKernel> {
         RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::support::config())
+    }
+
+    /// A log that takes lines up to a level, each as its fields' text.
+    struct Log {
+        level: tracing::Level,
+        lines: Arc<Mutex<Vec<String>>>,
+    }
+
+    struct Text(String);
+
+    impl tracing::field::Visit for Text {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!(" {}={value:?}", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for Log {
+        /// Asked at every line: two tests of one process read at different levels.
+        fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= self.level
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut text = Text(event.metadata().target().to_string());
+            event.record(&mut text);
+            self.lines.lock().push(text.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// What the log holds after one timed step of a kernel made under `level`, and whether its hops are on.
+    fn logged_under(level: tracing::Level) -> (Vec<String>, bool) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let on = tracing::subscriber::with_default(Log { level, lines: Arc::clone(&lines) }, || {
+            let kernel = kernel();
+            kernel.program_turn().hop(HopKind::Step, HopFacts {
+                trait_name: Some("Board"),
+                event: Some("ADD"),
+                t_in_ns: Some(1_000_000),
+                t_out_ns: Some(3_500_000),
+                ..HopFacts::default()
+            });
+            drop(subscribe(&kernel, 4));
+            kernel.hop_feed().on()
+        });
+        let hops = lines.lock().iter().filter(|line| line.starts_with(orbital_core_base::logging::ns::TRACE_HOP)).cloned().collect();
+        (hops, on)
+    }
+
+    #[test]
+    fn a_hop_is_one_log_line_where_the_levels_ask_for_it() {
+        let (hops, on) = logged_under(tracing::Level::DEBUG);
+        assert_eq!(hops.len(), 1, "{hops:?}");
+        for part in ["Board", "ADD", "kind=\"step\"", "took_us=2500"] {
+            assert!(hops[0].contains(part), "{part} in {}", hops[0]);
+        }
+        assert!(on, "a subscriber that leaves does not end the log's reading");
+    }
+
+    #[test]
+    fn control_no_level_asks_for_hops_so_none_is_made() {
+        let (hops, on) = logged_under(tracing::Level::INFO);
+        assert!(hops.is_empty(), "{hops:?}");
+        assert!(!on);
     }
 
     fn subscribe(kernel: &RuntimeKernel, capacity: usize) -> HopSubscription {

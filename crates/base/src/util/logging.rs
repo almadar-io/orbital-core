@@ -47,6 +47,8 @@ pub mod ns {
     pub const PROGRAM: &str = "almadar:program";
     pub const TRACE_DELIVERY: &str = "almadar:trace:delivery";
     pub const TRACE_ACCESS: &str = "almadar:trace:access";
+    /// One line per hop of the operation trace.
+    pub const TRACE_HOP: &str = "almadar:trace:hop";
 }
 
 /// The span field a phase records its outcome in (`"ok"` or `"failed"`), see [`record_outcome`].
