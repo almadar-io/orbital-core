@@ -699,3 +699,60 @@ fn control_a_posted_delivery_its_when_refuses_steps_nothing() {
     let (_, held) = passed_on_to_a_reading_part(Some(json!(["=", "@payload.kind", "other"])));
     assert!(!held.starts_with("rea") && !held.contains("a1"), "{held}");
 }
+
+
+/// A press posted by a browser part to a program-wide part (boot page) kept by the store driver, from `ann`'s session:
+/// the part's owner, not the caller, judges the `when` over its stored row. Answers what `ann` is told and the steps made.
+fn posted_to_another_owners_part(when: Json) -> (Result<String, String>, Vec<Json>) {
+    let mut chat = Chat::over(program_with(|app| {
+        let main = &mut app["orbitals"][0];
+        let field = |name: &str| json!({ "name": name, "type": "string" });
+        let stored = |name: &str, collection: &str, fields: Vec<Json>| {
+            json!({ "name": name, "persistence": "persistent", "store": "Rows", "collection": collection,
+                "read_policy": true, "create_policy": true, "update_policy": false, "delete_policy": false,
+                "access_waivers": { "create_anyone": true }, "fields": fields })
+        };
+        main["auxiliaryEntities"].as_array_mut().unwrap().extend([
+            stored("Desked", "desks", vec![field("id"), field("open")]),
+            stored("Taken", "taken", vec![field("id"), field("kind")]),
+        ]);
+        main["traits"].as_array_mut().unwrap().push(json!({ "name": "Taker", "linkedEntity": "Desked",
+            "listens": [{ "event": "PRESSED", "triggers": "CLIENT", "source": { "kind": "any" }, "guard": when }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "CLIENT",
+                    "effects": [["persist", "create", "Taken", { "id": "@payload.id", "kind": "@payload.kind" }]] }] } }));
+        main["traits"].as_array_mut().unwrap().push(json!({ "name": "Press", "linkedEntity": "Note", "dispatch": "client",
+            "emits": [{ "event": "PRESSED", "payloadSchema": [{ "name": "id", "type": "string" }, { "name": "kind", "type": "string" }] }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "NEW", "effects": [["emit", "PRESSED", { "id": "a1", "kind": "new" }]] }] } }));
+        main["pages"][0]["traits"].as_array_mut().unwrap().push(json!({ "ref": "Taker" }));
+        main["pages"][1]["traits"].as_array_mut().unwrap().push(json!({ "ref": "Press" }));
+    }));
+    chat.tables.insert("desks".to_string(), vec![json!({ "id": "singleton", "open": "yes" })]);
+    let sent = json!({ "id": "a1", "kind": "new" });
+    let told = chat.ask(EventRequest {
+        event: "CLIENT".to_string(),
+        target_trait: Some("Taker".to_string()),
+        client_id: Some("ann".to_string()),
+        payload: Some(from_json_value::<Value>(&sent).unwrap()),
+        delivery: Some(from_json_value(&json!({ "event": "PRESSED", "payload": sent, "source": { "trait": "Press" } })).unwrap()),
+        ..Default::default()
+    });
+    chat.run_all();
+    (told, chat.tables.get("taken").cloned().unwrap_or_default())
+}
+
+#[test]
+fn a_delivery_posted_to_another_owners_part_is_judged_over_its_stored_row() {
+    let (told, taken) = posted_to_another_owners_part(json!(["=", "@entity.open", "yes"]));
+    told.expect("the press is answered");
+    assert_eq!(taken.len(), 1, "{taken:?}");
+    assert!(taken[0]["id"] == "a1" && taken[0]["kind"] == "new", "{taken:?}");
+}
+
+#[test]
+fn control_a_delivery_another_owners_when_refuses_over_its_stored_row_steps_nothing() {
+    let (told, taken) = posted_to_another_owners_part(json!(["=", "@entity.open", "no"]));
+    told.expect("a refusal is an answer");
+    assert!(taken.is_empty(), "{taken:?}");
+}
