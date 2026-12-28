@@ -177,7 +177,11 @@ fn mapped_program() -> Json {
 }
 
 fn mapped_payload(signed_in: bool) -> Json {
-    let k = kernel(mapped_program());
+    payload_heard(mapped_program(), signed_in)
+}
+
+fn payload_heard(program: Json, signed_in: bool) -> Json {
+    let k = kernel(program);
     crate::support::identity::enable(&k, &[]);
     if signed_in {
         crate::support::identity::sign_in_as(&k, "s1", "alice", json!({}));
@@ -191,6 +195,16 @@ fn mapped_payload(signed_in: bool) -> Json {
 fn a_listen_mapping_reads_the_emitting_steps_viewer_and_entity() {
     let payload = mapped_payload(true);
     assert_eq!((payload["who"].as_str(), payload["kind"].as_str()), (Some("alice"), Some("k1")), "{payload}");
+}
+
+#[test]
+fn a_listen_mapping_reads_the_texts_of_the_dispatchs_language() {
+    let mut program = mapped_program();
+    program["locales"] = json!(["en", "sl"]);
+    program["messages"] = json!({ "en": { "App:new": "New" }, "sl": { "App:new": "Novo" } });
+    program["orbitals"][0]["traits"][1]["listens"][0]["payloadMapping"] = json!({ "dir": ["i18n/t", "App:new"], "sl": ["i18n/t", "App:new", { "locale": "sl" }] });
+    let payload = payload_heard(program, false);
+    assert_eq!((payload["dir"].as_str(), payload["sl"].as_str()), (Some("New"), Some("Novo")), "{payload}");
 }
 
 #[test]
