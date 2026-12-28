@@ -707,7 +707,7 @@ impl AnonymousLiveStream {
             };
             let Some((n, _, item)) = taken else { return Ok(None) };
             self.cursor = n;
-            let item = if lagged { Some(item) } else { kernel.anonymous_item(item)? };
+            let item = if lagged { Some(item) } else { kernel.anonymous_item(item, None)? };
             if let Some(item) = item {
                 return Ok(Some(kernel.live_stream_value(&item)));
             }
@@ -871,19 +871,19 @@ impl RuntimeKernel {
     /// trait; else the item with only the rows that
     /// client's viewer may read. An unresolved emitter, viewer or row that cannot be judged is the error.
     pub(crate) fn live_item_to(&self, item: &LiveBroadcastItem, client: &str) -> Result<Option<LiveBroadcastItem>, KernelError> {
-        self.live_item_to_minted_by(item, client, self)
+        self.live_item_to_minted_by(item, client, self, None)
     }
 
     /// [`Self::live_item_to`] for an item `minter` built: its run and its client's sign-in are `minter`'s record, the
     /// rows are judged here.
-    pub(crate) fn live_item_to_minted_by(&self, item: &LiveBroadcastItem, client: &str, minter: &RuntimeKernel) -> Result<Option<LiveBroadcastItem>, KernelError> {
-        Ok(self.live_item_decided(item, client, minter, None)?.ok())
+    pub(crate) fn live_item_to_minted_by(&self, item: &LiveBroadcastItem, client: &str, minter: &RuntimeKernel, step: Option<&BindingContext>) -> Result<Option<LiveBroadcastItem>, KernelError> {
+        Ok(self.live_item_decided(item, client, minter, None, step)?.ok())
     }
 
     /// [`Self::live_item_to_minted_by`], naming why a withheld item is and adding the rows cut from a given one to `cut`.
-    fn live_item_decided(&self, item: &LiveBroadcastItem, client: &str, minter: &RuntimeKernel, cut: Option<&RowsCut>) -> Result<Result<LiveBroadcastItem, Held>, KernelError> {
+    fn live_item_decided(&self, item: &LiveBroadcastItem, client: &str, minter: &RuntimeKernel, cut: Option<&RowsCut>, step: Option<&BindingContext>) -> Result<Result<LiveBroadcastItem, Held>, KernelError> {
         match self.live_page_item(item, client) {
-            Ok(item) => self.judged_item(item, Some(client), minter, cut, None).map(Ok),
+            Ok(item) => self.judged_item(item, Some(client), minter, cut, step).map(Ok),
             Err(held) => Ok(Err(held)),
         }
     }
@@ -930,12 +930,12 @@ impl RuntimeKernel {
         true
     }
 
-    pub(crate) fn anonymous_item(&self, item: LiveBroadcastItem) -> Result<Option<LiveBroadcastItem>, KernelError> {
+    pub(crate) fn anonymous_item(&self, item: LiveBroadcastItem, step: Option<&BindingContext>) -> Result<Option<LiveBroadcastItem>, KernelError> {
         if !item.addressed_to(None) || self.unheard_push(&item, None) {
             tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "anonymous", reason = HopReason::NotAddressedOrUnheard.as_str(), "item dropped");
             return Ok(None);
         }
-        self.judged_item(item, None, self, None, None).map(Some)
+        self.judged_item(item, None, self, None, step).map(Some)
     }
 
     /// The reference a wire item or answer carries for who `ran_as` stepped as.
@@ -1065,7 +1065,7 @@ impl RuntimeKernel {
                 return given;
             }
             let cut = traced.then(RowsCut::default);
-            match self.live_item_decided(item, client, self, cut.as_ref()) {
+            match self.live_item_decided(item, client, self, cut.as_ref(), None) {
                 Ok(Ok(item)) => {
                     let admitted = self.records.admit_live(client, item);
                     decided(client, (!admitted).then_some((HopReason::WindowGone, DeclaredKind::None)), cut);

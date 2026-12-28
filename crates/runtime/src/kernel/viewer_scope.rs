@@ -545,6 +545,16 @@ impl RuntimeKernel {
         self.sessions.ended_sessions.read().contains_key(session) || self.session_lives.end_asked(session) || self.session_lives.scratch_dropped(session)
     }
 
+    /// Whether `session` is one the kernel made for an outside call that named none (EXEC-SEED-5).
+    pub(crate) fn is_scratch_session(&self, session: &str) -> bool {
+        orbital_core_base::session_key::SessionKey::viewer(session).is_ok_and(|key| self.records.is_scratch(&key))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scratch_retired(&self, session: &str) -> bool {
+        self.session_lives.scratch_dropped(session)
+    }
+
     /// Open an ended `session` again: a mount that carries the client's own copy rebuilds it.
     pub fn revive_session(&self, session: &str) {
         self.sessions.ended_sessions.write().remove(session);

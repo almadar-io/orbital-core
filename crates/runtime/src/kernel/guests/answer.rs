@@ -97,38 +97,75 @@ pub(in crate::kernel) fn paints_of(
     (rendered, navigations)
 }
 
-/// A guest step's answer, its rows checked against their declarations as a client checks the rows of a served response
-/// (G-ORBITAL-CORE-134): one program, one verdict on both paths.
-pub(super) fn guest_answer(
-    kernel: &RuntimeKernel,
-    orbitals: &std::collections::HashMap<String, String>,
-    embedded: &std::collections::HashSet<String>,
-    stepped: Stepped<'_>,
-    context: AnswerContext<'_>,
-) -> Result<Value, AgentPortFailure> {
-    let response = EventResponse::from_process_results(stepped.outcomes, stepped.seed_trait, stepped.event);
-    if let Some(misfit) = kernel.response_rows_misfit(&response) {
-        return Err(failure(format!("the guest's step answers a row that does not fit its declaration: {misfit}")));
-    }
-    guest_answer_unchecked(kernel, orbitals, embedded, stepped, context)
+/// A guest step's answer read off its kernel, its emitted rows not yet judged.
+pub(super) struct DraftedAnswer {
+    pub(super) answer: Value,
+    emitted: Vec<EmittedEvent>,
+    /// Who each leading run of `emitted` is judged for.
+    judged_as: Vec<(Value, usize)>,
 }
 
-fn guest_answer_unchecked(
+impl DraftedAnswer {
+    fn finished(mut answer: Value, emitted: &[EmittedEvent]) -> Value {
+        if let Value::Object(fields) = &mut answer {
+            fields.insert("emitted".into(), Value::array(emitted_rows(emitted)));
+        }
+        answer
+    }
+
+    /// Judges the emitted rows and tells `done`, once the store has answered every membership read.
+    pub(super) fn judged(self, kernel: &RuntimeKernel, done: impl FnOnce(Result<Value, AgentPortFailure>) + Send + 'static) {
+        let Self { answer, mut emitted, judged_as } = self;
+        if judged_as.is_empty() || !kernel.reads_by_membership() {
+            let stripped = stripped(kernel, &judged_as, &mut emitted, None);
+            return done(stripped.map(|()| Self::finished(answer, &emitted)).map_err(failure));
+        }
+        kernel.program_turn().judge_then(
+            move |kernel: &RuntimeKernel, step: &orbital_core_eval::evaluator::context::BindingContext| {
+                let mut own = emitted.clone();
+                stripped(kernel, &judged_as, &mut own, Some(step)).map_err(crate::kernel::KernelError::Internal)?;
+                Ok(own)
+            },
+            move |judged| done(judged.map(|emitted| Self::finished(answer, &emitted)).map_err(|e| failure(e.to_string()))),
+        );
+    }
+}
+
+/// `drafted` judged and told to a guest work's `done`.
+pub(super) fn deliver_answer(kernel: &RuntimeKernel, drafted: Result<DraftedAnswer, AgentPortFailure>, done: super::guest_hosting::GuestLegDone) {
+    match drafted {
+        Ok(drafted) => drafted.judged(kernel, move |answered| done(answered.map_err(guest_failed))),
+        Err(refused) => done(Err(guest_failed(refused))),
+    }
+}
+
+/// The answer of a guest door that ran no step, so it holds no row to judge.
+pub(super) fn idle_answer(kernel: &RuntimeKernel, embedded: &std::collections::HashSet<String>, context: AnswerContext<'_>) -> Result<Value, AgentPortFailure> {
+    let stepped = Stepped { outcomes: &[], seed_trait: "", event: "", ran_as: RanAs::PROGRAM };
+    draft_answer(kernel, &std::collections::HashMap::new(), embedded, stepped, context).map(|drafted| DraftedAnswer::finished(drafted.answer, &drafted.emitted))
+}
+
+/// A guest step's answer, its rows checked against their declarations as a client checks the rows of a served response
+/// (G-ORBITAL-CORE-134): one program, one verdict on both paths.
+pub(super) fn draft_answer(
     kernel: &RuntimeKernel,
     orbitals: &std::collections::HashMap<String, String>,
     embedded: &std::collections::HashSet<String>,
     stepped: Stepped<'_>,
     context: AnswerContext<'_>,
-) -> Result<Value, AgentPortFailure> {
+) -> Result<DraftedAnswer, AgentPortFailure> {
+    let checked = EventResponse::from_process_results(stepped.outcomes, stepped.seed_trait, stepped.event);
+    if let Some(misfit) = kernel.response_rows_misfit(&checked) {
+        return Err(failure(format!("the guest's step answers a row that does not fit its declaration: {misfit}")));
+    }
     let Stepped { outcomes, seed_trait, event, ran_as } = stepped;
     let AnswerContext { guest, page, access, rerenders } = context;
     let mut response = EventResponse::from_process_results(outcomes, seed_trait, event);
     kernel.stamp_emitted_sources(&mut response);
-    judge_emitted(kernel, outcomes, ran_as, &mut response.emitted_events)?;
     response.fold_rerenders(rerenders);
     let (rendered, navigations) = paints_of(&response, orbitals, embedded);
     let host_asks = host_ask_rows(&response);
-    let emitted = emitted_rows(&response);
+    let judged_as = emitted_viewers(kernel, outcomes, ran_as, response.emitted_events.len())?;
     let moved = outcome_rows(kernel, outcomes);
     let mut states = ValueMap::default();
     for (name, state) in &response.states {
@@ -137,7 +174,7 @@ fn guest_answer_unchecked(
     let mut answer = ValueMap::from_iter([
         ("states".into(), Value::object(states)),
         ("rendered".into(), Value::array(rendered)),
-        ("emitted".into(), Value::array(emitted)),
+        ("emitted".into(), Value::Null),
         ("outcomes".into(), Value::array(moved)),
     ]);
     if !navigations.is_empty() {
@@ -169,44 +206,53 @@ fn guest_answer_unchecked(
     if let Some(access) = access {
         answer.insert("access".into(), serialized("the page's access verdict", access)?);
     }
-    Ok(Value::object(answer))
+    Ok(DraftedAnswer { answer: Value::object(answer), emitted: response.emitted_events, judged_as })
 }
 
-/// Removes from each emitted payload the rows whoever its step ran as may not read; every event stays.
-fn judge_emitted(
+/// Who each run of the `total` emitted events is judged for, read in the asking turn.
+fn emitted_viewers(
     kernel: &RuntimeKernel,
     outcomes: &[(String, ProcessEventResult)],
     ran_as: RanAs<'_>,
-    emitted: &mut Vec<EmittedEvent>,
-) -> Result<(), AgentPortFailure> {
-    let strip = |events: &mut Vec<EmittedEvent>, entered: Option<&crate::kernel::HostViewer>, held: Option<&Arc<crate::kernel::identity_session::RunIdentity>>, session: Option<&str>| -> Result<(), AgentPortFailure> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        let user = kernel.step_user(entered, held, session).map_err(|e| failure(e.to_string()))?;
-        for item in events.iter_mut() {
-            // An item whose source does not resolve is the fault every door raises (R19).
-            kernel.emitter_resolves(item.source.as_ref(), &item.event).map_err(|fault| failure(fault.to_string()))?;
-            kernel
-                .strip_payload(item.source.as_ref(), &item.event, &mut item.payload, crate::entity_access::Judge { user: &user, program: false, step: None })
-                .map_err(|fault| failure(fault.to_string()))?;
-        }
-        Ok(())
+    total: usize,
+) -> Result<Vec<(Value, usize)>, AgentPortFailure> {
+    let user = |entered: Option<&crate::kernel::HostViewer>, held: Option<&Arc<crate::kernel::identity_session::RunIdentity>>, session: Option<&str>| {
+        kernel.step_user(entered, held, session).map_err(|e| failure(e.to_string()))
     };
     match ran_as {
-        RanAs::Session { entered, held, session } => strip(emitted, entered, held, session),
+        RanAs::Session { .. } if total == 0 => Ok(Vec::new()),
+        RanAs::Session { entered, held, session } => Ok(vec![(user(entered, held, session)?, total)]),
         RanAs::Each(sessions) => {
-            let mut rest = std::mem::take(emitted).into_iter();
+            let mut runs = Vec::new();
             for (outcome, session) in outcomes.iter().zip(sessions) {
                 let made = EventResponse::from_process_results(std::slice::from_ref(outcome), "", "").emitted_events.len();
-                let mut own: Vec<EmittedEvent> = rest.by_ref().take(made).collect();
-                strip(&mut own, None, None, session.as_deref())?;
-                emitted.append(&mut own);
+                if made > 0 {
+                    runs.push((user(None, None, session.as_deref())?, made));
+                }
             }
-            emitted.extend(rest);
-            Ok(())
+            Ok(runs)
         }
     }
+}
+
+/// Removes from each emitted payload the rows whoever its step ran as may not read; every event stays.
+fn stripped(
+    kernel: &RuntimeKernel,
+    judged_as: &[(Value, usize)],
+    emitted: &mut [EmittedEvent],
+    step: Option<&orbital_core_eval::evaluator::context::BindingContext>,
+) -> Result<(), String> {
+    let mut rest = emitted.iter_mut();
+    for (user, made) in judged_as {
+        for item in rest.by_ref().take(*made) {
+            // An item whose source does not resolve is the fault every door raises (R19).
+            kernel.emitter_resolves(item.source.as_ref(), &item.event).map_err(|fault| fault.to_string())?;
+            kernel
+                .strip_payload(item.source.as_ref(), &item.event, &mut item.payload, crate::entity_access::Judge { user, program: false, step })
+                .map_err(|fault| fault.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn host_ask_rows(response: &EventResponse) -> Vec<Value> {
@@ -236,9 +282,8 @@ fn host_ask_rows(response: &EventResponse) -> Vec<Value> {
         .collect()
 }
 
-fn emitted_rows(response: &EventResponse) -> Vec<Value> {
-    response
-        .emitted_events
+fn emitted_rows(emitted: &[EmittedEvent]) -> Vec<Value> {
+    emitted
         .iter()
         .map(|e| {
             let mut fields = ValueMap::from_iter([

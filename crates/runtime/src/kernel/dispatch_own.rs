@@ -55,10 +55,11 @@ impl Turn<'_> {
             let turn = kernel.asked_turn(&asker).answering(answering);
             let row = turn.addressed_dispatch_row(&own.trait_name, &own.event, &own.payload);
             let start = event_start(own.trait_name.clone(), Some(row.clone()), own.event.clone(), own.payload.clone(), None, None, None);
-            let dispatch = ViewerDispatch::new(asker.client().or(asker.session()).map(str::to_string), asker.lineage().cloned(), start)
+            let mut dispatch = ViewerDispatch::new(asker.client().or(asker.session()).map(str::to_string), asker.lineage().cloned(), start)
                 .in_locale(asker.locale())
                 .sent_by(sender, &origin)
                 .addressed_to(&own.trait_name, &row);
+            dispatch.completes_ask = sender == Sender::DoesNotWait;
             let reply = turn.post_dispatch(dispatch, PostTo::Viewer);
             drop(turn);
             reply.when_ready(move |result| done(own_answer(&kernel, &asker, own, &row, result)));
@@ -707,6 +708,57 @@ mod tests {
         let got = completed(&served, None);
         assert_eq!((&got["key"], &got["value"]["status"]), (&json!("k1"), &json!(200)), "{got}");
         assert_eq!(*served.asked.lock(), Vec::<(String, usize)>::new());
+    }
+
+    /// The inbound hook `Who` runs `hook` on a delivery; its keyed call of `Target` completes as its `DONE`.
+    fn served_who(effect: serde_json::Value, hook: serde_json::Value) -> Served {
+        let done = if effect[2].get("key").is_some() { "@payload" } else { "@payload.value" };
+        let program = json!({ "name": "own", "inbound": ["who"], "typeContractVersion": 1, "orbitals": [{
+            "name": "Desk",
+            "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }, { "name": "got", "type": "object", "properties": { "ok": { "type": "boolean" } } }] },
+            "traits": [
+                { "name": "Asker", "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "GO", "effects": [effect] },
+                    { "from": "idle", "to": "idle", "event": "DONE", "effects": [["set", "@entity.got", done]] },
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.got", "@payload"]] }] } },
+                { "name": "Who", "linkedEntity": "Note", "emits": [{ "event": "ANSWERED" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "WHO", "inbound": { "name": "who", "answers": "ANSWERED" } }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "WHO", "effects": hook },
+                        { "from": "idle", "to": "idle", "event": "DONE", "effects": [["emit", "ANSWERED", { "status": 200, "body": "late" }]] }] } },
+                { "name": "Target", "linkedEntity": "Note", "emits": [{ "event": "NOTE_SAVED" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "HIT", "input": true, "payloadSchema": [{ "name": "title", "type": "string" }] }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "HIT", "effects": [["persist", "create", "Note", { "title": "@payload.title" }, { "emit": { "success": "NOTE_SAVED" } }]] }] } }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Who" }, { "ref": "Target" }] }] }] });
+        serve(&program, false)
+    }
+
+    #[test]
+    fn an_unkeyed_delivery_to_its_own_late_answering_hook_is_refused_as_a_self_wait() {
+        let served = served_who(deliver_who(None), json!([keyed("Desk.Target.HIT", "h1")]));
+        let got = go(&served, None).to_string();
+        assert!(got.contains("EXEC-CONC-14"), "{got}");
+        assert!(!target_ran_at_least_once(&served).is_empty(), "the held send still runs");
+    }
+
+    #[test]
+    fn control_a_keyed_delivery_to_a_late_answering_hook_is_answered() {
+        let effect = json!(["program/dispatch", { "inbound": "who", "body": "{}", "headers": {} }, { "key": "k1", "emit": { "success": "DONE", "failure": "REFUSED" } }]);
+        let served = served_who(effect, json!([keyed("Desk.Target.HIT", "h1")]));
+        start(&served, None);
+        let got = completed(&served, None);
+        assert_eq!(got["value"]["body"], json!("late"), "{got}");
+    }
+
+    #[test]
+    fn control_a_hook_that_answers_and_also_sends_a_keyed_dispatch_is_answered_and_the_send_runs() {
+        let hook = json!([["emit", "ANSWERED", { "status": 200, "body": "now" }], keyed("Desk.Target.HIT", "h1")]);
+        let served = served_who(deliver_who(None), hook);
+        let got = go(&served, None);
+        assert_eq!(got["status"], json!(200), "{got}");
+        assert!(!target_ran_at_least_once(&served).is_empty(), "the send runs");
     }
 
     #[test]

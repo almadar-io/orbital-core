@@ -680,6 +680,13 @@ impl SessionLives {
         self.may_be_quiet(session);
     }
 
+    /// The record of the ask `host_key` went: its session may be owed nothing now.
+    pub(super) fn ask_ended(&self, host_key: &str) {
+        if let Some(Some(session)) = super::resumable::call_key_session(host_key) {
+            self.owed_work_ended(session);
+        }
+    }
+
     /// Something that may have held `session` ended. A session with a process is told so by message and decides in its
     /// own turn (EXEC-DIST-9); with no mailbox or no host running one, the caller looks here. Called off every mailbox lock.
     fn may_be_quiet(&self, session: &str) {
@@ -759,7 +766,8 @@ impl SessionLives {
             kernel.as_ref().is_some_and(|kernel| match own_turn {
                 true => kernel.session_owes_beside_check(session),
                 false => kernel.session_owes(session),
-            }) || pending.as_ref().is_some_and(|p| p.pending(session))
+            }) || self.tables.records.holds_ask_of(session)
+                || pending.as_ref().is_some_and(|p| p.pending(session))
                 || !self.guests.is_empty() && self.guests.read().values().any(|guest| guest.opener_session.as_deref() == Some(session) && guest.kernel.work_in_flight())
         }
     }
@@ -880,7 +888,12 @@ impl SessionLives {
     /// Admit one request into `client`'s session, atomically with freeing: a mount sets the session up, and revives an
     /// ended one, answering the traits whose state it held when it ended. Any other request is `Err` for an ended
     /// session and for one this kernel never set up (G-CROSS-706), and makes nothing for it.
-    fn admit(&self, client: &str, mounting: bool) -> Result<std::collections::BTreeSet<String>, SessionEnded> {
+    fn admit(&self, client: &str, mounting: bool, wire: bool) -> Result<std::collections::BTreeSet<String>, SessionEnded> {
+        // A scratch session is the kernel's own: only its own requests (a completion of its asks) enter it again.
+        let own = SessionKey::viewer(client).is_ok_and(|key| self.tables.records.is_scratch(&key));
+        if own && (wire || mounting) {
+            return Err(SessionEnded { session: client.to_string(), never_mounted: true, reserved: false });
+        }
         let bounds = self.idle_bounds();
         let mut lives = self.lives.lock();
         if self.scratch_dropped(client) || (!mounting && self.end_asked(client)) {
@@ -895,7 +908,7 @@ impl SessionLives {
             self.ended_at.lock().remove(client);
             ended.iter().map(|name| name.to_string()).collect()
         } else {
-            if !mounting && !lives.get(client).is_some_and(|life| life.admitted) {
+            if !mounting && !own && !lives.get(client).is_some_and(|life| life.admitted) {
                 return Err(SessionEnded { session: client.to_string(), never_mounted: true, reserved: false });
             }
             Default::default()
@@ -1325,7 +1338,7 @@ impl crate::kernel::Turn<'_> {
         if mounting && self.kernel().session_lives.end_asked(client) && !self.await_session_end(client) {
             return Err(SessionEnded::ended(client));
         }
-        let restored = self.kernel().session_lives.admit(client, mounting)?;
+        let restored = self.kernel().session_lives.admit(client, mounting, wire)?;
         Ok(RequestSession::Client {
             active: SessionActive { lives: Arc::clone(&self.kernel().session_lives), session: client.to_string() },
             restored,

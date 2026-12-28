@@ -329,7 +329,7 @@ impl dispatch_scope::ProcessRecords {
         }
     }
 
-    fn is_scratch(&self, key: &SessionKey) -> bool {
+    pub(super) fn is_scratch(&self, key: &SessionKey) -> bool {
         self.read(key, |process| process.view.scratch).unwrap_or(false)
     }
 

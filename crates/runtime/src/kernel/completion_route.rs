@@ -104,7 +104,10 @@ impl crate::kernel::Turn<'_> {
         }
         let mut route = match self.begin_route(site, event.clone(), payload.clone(), failed) {
             Ok(route) => route,
-            Err(refused) => return DeliveredCompletion { event, payload, failed, result: Err(refused) },
+            Err(refused) => {
+                self.kernel().release_refused(site, key, &event);
+                return DeliveredCompletion { event, payload, failed, result: Err(refused) };
+            }
         };
         loop {
             let result = self.post_route(site, &route, answer);

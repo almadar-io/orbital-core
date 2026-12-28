@@ -1144,6 +1144,10 @@ mod keyed_completion {
         }
     }
 
+    fn host_key(row: &str, key: &str) -> String {
+        orbital_core_runtime::resumable::host_call_key(Some(TAB), "PerKey", row, key)
+    }
+
     fn held(server: &EmbeddedServer, row: &str) -> Option<String> {
         server
             .kernel()
@@ -1212,7 +1216,7 @@ mod keyed_completion {
             Some("idle"),
             "the open stream keeps the row"
         );
-        server.kernel().host_turn(Some(TAB)).end_keyed_ask("PerKey", "A", "A").unwrap();
+        server.kernel().host_turn(Some(TAB)).end_keyed_ask("PerKey", "A", &host_key("A", "A")).unwrap();
         assert_eq!(
             held(&server, "A"),
             None,
@@ -1226,9 +1230,9 @@ mod keyed_completion {
         run_deferring(&server, "GO", json!({ "key": "A", "n": 1 }));
         server
             .kernel()
-            .host_turn(Some(TAB)).end_keyed_ask("PerKey", "A", "other")
+            .host_turn(Some(TAB)).end_keyed_ask("PerKey", "A", &host_key("A", "other"))
             .unwrap();
-        server.kernel().host_turn(Some(TAB)).end_keyed_ask("PerKey", "B", "A").unwrap();
+        server.kernel().host_turn(Some(TAB)).end_keyed_ask("PerKey", "B", &host_key("B", "A")).unwrap();
         assert_eq!(
             held(&server, "A").as_deref(),
             Some("idle"),

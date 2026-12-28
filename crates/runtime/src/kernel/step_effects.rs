@@ -792,7 +792,7 @@ impl crate::kernel::Turn<'_> {
                         if let Some((trait_name, _)) = site {
                             let row = self.scratch().step_frame.read().clone().unwrap_or_else(|| RUNTIME_SINGLETON.to_string());
                             for key in &keys {
-                                self.cancel_asks_of_row_key(&trait_name, &row, key);
+                                self.cancel_asks_of_row_key(&trait_name, &row, &self.step_io().host_key(key));
                             }
                         }
                     }
@@ -903,7 +903,7 @@ impl crate::kernel::Turn<'_> {
         };
         if verdict == Some(CallVerdict::Deferred) {
             self.note_deferred_ask(key.as_deref(), emit.as_ref());
-            // A keyless call is never recorded as an ask, so it gets no `deferred` hop: nothing would pair it.
+            // A keyless call gets no `deferred` hop: no event of its own would pair it.
             if let (Effect::CallService { service, .. }, Some(_), Some(_)) = (&resolved, &key, self.hop_clock()) {
                 let stepping = self.scratch().step_site.read().as_ref().map(|(trait_name, _)| trait_name.clone());
                 let trait_name = stepping.as_deref();

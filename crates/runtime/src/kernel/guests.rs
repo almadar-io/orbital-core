@@ -47,7 +47,7 @@ mod session;
 mod ticks;
 
 pub(super) use answer::{painter_orbitals, paints_of};
-use answer::{guest_answer, serialized, stamp_owners};
+use answer::{deliver_answer, draft_answer, idle_answer, serialized, stamp_owners, DraftedAnswer};
 pub(super) use client::client_islands;
 use client::{client_program_of, split_client_program};
 pub(crate) use dispatch::serve_leg_later;
@@ -477,12 +477,14 @@ enum Mounter {
 }
 
 /// What opening or navigating a guest answers once its mount has run.
-type AnswerMounted = Box<dyn FnOnce(crate::resumable::DispatchOutcomes) -> Result<Value, AgentPortFailure> + Send>;
+type AnswerMounted = Box<dyn FnOnce(crate::resumable::DispatchOutcomes, guest_hosting::GuestLegDone) + Send>;
 
 /// A guest open or navigation: answered, or the guest's mount still to run and what it answers after
 /// (G-ORBITAL-CORE-366).
 enum Opened {
     Answer(Value),
+    /// Nothing to mount; its answer's rows are still to be judged.
+    Judging(AnswerMounted),
     Mounting {
         mounter: Mounter,
         route: Option<String>,

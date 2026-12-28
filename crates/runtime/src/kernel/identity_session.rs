@@ -395,10 +395,11 @@ impl Drop for AskHold {
             kernel.post_resume(holder, Box::new(move |turn| {
                 // A late answer runs as the one who asked until the ask has ended.
                 let _identity = identity;
-                let Some(([_, trait_name, row], key)) = crate::resumable::host_call_parts(&ask.0) else { return };
+                let Some(([_, trait_name, row], _)) = crate::resumable::host_call_parts(&ask.0) else { return };
                 // A host key names the singleton frame as the empty row; the table keeps it under its reserved key.
                 let row = if row.is_empty() { crate::process_result::RUNTIME_SINGLETON } else { row };
-                if turn.kernel().records.end_deferred_ask(target.borrowed(), trait_name, row, key).is_some_and(|(removed, _)| removed) {
+                if turn.kernel().records.end_deferred_ask(target.borrowed(), trait_name, row, &ask.0).is_some_and(|(removed, _)| removed) {
+                    turn.kernel().session_lives.ask_ended(&ask.0);
                     calls.close(vec![ask]);
                 }
             }));

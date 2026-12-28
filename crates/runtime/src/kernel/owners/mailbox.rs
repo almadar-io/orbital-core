@@ -319,6 +319,17 @@ impl OwnerMessage {
     }
 }
 
+impl OwnerMessage {
+    /// Taken to run: it no longer waits in the mailbox, so it is counted held back no more.
+    pub(super) fn release_held_back(&mut self) {
+        match self {
+            OwnerMessage::Dispatch(sent) => drop(sent.dispatch.held_back.take()),
+            OwnerMessage::Completion(completion) => drop(completion.receipt.as_mut().and_then(|receipt| receipt.held_back.take())),
+            _ => {}
+        }
+    }
+}
+
 /// How a host answered a keyed ask.
 pub enum CompletionKind {
     Complete(Result<Value, OsError>),
@@ -351,12 +362,21 @@ pub struct OwnerCompletion {
 
 /// A value held by a mailed completion and dropped with it.
 pub struct Receipt {
+    /// Set while its asker's mailbox holds the completion back; declared first, so it is uncounted before the tickets close.
+    pub(super) held_back: Option<crate::kernel::mount_barrier::HeldBack>,
+    /// The open lineage tickets this completion stands for.
+    pub(super) tickets: usize,
     _held: Box<dyn Send>,
 }
 
 impl Receipt {
     pub fn new(held: impl Send + 'static) -> Self {
-        Receipt { _held: Box::new(held) }
+        Receipt { held_back: None, tickets: 0, _held: Box::new(held) }
+    }
+
+    pub(crate) fn holding(mut self, tickets: usize) -> Self {
+        self.tickets = tickets;
+        self
     }
 }
 
@@ -1225,7 +1245,11 @@ impl OwnerPool {
         // that now waits in the mailbox it was put in.
         self.let_go(owed);
         self.let_go(spare);
-        let (start, blocked) = put?;
+        let (start, blocked, held_back) = put?;
+        // Off every lock: the delivery's settle check looks again.
+        if let Some(lineage) = held_back {
+            lineage.notify();
+        }
         // A process blocked in its turn on its host's answer takes no next message to judge its mailbox at, and what was
         // put there may be what that answer waits for (EXEC-CONC-14).
         if blocked && !start {
@@ -1234,7 +1258,7 @@ impl OwnerPool {
         Ok(start)
     }
 
-    fn deposit_holding(self: &Arc<Self>, id: &ProcessId, message: OwnerMessage, how: Deposit, owed: &mut Option<Owed>) -> Result<(bool, bool), Box<(OwnerMessage, Turned)>> {
+    fn deposit_holding(self: &Arc<Self>, id: &ProcessId, mut message: OwnerMessage, how: Deposit, owed: &mut Option<Owed>) -> Result<(bool, bool, Option<Arc<crate::kernel::mount_barrier::MountLineage>>), Box<(OwnerMessage, Turned)>> {
         self.procs.with_or_new(id, |proc| {
             if matches!(how, Deposit::Bounded) && proc.queue.len() >= MAILBOX_BOUND {
                 Err(Box::new((message, Turned::Full)))
@@ -1243,7 +1267,8 @@ impl OwnerPool {
                 if let OwnerMessage::Pass(pass) = &message {
                     proc.frame = Some(pass.frame.hosted(self, id));
                 }
-                Ok((self.put_in(proc, message, how, owed.take()), blocked))
+                let held_back = self.hold_back(id, proc, &mut message);
+                Ok((self.put_in(proc, message, how, owed.take()), blocked, held_back))
             }
         })
     }

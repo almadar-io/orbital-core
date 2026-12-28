@@ -6,10 +6,19 @@ use crate::step_replay::PendingAsk;
 use orbital_core_base::envelope::DELIVERY_REJECTED;
 use std::collections::BTreeMap;
 
+/// Whether a completion naming `key` answers the ask recorded as `recorded`: by the host key it was handed, or by the
+/// program's own key when the host names that.
+fn names_ask(recorded: &str, key: &str) -> bool {
+    recorded == key || (super::resumable::host_call_parts(key).is_none() && super::resumable::program_call_key(recorded) == key)
+}
+
 /// A keyed ask the row's step deferred and the host has not completed yet: the routes that end it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct DeferredAsk {
+    /// The call as the host identifies it ([`super::resumable::host_call_key`]); a keyless call's program key is empty.
     pub(super) key: String,
+    /// Its outcomes are items: they step only the process that holds it.
+    pub(super) stream: bool,
     pub(super) routes: Vec<String>,
     /// The one of `routes` that reports the call failed.
     pub(super) failure: Option<String>,
@@ -128,6 +137,34 @@ impl RuntimeKernel {
         self.shared_intrinsic_fields(entity_type)
     }
 
+    /// The call `host_key` names will step nothing: its record goes. The one release of such a record; it never waits.
+    pub(crate) fn release_ask(&self, host_key: &str) {
+        let Some(([_, trait_name, row], _)) = super::resumable::host_call_parts(host_key) else { return };
+        let row = if row.is_empty() { RUNTIME_SINGLETON } else { row };
+        let session = super::resumable::call_key_session(host_key).flatten();
+        if let Err(error) = self.host_turn(session).end_ask_sent(trait_name, row, host_key, false) {
+            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, key = %host_key, %error, "a call's record could not be released");
+        }
+    }
+
+    /// [`Self::release_ask`] of a keyless call, which no host names. A program step's key names the viewer it worked
+    /// for, or nobody.
+    pub(crate) fn release_keyless(&self, session: Option<&str>, trait_name: &str, row: &str, program: bool) {
+        let named = super::resumable::site_call_key(session, trait_name, row, "");
+        let held = self.records.all_deferred().iter().any(|(owner, ask)| owner == trait_name && ask.key == named);
+        match program && !held {
+            true => self.release_ask(&super::resumable::site_call_key(None, trait_name, row, "")),
+            false => self.release_ask(&named),
+        }
+    }
+
+    /// [`Self::release_ask`] for a completion refused before its step; a refused item leaves its stream open.
+    pub(crate) fn release_refused(&self, site: &crate::resumable::CallSite, host_key: &str, event: &str) {
+        if site.emit.on_message.as_deref() != Some(event) {
+            self.release_ask(host_key);
+        }
+    }
+
     /// The keyed asks the host deferred and no event has ended yet, in the order they were recorded.
     pub fn pending_asks(&self) -> Vec<PendingAsk> {
         self.pending_asks_since(0)
@@ -135,8 +172,7 @@ impl RuntimeKernel {
 
     /// Whether a program step deferred every pending ask `host_key` names on `trait_name`; false when none is pending.
     pub(crate) fn deferred_ask_is_programs(&self, trait_name: &str, host_key: &str) -> bool {
-        let key = super::resumable::program_call_key(host_key);
-        let mut asks = self.records.all_deferred().into_iter().filter(|(owner, ask)| owner == trait_name && ask.key == key).peekable();
+        let mut asks = self.records.all_deferred().into_iter().filter(|(owner, ask)| owner == trait_name && names_ask(&ask.key, host_key)).peekable();
         asks.peek().is_some() && asks.all(|(_, ask)| ask.program)
     }
 
@@ -144,8 +180,7 @@ impl RuntimeKernel {
     /// deferred record, else the parked context of an ask whose completion came before its flight resumed.
     pub(crate) fn completion_is_outside(&self, trait_name: &str, host_key: &str) -> bool {
         use super::viewer_scope::addresses;
-        let key = super::resumable::program_call_key(host_key);
-        self.records.all_deferred().iter().any(|(owner, ask)| owner == trait_name && ask.key == key && addresses(ask.posted_to.as_ref(), trait_name))
+        self.records.all_deferred().iter().any(|(owner, ask)| owner == trait_name && names_ask(&ask.key, host_key) && addresses(ask.posted_to.as_ref(), trait_name))
             || (crate::resumable::host_call_parts(host_key).is_some_and(|([_, asker, _], _)| asker == trait_name)
                 && self.session_lives.ask_identities.read().get(host_key).is_some_and(|asked| addresses(asked.posted_to(), trait_name)))
     }
@@ -161,8 +196,8 @@ impl RuntimeKernel {
             .records
             .all_deferred()
             .into_iter()
-            .filter(|(_, ask)| ask.seq >= mark)
-            .map(|(trait_name, ask)| (ask.seq, PendingAsk { trait_name, operator: ask.call.operator, args: ask.call.args, key: ask.key }))
+            .filter(|(_, ask)| ask.seq >= mark && !super::resumable::program_call_key(&ask.key).is_empty())
+            .map(|(trait_name, ask)| (ask.seq, PendingAsk { trait_name, operator: ask.call.operator, args: ask.call.args, key: super::resumable::program_call_key(&ask.key).to_string() }))
             .collect();
         pending.sort_by_key(|(seq, _)| *seq);
         pending.into_iter().map(|(_, ask)| ask).collect()
@@ -650,10 +685,14 @@ impl crate::kernel::Turn<'_> {
         self.kernel().records.take_removed_rows(&session)
     }
 
-    /// Record a keyed ask the step in flight deferred, to be ended by an event of `routes` carrying its `key`.
+    /// Record an ask the step in flight deferred, under the key the host was handed for it. It is the one record of the
+    /// call: its row is not quiet and its session is owed work while it stands.
     pub(super) fn note_deferred_ask(&self, key: Option<&str>, emit: Option<&FetchEmit>) {
         let call = self.step_io().take_deferred_call();
-        let Some(key) = key else { return };
+        let host_key = self.step_io().host_key(key.unwrap_or_default());
+        let streams = |operator: &str| orbital_core_base::os::OsOp::from_name(operator).is_some_and(orbital_core_base::os::OsOp::is_stream);
+        // A `call-service` with live messages still ends in one answer: it is a call, not a stream.
+        let stream = call.as_ref().is_some_and(|call| streams(&call.operator) || (call.operator != "call-service" && emit.is_some_and(|emit| emit.on_message.is_some())));
         let Some((trait_name, _)) = self.scratch().step_site.read().clone() else {
             return;
         };
@@ -664,7 +703,7 @@ impl crate::kernel::Turn<'_> {
             .clone()
             .unwrap_or_else(|| RUNTIME_SINGLETON.to_string());
         let Some(call) = call else {
-            tracing::error!(key, "kernel: a deferred ask carries no call");
+            tracing::error!(key = %host_key, "kernel: a deferred ask carries no call");
             return;
         };
         let Some(process) = self.row_process(&trait_name, &row) else { return };
@@ -679,7 +718,8 @@ impl crate::kernel::Turn<'_> {
             trait_name,
             row,
             || DeferredAsk {
-                key: key.to_string(),
+                key: host_key.clone(),
+                stream,
                 routes,
                 failure,
                 call,
@@ -687,7 +727,7 @@ impl crate::kernel::Turn<'_> {
                 program,
                 posted_to,
             },
-            key,
+            &host_key,
             &held,
         );
     }
@@ -695,11 +735,14 @@ impl crate::kernel::Turn<'_> {
     /// A keyed ask of `row` ended outside any dispatch, as a stream does when its source ends and the host closes the
     /// key: its record goes, and the row is dropped if that leaves it quiet (EXEC-STEP-1b).
     pub fn end_keyed_ask(&self, trait_name: &str, row: &str, key: &str) -> Result<(), KernelError> {
+        self.end_ask_sent(trait_name, row, key, self.may_wait_for_a_turn())
+    }
+
+    fn end_ask_sent(&self, trait_name: &str, row: &str, key: &str, waits: bool) -> Result<(), KernelError> {
         if self.kernel().refuses_closed_ask(key, true) {
             return Ok(());
         }
         self.admit_entry()?;
-        let key = super::resumable::program_call_key(key);
         let Some(process) = self.row_process(trait_name, row) else { return Ok(()) };
         // An ended session's asks go with its end, and a message to it is dropped unrun.
         let session = process.viewer_id().map(str::to_string);
@@ -713,7 +756,6 @@ impl crate::kernel::Turn<'_> {
         let done = Arc::new(super::call::CallSlot::new("the end of a keyed ask".to_string(), None));
         let told = super::call::Callee::new(Arc::clone(&done), "the end of a keyed ask was dropped unrun", "the end of a keyed ask crashed");
         let (trait_name, row, key) = (trait_name.to_string(), row.to_string(), key.to_string());
-        let waits = self.may_wait_for_a_turn();
         let unheard = Arc::new(std::sync::atomic::AtomicBool::new(!waits));
         let nobody_hears = Arc::clone(&unheard);
         self.kernel().post_process_run(process, Box::new(move |turn| {
@@ -752,8 +794,12 @@ impl crate::kernel::Turn<'_> {
     /// The row of `trait_name` named `row` lost its last deferred ask outside a step of its own.
     pub(super) fn end_asks_of_row_key(&self, trait_name: &str, row: &str, key: &str) {
         let Some(process) = self.row_process(trait_name, row) else { return };
-        if self.kernel().records.end_deferred_ask(process.borrowed(), trait_name, row, key).is_some_and(|(_, emptied)| emptied) {
+        let Some((removed, emptied)) = self.kernel().records.end_deferred_ask(process.borrowed(), trait_name, row, key) else { return };
+        if emptied {
             self.queue_quiet_checks(vec![(process, trait_name.to_string(), row.to_string())]);
+        }
+        if removed {
+            self.kernel().session_lives.ask_ended(key);
         }
     }
 
@@ -852,14 +898,24 @@ impl crate::kernel::Turn<'_> {
         payload: &Value,
     ) {
         let key = payload.get_path("key");
-        let key = key.as_deref().and_then(|k| k.as_str());
+        let Some(key) = key.as_deref().and_then(|k| k.as_str()) else { return };
+        // The call this step's `key` names, as a `cancel-call` of it would name it (EXEC-QUEUE-10).
+        let session = self.naming_session();
+        let call = super::resumable::site_call_key(session.as_deref(), trait_name, row, key);
+        // A program step's ask names no session, whichever session its completion was admitted under.
+        let programs = self.step_holds_authority().then(|| super::resumable::site_call_key(None, trait_name, row, key));
         let named = self.hop_clock().is_some();
         let mut service = None;
+        let mut answered = false;
         let settled = self.state_record_of(trait_name, row, |process| {
-            let (emptied, ended) = self.kernel().records.settle_deferred(process, trait_name, row, event, key, named)?;
+            let (emptied, ended) = self.kernel().records.settle_deferred(process, trait_name, row, event, (&call, programs.as_deref()), named)?;
+            answered = true;
             service = ended;
             emptied.then(|| process.owned()).flatten()
         });
+        if answered {
+            self.kernel().session_lives.ask_ended(&call);
+        }
         // The pair of the call's `deferred` hop: same service, and the operation the completion carries.
         if let Some((service, failed)) = &service {
             let outcome = if *failed { super::hop::HopOutcome::Failed } else { super::hop::HopOutcome::Ok };
@@ -887,6 +943,7 @@ mod session_end_tests {
             key: key.to_string(),
             routes: vec!["DONE".to_string()],
             failure: None,
+            stream: false,
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
             seq: kernel.kernel().deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             program: false,
@@ -918,6 +975,73 @@ mod session_end_tests {
         defer_in(&kernel, "ana", "k1");
         kernel.host_turn(Some("ana")).end_keyed_ask("Fetch", "row-1", "k1").expect("ended");
         assert!(kernel.pending_asks().is_empty());
+    }
+
+    #[test]
+    fn a_refused_completion_ends_its_record_and_a_refused_stream_item_does_not() {
+        let kernel = kernel();
+        let key = crate::resumable::host_call_key(Some("ana"), "Fetch", "row-1", "k1");
+        defer_in(&kernel, "ana", &key);
+        let site = crate::resumable::CallSite {
+            orbital: None,
+            trait_name: "Fetch".to_string(),
+            follow_on: false,
+            entity_id: "row-1".to_string(),
+            emit: crate::resumable::CallRoutes { success: Some("DONE".to_string()), on_message: Some("ITEM".to_string()), ..Default::default() },
+        };
+        kernel.release_refused(&site, &key, "ITEM");
+        kernel.settle_host_work();
+        assert!(!kernel.pending_asks().is_empty(), "control: the stream is still open");
+        kernel.release_refused(&site, &key, "DONE");
+        kernel.settle_host_work();
+        assert!(kernel.pending_asks().is_empty());
+    }
+
+    #[test]
+    fn a_program_steps_ask_is_ended_by_its_completion_admitted_under_a_session() {
+        let kernel = kernel();
+        let turn = kernel.host_turn(Some("ana"));
+        let session = turn.session_key().expect("a session is entered");
+        let ask = DeferredAsk {
+            key: crate::resumable::host_call_key(None, "Fetch", "row-1", "k1"),
+            stream: false,
+            routes: vec!["DONE".to_string()],
+            failure: None,
+            call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
+            seq: 0,
+            program: true,
+            posted_to: None,
+        };
+        kernel.records.push_deferred_ask(&session, ("Fetch".to_string(), "row-1".to_string()), ask);
+        let payload = Value::record([("key", Value::string("k1".to_string()))]);
+        turn.settle_deferred_asks("Fetch", "row-1", "DONE", &payload);
+        assert!(!kernel.pending_asks().is_empty(), "control: a viewer's event ends no program ask");
+        let _program = turn.enter_program_step(true);
+        turn.settle_deferred_asks("Fetch", "row-1", "DONE", &payload);
+        assert!(kernel.pending_asks().is_empty());
+    }
+
+    #[test]
+    fn a_keyless_program_ask_is_ended_whether_its_key_names_the_asker_or_nobody() {
+        let kernel = kernel();
+        let session = kernel.host_turn(Some("ana")).session_key().expect("a session is entered");
+        for (named, program, left) in [(Some("ana"), true, false), (None, true, false), (None, false, true)] {
+            let ask = DeferredAsk {
+                key: crate::resumable::host_call_key(named, "Fetch", "row-1", ""),
+                stream: false,
+                routes: vec!["DONE".to_string()],
+                failure: None,
+                call: crate::resumable::DeferredCall { operator: "call-service".to_string(), args: Vec::new() },
+                seq: 0,
+                program,
+                posted_to: None,
+            };
+            let holder = if named.is_some() { session.clone() } else { SessionKey::Program };
+            kernel.records.push_deferred_ask(&holder, ("Fetch".to_string(), "row-1".to_string()), ask);
+            kernel.release_keyless(Some("ana"), "Fetch", "row-1", program);
+            kernel.settle_host_work();
+            assert_eq!(!kernel.records.all_deferred().is_empty(), left, "named {named:?}, program {program}");
+        }
     }
 
     fn turn_of(kernel: &RuntimeKernel, process: ProcessId) -> crate::kernel::Turn<'_> {
@@ -969,11 +1093,13 @@ mod session_end_tests {
         let subscription = kernel.hop_feed().subscribe(core::num::NonZeroUsize::new(16).unwrap(), Box::new(|| {}));
         let turn = kernel.host_turn(Some("ana"));
         let session = turn.session_key().expect("a session is entered");
+        let called = |key: &str| crate::resumable::host_call_key(Some("ana"), "Fetch", "row-1", key);
         for key in ["ok", "bad", "cut"] {
             let ask = DeferredAsk {
-                key: key.to_string(),
+                key: called(key),
                 routes: vec!["DONE".to_string(), "FAILED".to_string()],
                 failure: Some("FAILED".to_string()),
+                stream: false,
                 call: crate::resumable::DeferredCall { operator: "call-service".to_string(), args: vec![Value::string("mail".to_string())] },
                 seq: 0,
                 program: false,
@@ -984,7 +1110,7 @@ mod session_end_tests {
         let keyed = |key: &str| Value::record([("key", Value::string(key.to_string()))]);
         turn.settle_deferred_asks("Fetch", "row-1", "DONE", &keyed("ok"));
         turn.settle_deferred_asks("Fetch", "row-1", "FAILED", &keyed("bad"));
-        turn.cancel_asks_of_row_key("Fetch", "row-1", "cut");
+        turn.cancel_asks_of_row_key("Fetch", "row-1", &called("cut"));
         let outcomes: Vec<_> = subscription.take_all().expect("hops").hops.iter().filter(|hop| hop.kind == HopKind::Completed).map(|hop| hop.outcome).collect();
         // A cancel the program wrote is its own decision, not a failure.
         assert_eq!(outcomes, [HopOutcome::Ok, HopOutcome::Failed, HopOutcome::Withheld]);
@@ -1379,6 +1505,7 @@ mod session_end_tests {
             key: "k1".to_string(),
             routes: vec!["DONE".to_string()],
             failure: None,
+            stream: false,
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
             seq: kernel.deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             program: false,

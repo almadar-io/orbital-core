@@ -635,15 +635,15 @@ impl GuestBoot {
                 viewer: visiting,
                 payload,
                 op: "program/open",
-                then: Box::new(move |outcomes| opened.answer(outcomes)),
+                then: Box::new(move |outcomes, done| opened.answer(outcomes, done)),
             }),
-            None => opened.answer(Vec::new()).map(Opened::Answer),
+            None => Ok(Opened::Judging(Box::new(move |outcomes, done| opened.answer(outcomes, done)))),
         }
     }
 }
 
 impl OpenedGuest {
-    fn answer(self, outcomes: crate::resumable::DispatchOutcomes) -> Result<Value, AgentPortFailure> {
+    fn answer(self, outcomes: crate::resumable::DispatchOutcomes, done: super::guest_hosting::GuestLegDone) {
         let Self {
             stamp,
             handle,
@@ -699,20 +699,25 @@ impl OpenedGuest {
         session.hops = hops;
         list_opened_guest(&guests, &handle, session, &opened_kernel);
         let seed_trait = seeds.first().map(|s| s.r#trait.clone()).unwrap_or_default();
-        let mut answer = guest_answer(
+        let drafted = draft_answer(
             &opened_kernel,
             &orbitals,
             &embedded,
             Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "INIT", ran_as: mounted_as(viewer.as_ref()) },
             AnswerContext { guest: Some(&handle), page: Some((&page, resolved.as_deref())), access: Some(&access), ..Default::default() },
-        )?;
-        if let Value::Object(fields) = &mut answer {
-            add_opened_fields(fields, &opened_kernel, client.map(|client| (client, client_islands)), split, (!mount).then_some((seeds.as_slice(), resolved)))?;
+        )
+        .and_then(|mut drafted| {
+            if let Value::Object(fields) = &mut drafted.answer {
+                add_opened_fields(fields, &opened_kernel, client.map(|client| (client, client_islands)), split, (!mount).then_some((seeds.as_slice(), resolved)))?;
+            }
+            Ok(drafted)
+        });
+        if drafted.is_ok() {
+            if let Some(settle) = settler {
+                settle();
+            }
         }
-        if let Some(settle) = settler {
-            settle();
-        }
-        Ok(answer)
+        deliver_answer(&opened_kernel, drafted, done);
     }
 }
 

@@ -859,6 +859,8 @@ pub struct Requester {
     pub(crate) trace_stream: bool,
     /// The ask is a `program/live`: it watches a program and produces no answer, so it never keeps its session.
     pub(crate) watches: bool,
+    /// The ask's answers run in the program session, so no session's end refuses them.
+    pub(crate) program_runs: bool,
 }
 
 impl Requester {
@@ -1013,7 +1015,9 @@ impl DispatchScope {
         let subscription = matches!(request, IoRequest::Os { op, .. } if op.is_stream());
         let trace_stream = matches!(request, IoRequest::Substrate { op, args, .. } if orbital_core_base::runs_on::is_trace_subscription(op, args));
         let watches = matches!(request, IoRequest::Substrate { op, .. } if op == "program/live");
-        let requester = Arc::new(Requester { receiver, context, lineage, subscription, trace_stream, watches, ..(*requester).clone() });
+        // The one lookup the completion moves by (`program_wide_requester`), so booking and delivery agree.
+        let program_runs = kernel.as_ref().zip(site_of(request)).is_some_and(|(kernel, site)| context.session().is_none() || kernel.program_wide_context(site, &context).is_some());
+        let requester = Arc::new(Requester { receiver, context, lineage, subscription, trace_stream, watches, program_runs, ..(*requester).clone() });
         let ticket = if stream { None } else { requester.lineage.as_ref().map(|lineage| lineage.ticket()) };
         let request = held.as_ref().map_or(request, |(_, _, alone)| alone);
         let served = serving(request, &requester);
@@ -1460,7 +1464,7 @@ impl KernelCompletionSink {
             .requesters
             .lock()
             .iter()
-            .any(|(key, (requester, _, _))| holds_session(requester, session) && ((!requester.watches && live.contains(key)) || mailed.contains(key)));
+            .any(|(key, (requester, _, _))| holds_session(requester, session) && ((!requester.watches && sessions_own(requester) && live.contains(key)) || mailed.contains(key)));
         if asked {
             return true;
         }
@@ -1473,7 +1477,7 @@ impl KernelCompletionSink {
         self.requesters
             .lock()
             .iter()
-            .filter(|(_, (requester, _, _))| requester.session() == Some(session))
+            .filter(|(_, (requester, _, _))| requester.session() == Some(session) && sessions_own(requester))
             .map(|(key, _)| key.clone())
             .collect()
     }
@@ -1481,6 +1485,11 @@ impl KernelCompletionSink {
     fn mailing(&self, key: &str, me: &std::sync::Weak<KernelCompletionSink>, ticket: Option<LineageTicket>, taken: Option<Taken>) -> Landed {
         self.in_flight.lock().entry(key.to_string()).or_default().mailed += 1;
         Landed { sink: me.clone(), key: key.to_string(), _ticket: ticket, _taken: taken }
+    }
+
+    /// Whether `key`'s booked ask still holds its own ticket.
+    fn books_ticket(&self, key: &str) -> bool {
+        self.requesters.lock().get(key).is_some_and(|(_, _, ticket)| ticket.is_some())
     }
 
     /// A ticket of the lineage `key`'s ask was made in, held while one run of its answer is handed over and run.
@@ -1744,7 +1753,10 @@ impl KernelCompletionSink {
             site: site.clone(),
             key: key.to_string(),
             kind,
-            receipt: Some(crate::kernel::owners::Receipt::new(self.mailing(key, &me, ticket, taken))),
+            receipt: Some({
+                let tickets = usize::from(ticket.is_some()) + usize::from(self.books_ticket(key));
+                crate::kernel::owners::Receipt::new(self.mailing(key, &me, ticket, taken)).holding(tickets)
+            }),
             context,
             receiver: receiver.clone(),
         };
@@ -1758,6 +1770,7 @@ impl KernelCompletionSink {
         let booked = self.requesters.lock().remove(key);
         let Some(kernel) = self.kernel.upgrade() else { return };
         kernel.keyed_parks.completion_dropped();
+        kernel.release_ask(key);
         if let Some(frame) = booked.and_then(|(requester, _, _)| requester.store_call.clone()) {
             kernel.fail_store_call(&frame, down);
         }
@@ -1867,6 +1880,12 @@ fn in_lineage(parked: &ParkedCompletion, lineage: &Arc<crate::kernel::mount_barr
     parked.requester.lineage.as_ref().is_some_and(|own| Arc::ptr_eq(own, lineage))
 }
 
+/// Whether the session `requester` was made in waits for its ask and ends it: not a subscription whose items run in the
+/// program session, a program-wide trait's or a scheduled row's (EXEC-DIST-9).
+fn sessions_own(requester: &Requester) -> bool {
+    !(requester.subscription && requester.program_runs)
+}
+
 fn holds_session(requester: &Requester, session: &str) -> bool {
     requester.session() == Some(session) || requester.asker() == Some(session)
 }
@@ -1923,6 +1942,7 @@ impl KernelCompletionSink {
         // A session that ended owns nothing to step: its completion is dropped, as a message to an ended owner is.
         if requester.session().is_some_and(|session| kernel.session_ended(session)) {
             tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, key, session = ?requester.session(), "completion:session-ended");
+            kernel.release_refused(site, key, &event);
             return;
         }
         tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, key, session = ?requester.session(), asker = ?requester.asker(), "completion requester");
@@ -1969,6 +1989,7 @@ impl KernelCompletionSink {
         let route = match turn.begin_route(site, event.clone(), payload.clone(), failed) {
             Ok(route) => route,
             Err(refused) => {
+                kernel.release_refused(site, key, &event);
                 (self.done)(site, &event, &payload, requester.client_id.as_deref(), Err(refused));
                 return;
             }
@@ -2180,6 +2201,19 @@ mod tests {
         let booked = sink.requesters.lock().get("k").map(|(requester, _, _)| Arc::clone(requester)).expect("the ask is booked");
         assert_eq!(booked.store_call, None);
         assert_eq!(booked.client_id.as_deref(), Some("tab"));
+    }
+
+    #[test]
+    fn a_program_wide_stream_is_not_the_asking_sessions_work() {
+        // `RowsHttp` is boot-only, one program-wide instance; `RowsPage` is the session's own.
+        for (site, owns) in [(rows_site(), false), (page_site(), true)] {
+            let (sink, _kernel) = served_sink();
+            let scope = sink.scope(Arc::new(requester(Some("tab-a"), None)));
+            let listen = IoRequest::Os { op: orbital_core_base::os::OsOp::TcpListen, args: Vec::new(), key: Some("k".to_string()), site: Some(site), principal: None, orbital: None };
+            let _ = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &listen);
+            assert_eq!(sink.session_pending("tab-a", &["k".to_string()]), owns);
+            assert_eq!(!sink.keys_of_session("tab-a").is_empty(), owns);
+        }
     }
 
     #[test]

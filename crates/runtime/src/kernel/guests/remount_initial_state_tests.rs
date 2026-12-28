@@ -33,7 +33,7 @@
             asked: None,
         };
         let refused = match navigation.opened(Mounter::Kernel(guest)) {
-            Ok(Opened::Answer(_) | Opened::Mounting { .. }) => None,
+            Ok(Opened::Answer(_) | Opened::Judging(_) | Opened::Mounting { .. }) => None,
             Err(failure) => Some(failure.error),
         };
         (initial, refused)

@@ -201,7 +201,7 @@ impl TickPass {
                 Some(super::deadlines::DueTick::Failed { trait_name, tick, message }) => guest.note_take_failed(&trait_name, &tick, &message),
                 None => match self.names.as_mut().and_then(VecDeque::pop_front) {
                     Some(name) => self.due.extend(guest.take_due_tick(&name, deadline_now)),
-                    None => return done(self.answer().map_err(guest_failed)),
+                    None => return self.answer(done),
                 },
             }
         };
@@ -225,17 +225,19 @@ impl TickPass {
         });
     }
 
-    fn answer(self) -> Result<Value, AgentPortFailure> {
+    fn answer(self, done: super::guest_hosting::GuestLegDone) {
         let guest = &self.session.kernel;
         let embedded = self.session.route.read().embedded.clone();
         let orbitals = painter_orbitals(guest, &self.outcomes);
         let seed_trait = self.outcomes.first().map(|(t, _)| t.clone()).unwrap_or_default();
-        let mut answer = guest_answer(guest, &orbitals, &embedded, Stepped { outcomes: &self.outcomes, seed_trait: &seed_trait, event: "", ran_as: RanAs::Each(&self.stepped_in) }, AnswerContext::default())?;
-        stamp_owners(&mut answer, &guest.outcome_owners_in(&self.outcomes, Some(&self.stepped_in), &self.starts), &self.stepped_in, self.viewer.is_some());
-        if let Value::Object(fields) = &mut answer {
-            fields.insert("ran".into(), Value::array(self.ran));
-        }
-        Ok(answer)
+        let drafted = draft_answer(guest, &orbitals, &embedded, Stepped { outcomes: &self.outcomes, seed_trait: &seed_trait, event: "", ran_as: RanAs::Each(&self.stepped_in) }, AnswerContext::default()).map(|mut drafted| {
+            stamp_owners(&mut drafted.answer, &guest.outcome_owners_in(&self.outcomes, Some(&self.stepped_in), &self.starts), &self.stepped_in, self.viewer.is_some());
+            if let Value::Object(fields) = &mut drafted.answer {
+                fields.insert("ran".into(), Value::array(self.ran));
+            }
+            drafted
+        });
+        deliver_answer(guest, drafted, done);
     }
 }
 
@@ -270,15 +272,21 @@ impl Drop for PassQueued {
     }
 }
 
-/// One tick pass of a hosted guest, run in the guest's own turn: what it painted, `Null` when it painted nothing.
-fn paint_pass(session: &GuestSession, host: &dyn super::guest_hosting::GuestHost, handle: &str, asked_op: Option<crate::kernel::OpId>, fault: &mut Option<String>) -> Result<Value, String> {
-    let moved = host.tick_pass()?;
+/// What a tick pass painted, `Null` when nothing, and why a live item of it was withheld.
+type PassDone = Box<dyn FnOnce(Result<Value, String>, Option<String>) + Send>;
+
+/// One tick pass of a hosted guest, run in the guest's own turn.
+fn paint_pass(session: &GuestSession, host: &dyn super::guest_hosting::GuestHost, handle: &str, asked_op: Option<crate::kernel::OpId>, done: PassDone) {
+    let moved = match host.tick_pass() {
+        Ok(moved) => moved,
+        Err(error) => return done(Err(error), None),
+    };
     let mut outcomes = std::mem::take(&mut *session.outbox.lock());
     outcomes.extend(moved);
     let dispatches = host.take_host_dispatches();
     let runs = host.take_parked_runs();
     if outcomes.is_empty() && dispatches.is_empty() && runs.is_empty() {
-        return Ok(Value::Null);
+        return done(Ok(Value::Null), None);
     }
     let embedded = session.route.read().embedded.clone();
     let orbitals = painter_orbitals(&session.kernel, &outcomes);
@@ -290,45 +298,62 @@ fn paint_pass(session: &GuestSession, host: &dyn super::guest_hosting::GuestHost
         let _op = asked_op.or_else(|| session.kernel.root_op()).map(|op| turn.enter_op(op));
         turn.rerender_stale()
     };
-    let mut answer = guest_answer(
+    let drafted = draft_answer(
         &session.kernel,
         &orbitals,
         &embedded,
         Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "", ran_as: RanAs::Each(&vec![None; outcomes.len()]) },
         AnswerContext { guest: Some(handle), rerenders: &rerenders, ..Default::default() },
-    )
-    .map_err(|refused| refused.error)?;
-    if let Value::Object(fields) = &mut answer {
-        fields.insert("dispatches".into(), Value::Array(judged_items(session, &host.kernel(), dispatches, fault).into()));
-        if !runs.is_empty() {
-            fields.insert("runs".into(), Value::Array(runs.into()));
-        }
-    }
-    // The opener reacts to an item; a pass that painted and emitted nothing (a paused clock accumulating) is no item.
-    let empty = |field: &str| {
-        answer
-            .get(field)
-            .and_then(Value::as_list)
-            .is_none_or(|items| items.is_empty())
+    );
+    let drafted = match drafted {
+        Ok(drafted) => drafted,
+        Err(refused) => return done(Err(refused.error), None),
     };
-    if empty("rendered") && empty("emitted") && empty("hostAsks") && empty("dispatches") && empty("runs") {
-        return Ok(Value::Null);
-    }
-    Ok(answer)
+    let (guest, minter) = (Arc::clone(&session.kernel), host.kernel());
+    let viewer = session.viewer_client.lock().clone();
+    drafted.judged(&session.kernel, move |answered| {
+        let mut answer = match answered {
+            Ok(answer) => answer,
+            Err(refused) => return done(Err(refused.error), None),
+        };
+        judge_items(&guest, viewer, minter, dispatches, move |items, fault| {
+            if let Value::Object(fields) = &mut answer {
+                fields.insert("dispatches".into(), Value::Array(items.into()));
+                if !runs.is_empty() {
+                    fields.insert("runs".into(), Value::Array(runs.into()));
+                }
+            }
+            // The opener reacts to an item; a pass that painted and emitted nothing (a paused clock accumulating) is no item.
+            let empty = |field: &str| {
+                answer
+                    .get(field)
+                    .and_then(Value::as_list)
+                    .is_none_or(|items| items.is_empty())
+            };
+            let nothing = empty("rendered") && empty("emitted") && empty("hostAsks") && empty("dispatches") && empty("runs");
+            done(Ok(if nothing { Value::Null } else { answer }), fault)
+        });
+    });
 }
 
 /// The guest host's live items as the guest's viewer may read them, in order, judged by the guest kernel, which owns
 /// their rows; `minter` is the host's kernel, which built them. An item that cannot be judged stays behind and `fault`
 /// says why.
-fn judged_items(session: &GuestSession, minter: &crate::kernel::RuntimeKernel, items: Vec<Option<crate::effects::LiveBroadcastItem>>, fault: &mut Option<String>) -> Vec<Value> {
-    let viewer = session.viewer_client.lock().clone();
-    items
-        .into_iter()
+fn judged_items(
+    guest: &RuntimeKernel,
+    viewer: Option<&str>,
+    minter: &RuntimeKernel,
+    items: &[Option<crate::effects::LiveBroadcastItem>],
+    step: Option<&orbital_core_eval::evaluator::context::BindingContext>,
+) -> (Vec<Value>, Option<String>) {
+    let mut fault: Option<String> = None;
+    let judged = items
+        .iter()
         .filter_map(|item| {
             let Some(item) = item else { return Some(crate::effects::LiveBroadcastItem::host_resync()) };
-            let judged = match viewer.as_deref() {
-                Some(client) => session.kernel.live_item_to_minted_by(&item, client, minter),
-                None => session.kernel.anonymous_item(item),
+            let judged = match viewer {
+                Some(client) => guest.live_item_to_minted_by(item, client, minter, step),
+                None => guest.anonymous_item(item.clone(), step),
             };
             match judged {
                 Ok(item) => {
@@ -344,7 +369,29 @@ fn judged_items(session: &GuestSession, minter: &crate::kernel::RuntimeKernel, i
                 }
             }
         })
-        .collect()
+        .collect();
+    (judged, fault)
+}
+
+/// [`judged_items`], told once the store has answered every membership read.
+fn judge_items(
+    guest: &RuntimeKernel,
+    viewer: Option<Arc<str>>,
+    minter: Arc<RuntimeKernel>,
+    items: Vec<Option<crate::effects::LiveBroadcastItem>>,
+    done: impl FnOnce(Vec<Value>, Option<String>) + Send + 'static,
+) {
+    if items.is_empty() || !guest.reads_by_membership() {
+        let (judged, fault) = judged_items(guest, viewer.as_deref(), &minter, &items, None);
+        return done(judged, fault);
+    }
+    guest.program_turn().judge_then(
+        move |guest: &RuntimeKernel, step: &orbital_core_eval::evaluator::context::BindingContext| Ok(judged_items(guest, viewer.as_deref(), &minter, &items, Some(step))),
+        move |judged| match judged {
+            Ok((judged, fault)) => done(judged, fault),
+            Err(error) => done(Vec::new(), Some(format!("program/live: a guest's live items could not be judged: {error}"))),
+        },
+    );
 }
 
 impl crate::kernel::Turn<'_> {
@@ -398,15 +445,26 @@ impl crate::kernel::Turn<'_> {
             let viewer = session.opener_session.clone();
             let asked_op = self.thread_op();
             in_owner(&guest, viewer.as_deref(), move |_| {
-                drop(queued);
+                // A pass whose rows wait for the store stays the queued one, so no later pass overtakes it.
+                let held = session.kernel.reads_by_membership().then_some(queued);
                 let _log_tags = session.log_tags.clone().map(orbital_core_base::logging::log_tags);
-                let mut fault = None;
-                done(paint_pass(&session, host.as_ref(), &handle, asked_op, &mut fault).map_err(|refused| guest_failed(failure(refused))));
-                if let Some(fault) = fault {
-                    session.painted.lock().push_back(Err(fault));
-                    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-                    crate::os_host::stream_pump::wake_streams();
-                }
+                let painted = Arc::clone(&session.painted);
+                let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let parked = Arc::clone(&returned);
+                paint_pass(&session, host.as_ref(), &handle, asked_op, Box::new(move |answered, fault| {
+                    drop(held);
+                    done(answered.map_err(|refused| guest_failed(failure(refused))));
+                    // A poll made while the pass was parked posted none, so a parked pass wakes the streams again.
+                    let wake = parked.load(Ordering::Acquire) || fault.is_some();
+                    if let Some(fault) = fault {
+                        painted.lock().push_back(Err(fault));
+                    }
+                    if wake {
+                        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                        crate::os_host::stream_pump::wake_streams();
+                    }
+                }));
+                returned.store(true, Ordering::Release);
             });
         }
         // A host door ends by running what is runnable, a pass an earlier poll posted to a then held process included.

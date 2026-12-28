@@ -348,12 +348,15 @@ fn deliver_posted(
     turn: crate::kernel::Turn<'_>,
     delivery: InboundDelivery,
     post: InboundPost,
-    sent: Option<(super::process::Sender, super::process::Origin)>,
+    sent: Option<(super::process::Sender, super::process::Origin, super::process::ProcessId)>,
     ran: Option<InboundRan>,
     done: Box<dyn FnOnce(InboundAnswer) + Send>,
 ) {
     let InboundDelivery { route, headers, body, credential, session } = delivery;
     let wait = kernel.await_inbound(&route);
+    if let Some((super::process::Sender::Waits, _, asker)) = &sent {
+        wait.lineage().awaited_by(asker.clone());
+    }
     let visitor = session.is_none().then(|| kernel.enter_scratch_session());
     // A visitor's delivery leaves no trace of the sending step's context, so it inherits no program authority.
     let turn = match &visitor {
@@ -375,7 +378,7 @@ fn deliver_posted(
         end_when_settled(&wait.lineage(), visitor);
     }
     let dispatch = match &sent {
-        Some((sender, origin)) => dispatch.sent_by(*sender, origin),
+        Some((sender, origin, _)) => dispatch.sent_by(*sender, origin),
         None => dispatch,
     };
     let reply = {
@@ -454,6 +457,7 @@ impl crate::kernel::Turn<'_> {
         let asker = crate::resumable::Asker::new(self.asking_session()).in_context(context).serving(tab.as_deref(), self.thread_lineage());
         let sender = if self.step_io().keyed_call() { super::process::Sender::DoesNotWait } else { super::process::Sender::Waits };
         let origin = self.origin();
+        let asking = self.running_process();
         let delivery = InboundDelivery { route, headers: texts, body, credential, session };
         let work = crate::resumable::GuestWorkOnce::asked(Box::new(move |answering, done| {
             let done = super::guests::owed(done);
@@ -467,7 +471,7 @@ impl crate::kernel::Turn<'_> {
             let (publishing, asked_by) = (Arc::clone(&kernel), asker.clone());
             let (trait_name, event) = (delivery.route.trait_name.clone(), delivery.route.event.clone());
             let ran: InboundRan = Box::new(move |outcomes| publish_delivered(&publishing, &asked_by, &trait_name, &event, outcomes));
-            deliver_posted(Arc::clone(&kernel), turn, delivery, post, Some((sender, origin)), Some(ran), Box::new(move |answer| done(Ok(inbound_answer_value(answer)))));
+            deliver_posted(Arc::clone(&kernel), turn, delivery, post, Some((sender, origin, asking)), Some(ran), Box::new(move |answer| done(Ok(inbound_answer_value(answer)))));
         }));
         self.step_io()
             .guest_work("program/dispatch", work, call)
@@ -559,18 +563,26 @@ impl InboundWait {
 #[cfg(feature = "std")]
 fn settle_check(lineage: Arc<super::mount_barrier::MountLineage>, slot: Arc<super::call::CallSlot<InboundAnswer>>, ticks_wanted: Arc<dyn Fn() -> bool + Send + Sync>) {
     use super::call::Down;
-    let idle = |lineage: &super::mount_barrier::MountLineage| lineage.open_tickets() == 0 && !ticks_wanted();
+    let lost = |lineage: &super::mount_barrier::MountLineage| {
+        if lineage.open_tickets() == 0 && !ticks_wanted() {
+            Some(Down::NoReply)
+        } else if lineage.waits_on_its_asker() {
+            Some(Down::Refused("the process that delivered it waits for this answer, and all the work that could bring it waits for that process (EXEC-CONC-14)".to_string()))
+        } else {
+            None
+        }
+    };
     if slot.ready() {
         return;
     }
-    if idle(&lineage) {
-        slot.fill(Err(Down::NoReply));
+    if let Some(down) = lost(&lineage) {
+        slot.fill(Err(down));
         return;
     }
     let (next_lineage, next_slot, next_ticks) = (Arc::clone(&lineage), Arc::clone(&slot), Arc::clone(&ticks_wanted));
     lineage.when_changed(Box::new(move || settle_check(next_lineage, next_slot, next_ticks)));
-    if idle(&lineage) {
-        slot.fill(Err(Down::NoReply));
+    if let Some(down) = lost(&lineage) {
+        slot.fill(Err(down));
     }
 }
 

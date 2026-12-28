@@ -238,6 +238,10 @@ pub struct ViewerDispatch {
     pub(crate) scope: Option<Arc<dyn super::process_drive::AskScope>>,
     /// The viewer's locale the request carried: the message's turn enters it where it enters the viewer thread.
     pub(crate) locale: Option<String>,
+    /// A program's own keyed send: the asking call's ticket stays open until this dispatch has run.
+    pub(crate) completes_ask: bool,
+    /// Set while its asker's mailbox holds it back; declared before the ticket, so it is uncounted first.
+    pub(crate) held_back: Option<super::mount_barrier::HeldBack>,
     /// Held from the send until the run ends, so the lineage counts a queued dispatch as work still to come.
     pub(crate) _ticket: Option<super::mount_barrier::LineageTicket>,
 }
@@ -246,7 +250,7 @@ impl ViewerDispatch {
     /// `start`, for the tab `client_id` in the route mount `lineage` (EXEC-SEED-7).
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, start: DispatchStart) -> Self {
         let _ticket = lineage.as_ref().map(|l| l.ticket());
-        ViewerDispatch { client_id, lineage, start, target: None, for_ask: None, origin: super::process::Origin::root(), sender: super::process::Sender::Waits, asked_by_host: None, scope: None, locale: None, _ticket }
+        ViewerDispatch { client_id, lineage, start, target: None, for_ask: None, origin: super::process::Origin::root(), sender: super::process::Sender::Waits, asked_by_host: None, scope: None, locale: None, completes_ask: false, held_back: None, _ticket }
     }
 
     /// This dispatch sent by `sender`, a step that is part of `works`.

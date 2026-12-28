@@ -740,6 +740,12 @@ pub fn host_call_key(session: Option<&str>, trait_name: &str, row: &str, key: &s
     scoped
 }
 
+/// [`host_call_key`] of a site named by its table row, whose singleton frame a key spells as the empty row.
+pub fn site_call_key(session: Option<&str>, trait_name: &str, row: &str, key: &str) -> String {
+    let row = if row == crate::process_result::RUNTIME_SINGLETON { "" } else { row };
+    host_call_key(session, trait_name, row, key)
+}
+
 /// The owner a step runs for, as a [`host_call_key`] scopes it: the session it entered (none for the program session),
 /// the trait it steps and that trait's row (empty for the singleton frame).
 #[cfg(feature = "wire-drivers")]

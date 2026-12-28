@@ -479,7 +479,8 @@ impl OwnerPool {
     /// Run `next`, just taken from `to`'s mailbox.
     fn run_taken(self: &Arc<Self>, id: &ProcessId, to: Option<usize>, runner: Option<Arc<dyn OwnerRunner>>, next: Queued) {
         // The message's hold on the session it works for lasts until its run has ended.
-        let Queued { message: next, owed: held, put_ns } = next;
+        let Queued { message: mut next, owed: held, put_ns } = next;
+        next.release_held_back();
         let (Some(kernel), Some(runner)) = (self.kernel(), runner) else { return };
         super::scheduler::note_message();
         // Taken once: a schedule followed while this message runs records neither its start nor its end.

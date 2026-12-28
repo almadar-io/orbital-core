@@ -1156,16 +1156,15 @@ impl crate::kernel::Turn<'_> {
         if ended.is_empty() {
             return;
         }
-        let keys: Vec<String> = ended
-            .iter()
-            .map(|(trait_name, row, key)| {
-                let row = if row == RUNTIME_SINGLETON { "" } else { row.as_str() };
-                crate::resumable::host_call_key(session.viewer_id(), trait_name, row, key)
-            })
-            .collect();
+        for (_, _, key) in &ended {
+            kernel.session_lives.ask_ended(key);
+        }
+        // A host is told of keyed calls only: it has no name for a keyless one.
+        let keyed: Vec<(String, String)> = ended.into_iter().filter(|(_, _, key)| !crate::resumable::program_call_key(key).is_empty()).map(|(trait_name, _, key)| (trait_name, key)).collect();
+        let keys: Vec<String> = keyed.iter().map(|(_, key)| key.clone()).collect();
         kernel.session_lives.ask_calls.close_keys(&keys);
-        for (key, (trait_name, _, call)) in keys.iter().zip(&ended) {
-            tracing::debug!(target: "almadar:trace:delivery", %trait_name, key = %call, reason = super::hop::HopReason::InstanceEnded.as_str(), "call ended with its instance");
+        for (trait_name, key) in &keyed {
+            tracing::debug!(target: "almadar:trace:delivery", %trait_name, key = %crate::resumable::program_call_key(key), reason = super::hop::HopReason::InstanceEnded.as_str(), "call ended with its instance");
             kernel.cancel_keyed_call(key);
         }
         kernel.tell_calls_closed();

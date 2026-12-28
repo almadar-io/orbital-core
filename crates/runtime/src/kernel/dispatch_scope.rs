@@ -1503,7 +1503,9 @@ impl ProcessRecords {
         self.write_key(process, |record| {
             let list = record.deferred_asks.entry((trait_name, row)).or_default();
             let ask = ask();
-            match list.iter_mut().find(|held| held.key == key && held.routes == routes) {
+            // Two keyless calls share a key and are still two calls.
+            let keyed = !super::resumable::program_call_key(key).is_empty();
+            match list.iter_mut().find(|held| keyed && held.key == key && held.routes == routes) {
                 Some(held) => {
                     held.program &= ask.program;
                     held.posted_to = held.posted_to.take().or(ask.posted_to);
@@ -1511,6 +1513,17 @@ impl ProcessRecords {
                 None => list.push(ask),
             }
         });
+    }
+
+    /// Whether `session` is owed a recorded ask (EXEC-DIST-9): a call made in or for it, whichever process its answer
+    /// steps, or a stream its own process holds. A `program/live` watch is no work.
+    pub(super) fn holds_ask_of(&self, session: &str) -> bool {
+        self.records.read().iter().any(|(process, slot)| {
+            let own = process.viewer_id() == Some(session);
+            slot.state.read().deferred_asks.values().flatten().any(|ask| {
+                (own || !ask.stream) && ask.call.operator != "program/live" && super::resumable::call_key_session(&ask.key) == Some(Some(session))
+            })
+        })
     }
 
     /// The deferred asks of every process, as `(trait, ask)`.
@@ -1530,7 +1543,13 @@ impl ProcessRecords {
             let slot = (trait_name.to_string(), row.to_string());
             let list = asks.get_mut(&slot)?;
             let before = list.len();
-            list.retain(|ask| ask.key != key);
+            if super::resumable::program_call_key(key).is_empty() {
+                if let Some(at) = list.iter().position(|ask| ask.key == key) {
+                    list.remove(at);
+                }
+            } else {
+                list.retain(|ask| ask.key != key);
+            }
             let removed = list.len() < before;
             let emptied = list.is_empty() && before > 0;
             if list.is_empty() {
@@ -1545,7 +1564,7 @@ impl ProcessRecords {
     /// left the row with none, `None` when it held none.
     /// Whether the slot's last ask ended, and, when `named`, the service of a deferred call this completion ended with
     /// whether `event` is that call's failure route.
-    pub(super) fn settle_deferred(&self, process: ProcessRef<'_>, trait_name: &str, row: &str, event: &str, answer: Option<&str>, named: bool) -> Option<(bool, Option<(String, bool)>)> {
+    pub(super) fn settle_deferred(&self, process: ProcessRef<'_>, trait_name: &str, row: &str, event: &str, (call, programs): (&str, Option<&str>), named: bool) -> Option<(bool, Option<(String, bool)>)> {
         if !self.read_at(process, |record| !record.deferred_asks.is_empty()).unwrap_or(false) {
             return None;
         }
@@ -1553,7 +1572,10 @@ impl ProcessRecords {
             let asks = &mut record.deferred_asks;
             let slot = (trait_name.to_string(), row.to_string());
             let list = asks.get_mut(&slot)?;
-            let ends = |ask: &super::keyed_rows::DeferredAsk| ask.routes.iter().any(|r| r == event) && answer == Some(ask.key.as_str());
+            let ends = |ask: &super::keyed_rows::DeferredAsk| ask.routes.iter().any(|r| r == event) && (ask.key == call || (ask.program && programs == Some(ask.key.as_str())));
+            if !list.iter().any(ends) {
+                return None;
+            }
             let service = if named {
                 list.iter().find(|ask| ends(ask) && ask.call.operator == "call-service").and_then(|ask| {
                     let service = ask.call.args.first().and_then(Value::as_str)?.to_string();
@@ -2046,6 +2068,7 @@ mod session_end_tests {
             key: "k1".to_string(),
             routes: vec!["DONE".to_string()],
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
+            stream: false,
             seq: kernel.deferred_asks_mark(),
         };
         kernel.records.write(session, |record| record.deferred_asks.entry(row()).or_default().push(ask));
@@ -3063,9 +3086,26 @@ mod fact_index_tests {
             failure: None,
             key: key.to_string(),
             routes: vec!["DONE".to_string()],
+            stream: false,
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
             seq: 0,
         }
+    }
+
+    #[test]
+    fn only_work_owed_to_a_session_holds_it() {
+        let owed = |holder: &str, stream: bool, operator: &str| {
+            let records = ProcessRecords::default();
+            let mut recorded = ask(&crate::resumable::host_call_key(Some("ana"), "T", "r1", "k1"));
+            recorded.stream = stream;
+            recorded.call.operator = operator.to_string();
+            records.push_deferred_ask(&SessionKey::viewer(holder).expect("an ordinary viewer id"), ("T".to_string(), "r1".to_string()), recorded);
+            records.holds_ask_of("ana")
+        };
+        assert!(owed("bo", false, "os/http"), "a call made for ana is owed to her, whichever process holds it");
+        assert!(owed("ana", true, "os/tcp-listen"), "her own process's stream steps her process");
+        assert!(!owed("bo", true, "os/tcp-listen"), "another process's stream is not owed to her");
+        assert!(!owed("ana", false, "program/live"), "control: a watch");
     }
 
     fn fact_views_kernel() -> Arc<RuntimeKernel> {

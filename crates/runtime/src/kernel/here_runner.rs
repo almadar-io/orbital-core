@@ -636,7 +636,7 @@ impl super::Turn<'_> {
         let done = super::guests::owed(Box::new(move |answered: Result<Value, crate::effects::executor::SubstrateFailure>| {
             if parks.leases.claim(&key, lease) {
                 let outcome = answered.map_err(|failure| crate::agent_ports::failure_payload(&failure));
-                let completion = OwnerCompletion { site, key, kind: super::owners::CompletionKind::Settle(outcome), receipt: ticket.map(super::owners::Receipt::new), context, receiver: receiver.clone() };
+                let completion = OwnerCompletion { site, key, kind: super::owners::CompletionKind::Settle(outcome), receipt: ticket.map(|ticket| super::owners::Receipt::new(ticket).holding(1)), context, receiver: receiver.clone() };
                 pool.mail(receiver, super::owners::OwnerMessage::Completion(completion));
             }
             drop(landing);
@@ -664,6 +664,7 @@ impl RuntimeKernel {
         let context = self.program_wide_context(&site, &context).unwrap_or(context);
         if context.session().is_some_and(|session| self.session_ended(session)) {
             tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, key, "completion:session-ended");
+            self.release_ask(&key);
             return;
         }
         let turn = message.carrying(self.turn(Arc::clone(&context)));
@@ -682,6 +683,7 @@ impl RuntimeKernel {
         let route = match turn.begin_route(&site, event.clone(), payload.clone(), failed) {
             Ok(route) => route,
             Err(refused) => {
+                self.release_refused(&site, &key, &event);
                 runner.report(&site, &event, &payload, None, Err(refused));
                 return;
             }

@@ -129,6 +129,7 @@ impl Owed {
         match self {
             Owed::Request { run, .. } => CallScope {
                 asker: AskerWire { client_id: run.request.client_id.clone(), locale: run.request.locale.clone() },
+                scratch: run.request.client_id.is_none().then(|| run.runs_in().map(str::to_string)).flatten(),
                 session: run.session().map(str::to_string),
                 op: run.op(),
             },
@@ -142,6 +143,8 @@ impl Owed {
 #[derive(Clone)]
 struct CallScope {
     asker: AskerWire,
+    /// The throwaway session of a request that named none: the kernel's own, never told to the host.
+    scratch: Option<String>,
     session: Option<String>,
     op: Option<OpId>,
 }
@@ -321,6 +324,8 @@ struct Tickets {
 /// What the kernel holds of a keyless call for its completion: the site as it asked, requester included.
 struct AskedCall {
     site: CallSiteWire,
+    /// [`CallScope::scratch`] of the asking dispatch.
+    scratch: Option<String>,
     program: bool,
     /// The asking step served an outside request.
     outside: bool,
@@ -335,15 +340,19 @@ struct MintedRequest {
 }
 
 /// What the kernel recorded of a request it made itself: its authority, and the operation of the step it answers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Booked {
     minted: Option<Minted>,
     op: Option<OpId>,
+    /// The host key of the keyed call this completion ends: refused before its step, its record goes.
+    answers: Option<Arc<str>>,
+    /// The site of the keyless call this completion answers: no payload key ends its record.
+    keyless: Option<Arc<CallSiteWire>>,
 }
 
 impl From<Option<Minted>> for Booked {
     fn from(minted: Option<Minted>) -> Self {
-        Booked { minted, op: None }
+        Booked { minted, op: None, answers: None, keyless: None }
     }
 }
 
@@ -607,6 +616,13 @@ impl Core {
         self.start_kept(message, orbital, (request, caller), ticket, booked, None)
     }
 
+    /// End the record of the keyless call at `site`.
+    fn end_answered(&self, site: &CallSiteWire, program: bool) {
+        let session = site.asker.as_ref().and_then(|asker| asker.client_id.clone());
+        let site = CallSite::from(site.clone());
+        self.kernel.release_keyless(session.as_deref(), &site.trait_name, &site.entity_id, program);
+    }
+
     /// [`Self::start_now`] of a numbered request: its client's `next` one opens once its run has ended or its dispatch is in
     /// the session's mailbox ([`RequestRun::keep_next`]).
     fn start_kept(&self, message: Option<&crate::kernel::Turn<'_>>, orbital: &str, (request, caller): (EventRequest, RequestCaller), ticket: Option<u64>, booked: Booked, next: Option<NextRequest>) -> Landed {
@@ -626,11 +642,24 @@ impl Core {
             let _program = minted.filter(|minted| minted.steps_as_program()).map(|_| turn.enter_program_step(true));
             turn.open_request(orbital, &request, caller)
         };
+        // Refused or answered at the door: no step comes for the call this completion ends.
+        if !matches!(opened, Ok(Opened::Run(_))) {
+            if let Some(key) = &booked.answers {
+                self.kernel.release_ask(key);
+            }
+            if let Some(site) = booked.keyless.as_deref() {
+                self.end_answered(site, minted.is_some_and(|minted| minted.steps_as_program()));
+            }
+        }
         let mut run = match opened.map_err(Core::refused)? {
             Opened::Answered(answer) => return Ok((self.done(*answer, request.client_id.as_deref(), caller)?, Stream::new())),
             Opened::Run(run) => run,
         };
         let _next = next.and_then(|next| run.keep_next(next, false));
+        // The run holds its session from here to its end, so the ask's record can go.
+        if let Some(site) = booked.keyless.as_deref() {
+            self.end_answered(site, minted.is_some_and(|minted| minted.steps_as_program()));
+        }
         if minted == Some(Minted::OutsideCompletion) {
             run.posted_to = run.request.target_trait.clone().map(|trait_name| Arc::<[String]>::from([trait_name]));
         }
@@ -817,7 +846,7 @@ impl Core {
         self.kernel.on_unposted_ask(Arc::new(move |asked, run| {
             let Some(core) = core.upgrade() else { return };
             let ticket = core.next_id();
-            let scope = CallScope { asker: AskerWire { client_id: run.session.clone(), locale: run.locale }, session: run.session, op: run.op };
+            let scope = CallScope { asker: AskerWire { client_id: run.session.clone(), locale: run.locale }, scratch: None, session: run.session, op: run.op };
             core.answer_ready(ticket, core.park_owed(asked, asked, Owed::Unposted(scope)));
             core.tell_ready();
         }));
@@ -1175,7 +1204,10 @@ pub(crate) fn held_completion(
     let (wire, key) = (ask.site.clone()?, ask.key.as_deref()?);
     let entity_id = wire.entity_id.clone();
     let site = CallSite::from(wire);
-    let (event, payload, _) = kernel.completion_route(&site, key, outcome)?;
+    let Some((event, payload, _)) = kernel.completion_route(&site, key, outcome) else {
+        kernel.release_ask(key);
+        return None;
+    };
     Some(HeldGpuCompletion {
         orbital: site.orbital.clone().or_else(|| ask.orbital.clone()),
         trait_name: site.trait_name,
@@ -1190,8 +1222,9 @@ struct HeldGpu {
     on: bool,
     asks: HashMap<u64, HeldGpuAsk>,
     answers: HashMap<u64, Result<Value, OsError>>,
-    /// A completion payload held for its request, with the operation of the step that asked.
-    payloads: HashMap<u64, (Value, Option<OpId>)>,
+    /// A completion payload held for its request, with the operation of the step that asked and the host key of the
+    /// call it ends.
+    payloads: HashMap<u64, (Value, Option<OpId>, Option<Arc<str>>)>,
 }
 
 #[cfg(feature = "std")]
@@ -1455,7 +1488,9 @@ impl EmbeddedServer {
             .released_completions()
             .into_iter()
             .map(|(_, orbital, mut request, booked)| {
-                self.mint(&orbital, &mut request, booked.minted, booked.op);
+                let scratch = booked.answers.as_deref().and_then(|key| self.scratch_of(key));
+                self.mint_booked(&orbital, &mut request, booked);
+                self.keep_in(&request, scratch);
                 CompletionRequestWire { orbital, request }
             })
             .collect();
@@ -1577,7 +1612,7 @@ impl EmbeddedServer {
                 let target = released.request.target_trait.as_deref();
                 let program = released.program || target.is_some_and(|trait_name| self.kernel.completion_is_programs(trait_name, &released.key));
                 let outside = released.outside || target.is_some_and(|trait_name| self.kernel.completion_is_outside(trait_name, &released.key));
-                let booked = Booked { minted: Minted::completion(outside, program), op: released.op };
+                let booked = Booked { minted: Minted::completion(outside, program), op: released.op, answers: Some(Arc::from(released.key.as_str())), keyless: None };
                 (released.key, released.orbital, released.request, booked)
             })
             .collect()
@@ -1591,9 +1626,28 @@ impl EmbeddedServer {
 
     /// Name a request the kernel made by a ticket: posted back, the copy kept here runs, once.
     fn mint(&self, orbital: &str, request: &mut EventRequest, minted: Option<Minted>, op: Option<OpId>) {
+        self.mint_booked(orbital, request, Booked { minted, op, answers: None, keyless: None });
+    }
+
+    /// The scratch session the step that made the keyed ask `key` ran in.
+    fn scratch_of(&self, key: &str) -> Option<String> {
+        let session = crate::resumable::call_key_session(key).flatten()?;
+        self.kernel.is_scratch_session(session).then(|| session.to_string())
+    }
+
+    /// The kept copy of the completion `minted` names runs in `scratch`, the session that made its ask (EXEC-DIST-9);
+    /// the host's copy names none.
+    fn keep_in(&self, minted: &EventRequest, scratch: Option<String>) {
+        let (Some(ticket), Some(scratch)) = (minted.held_payload, scratch) else { return };
+        if let Some(made) = self.tickets.lock().minted.get_mut(&ticket) {
+            made.request.client_id.get_or_insert(scratch);
+        }
+    }
+
+    fn mint_booked(&self, orbital: &str, request: &mut EventRequest, booked: Booked) {
         let mut tickets = self.tickets.lock();
         let ticket = tickets.next_id();
-        tickets.minted.insert(ticket, MintedRequest { orbital: orbital.to_string(), request: request.clone(), booked: Booked { minted, op } });
+        tickets.minted.insert(ticket, MintedRequest { orbital: orbital.to_string(), request: request.clone(), booked });
         request.held_payload = Some(ticket);
     }
 
@@ -1903,9 +1957,10 @@ impl EmbeddedServer {
                 }
                 None => {
                     let held = self.held.lock().payloads.remove(&ticket);
-                    let (payload, op) = held.ok_or_else(|| ServerRefusal::of(Refusal::INVALID_REQUEST, format!("no completion payload is held as {ticket}")))?;
+                    let (payload, op, answers) = held.ok_or_else(|| ServerRefusal::of(Refusal::INVALID_REQUEST, format!("no completion payload is held as {ticket}")))?;
                     request.payload = Some(payload);
                     booked.op = op;
+                    booked.answers = answers;
                 }
             }
         }
@@ -1939,7 +1994,7 @@ impl EmbeddedServer {
                 turn.admit_or_refuse(process.as_deref(), RuntimeKernel::request_mounts(&request), caller.wire).map_err(Core::refused)?
             };
             ticket.set(self.next_id());
-            Ok(self.waiting_work(ticket.get(), orbital.to_string(), request, caller, admitted, booked))
+            Ok(self.waiting_work(ticket.get(), orbital.to_string(), request, caller, admitted, booked.clone()))
         });
         // Published after the settle: a callback told during it may drive, and this call's stream is the one left to read.
         match (posted, pending) {
@@ -2066,17 +2121,35 @@ impl EmbeddedServer {
             }
             _ => completion.asked().and_then(|(_, key)| self.asked_op(key)),
         };
+        let mut keyless = None;
+        let mut scratch = completion.asked().and_then(|(_, key)| self.scratch_of(key));
         // A keyless call is the kernel's record, never what the host echoes beside the reference.
         if let CompletionWire::Call { site, key: None, .. } = &mut completion {
             if let Some(ask_ref) = site.ask_ref {
                 let kept = self.tickets.lock().asked.remove(&ask_ref).ok_or_else(|| format!("no keyless call is asked as askRef {ask_ref}"))?;
                 *site = kept.site;
+                // The record's key names the session the call was made in.
+                let mut recorded = site.clone();
+                if let Some(asker) = recorded.asker.as_mut() {
+                    asker.client_id = asker.client_id.take().or_else(|| kept.scratch.clone());
+                }
+                keyless = Some(Arc::new(recorded));
+                scratch = kept.scratch;
                 program = kept.program;
                 outside = kept.outside;
                 asker_op = kept.op;
             }
         }
+        // The call this completion ends; a stream's item ends none.
+        let ends = match &completion {
+            CompletionWire::Message { .. } => None,
+            CompletionWire::Os { site, key, .. } | CompletionWire::Substrate { site, key, .. } => Some((site.clone(), Some(key.clone()))),
+            CompletionWire::Call { site, key, .. } => Some((site.clone(), key.clone())),
+        };
+        let answers: Option<Arc<str>> = ends.as_ref().and_then(|(_, key)| key.as_deref()).map(Arc::from);
         let waited = match &completion {
+
+
             CompletionWire::Substrate { site, key, op, args, outcome } => {
                 self.kernel.reply_gate(key).map(|gate| self.waited_completion(&gate, site, (key, asker_op), op, args, outcome.clone().into()))
             }
@@ -2084,10 +2157,21 @@ impl EmbeddedServer {
         };
         let made = match waited {
             Some(made) => made,
-            None => completion.fired()?.and_then(|(site, (event, payload))| self.fired_request(site, event, payload)),
+            None => {
+                let made = completion.fired()?.and_then(|(site, (event, payload))| self.fired_request(site, event, payload));
+                // No route: no step comes, so the call ends here.
+                if let (None, Some((site, key))) = (&made, &ends) {
+                    match key {
+                        Some(key) => self.kernel.release_ask(key),
+                        None => self.end_answered(keyless.as_deref().unwrap_or(site), program),
+                    }
+                }
+                made
+            }
         };
         Ok(made.map(|(orbital, mut request)| {
-            self.mint(&orbital, &mut request, Minted::completion(outside, program), asker_op);
+            self.mint_booked(&orbital, &mut request, Booked { minted: Minted::completion(outside, program), op: asker_op, answers, keyless });
+            self.keep_in(&request, scratch);
             (orbital, request)
         }))
     }
@@ -2394,7 +2478,7 @@ impl EmbeddedServer {
         let item: crate::effects::LiveBroadcastItem = orbital_core_base::json_value::parse_deep_json(item_json, "item_json")?;
         let received = match client_id {
             Some(client) => self.kernel.live_item_to(&item, client),
-            None => self.kernel.anonymous_item(item),
+            None => self.kernel.anonymous_item(item, None),
         }
         .map_err(|e| e.to_string())?;
         received.map(|item| serde_json::to_string(&self.kernel.live_stream_value(&item)).map_err(|e| e.to_string())).transpose()
@@ -2515,7 +2599,7 @@ impl EmbeddedServer {
                     let outside = crate::kernel::addresses(posted_to.as_ref(), &site.trait_name);
                     let mut tickets = self.tickets.lock();
                     let ask_ref = tickets.next_id();
-                    tickets.asked.insert(ask_ref, AskedCall { site: site.clone(), program, outside, op: scope.op });
+                    tickets.asked.insert(ask_ref, AskedCall { site: site.clone(), scratch: scope.scratch.clone(), program, outside, op: scope.op });
                     site.ask_ref = Some(ask_ref);
                     asked.push((pending.id, ask_ref));
                 }
@@ -2558,7 +2642,7 @@ impl EmbeddedServer {
         held_completion(&self.kernel, ask, outcome, |payload| {
             // One namespace with the minted requests: both are named by `heldPayload`.
             let held_payload = self.tickets.lock().next_id();
-            self.held.lock().payloads.insert(held_payload, (payload, op));
+            self.held.lock().payloads.insert(held_payload, (payload, op, ask.key.as_deref().map(Arc::from)));
             held_payload
         })
     }
@@ -2571,10 +2655,11 @@ impl EmbeddedServer {
         let program = ask.key.as_deref().is_some_and(|key| self.kernel.completion_is_programs(&site.trait_name, key));
         let payload = self.held.lock().payloads.remove(&done.held_payload);
         let (orbital, mut request) = self.fired_request(site, done.event, Value::Null)?;
-        let (payload, op) = payload?;
+        let (payload, op, _) = payload?;
         request.payload = Some(payload);
         let outside = ask.key.as_deref().zip(request.target_trait.as_deref()).is_some_and(|(key, trait_name)| self.kernel.completion_is_outside(trait_name, key));
-        self.mint(&orbital, &mut request, Minted::completion(outside, program), op);
+        self.mint_booked(&orbital, &mut request, Booked { minted: Minted::completion(outside, program), op, answers: ask.key.as_deref().map(Arc::from), keyless: None });
+        self.keep_in(&request, ask.key.as_deref().and_then(|key| self.scratch_of(key)));
         request.payload = None;
         Some(CompletionRequestWire { orbital, request })
     }
@@ -3632,7 +3717,7 @@ mod program_context_tests {
     }
 
     fn call_scope() -> CallScope {
-        CallScope { asker: AskerWire::default(), session: None, op: None }
+        CallScope { asker: AskerWire::default(), scratch: None, session: None, op: None }
     }
 
     /// Ana's `tab-a` runs a streaming `call-service` on a `read_server` entity; one live message of it, sent as the host
@@ -4098,6 +4183,149 @@ mod program_context_tests {
     }
 
     #[test]
+    fn a_client_less_calls_completion_runs_in_its_own_session() {
+        bounded(|| {
+            for extra in [json!({ "key": "k1" }), json!({})] {
+                let server = calling_server("runtime", routed_call(extra), json!([]));
+                let request = EventRequest { event: "GO".to_string(), target_trait: Some("AppTrait".to_string()), ..Default::default() };
+                let progress = server.start("Main", request).expect("an await");
+                let ServerProgressWire::Await { flight, mut requests } = server.started_wire(&progress) else { panic!("an await") };
+                let site = requests[0].request.site_mut().expect("a call has a site").clone();
+                let key = match &requests[0].request { super::super::wire::IoRequestWire::CallService { key, .. } => key.clone(), _ => panic!("a call") };
+                server.resume(flight, vec![IoReply { id: RequestId::from_raw(requests[0].id), answer: IoAnswer::ServiceDeferred }]).unwrap();
+                server.kernel.settle_host_work();
+                let completion = CompletionWire::Call { site, key, outcome: CallOutcomeWire::Answered { ok: Value::Null } };
+                let (orbital, request) = server.completion_request(completion).unwrap().expect("the site routes success");
+                assert_eq!(request.client_id, None, "the host is told no session");
+                let session = server.tickets.lock().minted.values().find_map(|made| made.request.client_id.clone()).expect("the kept copy runs in the scratch session");
+                assert!(!server.kernel.scratch_retired(&session), "owed a completion");
+                assert!(matches!(server.start(&orbital, request), Ok(ServerProgress::Done(_))));
+                server.kernel.settle_host_work();
+                assert!(server.kernel.scratch_retired(&session), "freed once the call settled");
+            }
+        });
+    }
+
+    #[test]
+    fn a_program_wide_asks_record_is_its_callers_alone() {
+        bounded(|| {
+            for (stopper, left) in [("bo", 1), ("ana", 0)] {
+                let schema = from_json_value(&json!({
+                    "name": "App", "typeContractVersion": 1, "orbitals": [{
+                        "name": "Main",
+                        "entity": { "name": "Doc", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                        "traits": [{ "name": "AppTrait", "linkedEntity": "Doc", "stateMachine": {
+                            "states": [{ "name": "idle", "isInitial": true }],
+                            "transitions": [
+                                { "from": "idle", "to": "idle", "event": "GO", "effects": [routed_call(json!({ "key": "job" }))] },
+                                { "from": "idle", "to": "idle", "event": "STOP", "effects": [["cancel-call", "job"]] },
+                                { "from": "idle", "to": "idle", "event": "OK" },
+                                { "from": "idle", "to": "idle", "event": "BAD" }
+                            ] } }],
+                        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "AppTrait" }] }]
+                    }]
+                }))
+                .unwrap();
+                let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
+                mounted(&server, "ana");
+                mounted(&server, "bo");
+                let request = |event: &str, client: &str| EventRequest { event: event.to_string(), target_trait: Some("AppTrait".to_string()), client_id: Some(client.to_string()), ..Default::default() };
+                let (flight, asks) = awaiting(server.start("Main", request("GO", "ana")));
+                server.resume(flight, vec![IoReply { id: asks[0].id, answer: IoAnswer::ServiceDeferred }]).unwrap();
+                let (flight, asks) = awaiting(server.start("Main", request("STOP", stopper)));
+                server.resume(flight, vec![IoReply { id: asks[0].id, answer: IoAnswer::Cancelled(Ok(())) }]).unwrap();
+                assert_eq!(server.kernel.pending_asks().len(), left, "STOP by {stopper}");
+            }
+        });
+    }
+
+    #[test]
+    fn an_outcome_with_no_route_ends_its_record() {
+        bounded(|| {
+            for gpu in [false, true] {
+                let server = calling_server("runtime", json!(["call-service", "svc", "work", {}, { "key": "k1", "emit": { "failure": "BAD" } }]), json!([]));
+                mounted(&server, "ana");
+                let request = EventRequest { event: "GO".to_string(), target_trait: Some("AppTrait".to_string()), client_id: Some("ana".to_string()), ..Default::default() };
+                let progress = server.start("Main", request).expect("an await");
+                let ServerProgressWire::Await { flight, mut requests } = server.started_wire(&progress) else { panic!("an await") };
+                let site = requests[0].request.site_mut().expect("a call has a site").clone();
+                let key = match &requests[0].request { super::super::wire::IoRequestWire::CallService { key: Some(key), .. } => key.clone(), _ => panic!("a keyed call") };
+                server.resume(flight, vec![IoReply { id: RequestId::from_raw(requests[0].id), answer: IoAnswer::ServiceDeferred }]).unwrap();
+                assert_eq!(server.kernel.pending_asks().len(), 1);
+                if gpu {
+                    let ask = HeldGpuAsk { ticket: 1, op: OsOp::Recv, args: Vec::new(), key: Some(key), site: Some(site), orbital: None };
+                    assert!(server.gpu_completion(&ask, Ok(Value::Null)).is_none());
+                } else {
+                    let completion = CompletionWire::Call { site, key: Some(key), outcome: CallOutcomeWire::Answered { ok: Value::Null } };
+                    assert!(server.completion_request(completion).unwrap().is_none());
+                }
+                server.kernel.settle_host_work();
+                assert!(server.kernel.pending_asks().is_empty(), "gpu: {gpu}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_held_gpu_completion_refused_at_the_door_ends_its_record() {
+        bounded(|| {
+            let server = calling_server("runtime", routed_call(json!({ "key": "k1" })), json!([]));
+            mounted(&server, "ana");
+            let request = EventRequest { event: "GO".to_string(), target_trait: Some("AppTrait".to_string()), client_id: Some("ana".to_string()), ..Default::default() };
+            let progress = server.start("Main", request).expect("an await");
+            let ServerProgressWire::Await { flight, mut requests } = server.started_wire(&progress) else { panic!("an await") };
+            let site = requests[0].request.site_mut().expect("a call has a site").clone();
+            let key = match &requests[0].request { super::super::wire::IoRequestWire::CallService { key: Some(key), .. } => key.clone(), _ => panic!("a keyed call") };
+            server.resume(flight, vec![IoReply { id: RequestId::from_raw(requests[0].id), answer: IoAnswer::ServiceDeferred }]).unwrap();
+            let ask = HeldGpuAsk { ticket: 1, op: OsOp::Recv, args: Vec::new(), key: Some(key), site: Some(site), orbital: None };
+            let done = server.gpu_completion(&ask, Ok(Value::Null)).expect("the site routes success");
+            server.kernel.settle_host_work();
+            assert_eq!(server.kernel.pending_asks().len(), 1, "control: held for its request");
+            // An `$UNMOUNT` naming no trait is answered at the door, so no step comes for this completion.
+            let refused = EventRequest { event: "$UNMOUNT".to_string(), client_id: Some("ana".to_string()), held_payload: Some(done.held_payload), ..Default::default() };
+            server.start("Main", refused).expect("answered at the door");
+            server.kernel.settle_host_work();
+            assert!(server.kernel.pending_asks().is_empty());
+        });
+    }
+
+    #[test]
+    fn control_a_flight_abandoned_after_a_deferred_call_keeps_it_owed_until_its_completion() {
+        bounded(|| {
+            let schema = from_json_value(&json!({
+                "name": "App", "typeContractVersion": 1, "orbitals": [{
+                    "name": "Main",
+                    "entity": { "name": "Doc", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                    "traits": [{ "name": "AppTrait", "linkedEntity": "Doc", "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "GO", "effects": [routed_call(json!({ "key": "k1" })), ["call-service", "svc", "again", {}]] },
+                            { "from": "idle", "to": "done", "event": "OK" },
+                            { "from": "idle", "to": "idle", "event": "BAD" }
+                        ] } }]
+                }]
+            }))
+            .unwrap();
+            let server = EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap();
+            mounted(&server, "ana");
+            let request = EventRequest { event: "GO".to_string(), target_trait: Some("AppTrait".to_string()), client_id: Some("ana".to_string()), ..Default::default() };
+            let progress = server.start("Main", request).expect("an await");
+            let ServerProgressWire::Await { flight, mut requests } = server.started_wire(&progress) else { panic!("an await") };
+            assert_eq!(requests.len(), 1, "the unkeyed call is asked after the keyed one is answered");
+            let site = requests[0].request.site_mut().expect("a call has a site").clone();
+            let key = match &requests[0].request { super::super::wire::IoRequestWire::CallService { key: Some(key), .. } => key.clone(), _ => panic!("a keyed call") };
+            let (second, _) = awaiting(server.resume(flight, vec![IoReply { id: RequestId::from_raw(requests[0].id), answer: IoAnswer::ServiceDeferred }]));
+            assert!(server.abandon(second));
+            server.kernel.settle_host_work();
+            assert_eq!(server.kernel.pending_asks().len(), 1, "the host still holds the call");
+            let completion = CompletionWire::Call { site, key: Some(key), outcome: CallOutcomeWire::Answered { ok: Value::Null } };
+            let (orbital, request) = server.completion_request(completion).unwrap().expect("the site routes success");
+            server.start(&orbital, request).expect("the completion runs");
+            server.kernel.settle_host_work();
+            assert!(server.kernel.pending_asks().is_empty());
+        });
+    }
+
+    #[test]
     fn a_deliverys_flight_is_refused_dispatch_ended_when_its_session_ends() {
         bounded(|| {
             let server = calling_server("runtime", routed_call(json!({})), json!([]));
@@ -4112,7 +4340,7 @@ mod program_context_tests {
     }
 
     #[test]
-    fn a_dropped_scratch_sessions_completion_is_refused_as_ended() {
+    fn a_dropped_scratch_sessions_completion_runs_in_it_and_frees_it() {
         bounded(|| {
             let server = calling_server("runtime", routed_call(json!({ "key": "k1" })), json!([]));
             let scratch = server.kernel.enter_scratch_session();
@@ -4126,9 +4354,11 @@ mod program_context_tests {
             server.kernel.settle_host_work();
             let completion = CompletionWire::Call { site, key: Some("k1".to_string()), outcome: CallOutcomeWire::Answered { ok: Value::Null } };
             let (orbital, request) = server.completion_request(completion).unwrap().expect("the site routes success");
-            assert!(request.client_id.is_some(), "the completion names the session that asked");
-            let refused = server.start(&orbital, request).expect_err("the scratch session is gone");
-            assert_eq!(refused.code, orbital_core_base::failure::SessionRefusal::Ended.refusal().code);
+            let session = request.client_id.clone().expect("the completion names the session that asked");
+            assert!(matches!(server.start(&orbital, request), Ok(ServerProgress::Done(_))));
+            server.kernel.settle_host_work();
+            assert!(server.kernel.pending_asks().is_empty());
+            assert!(server.kernel.scratch_retired(&session), "nothing is owed: the session is gone");
         });
     }
 
@@ -4945,7 +5175,7 @@ mod program_context_tests {
                 server.kernel.post_host_run(None, false, Box::new(|_| {}));
             }
             assert_eq!(refused_ticks(&server), 0);
-            let answered = server.start_now(None, "Main", poll_request(), RequestCaller::default(), None, Booked { minted: Some(Minted::Boot), op: None });
+            let answered = server.start_now(None, "Main", poll_request(), RequestCaller::default(), None, Booked::from(Some(Minted::Boot)));
             assert!(matches!(answered, Ok((ServerProgress::Done(response), _)) if response.success));
             assert_eq!(refused_ticks(&server), 1);
         });
@@ -4955,7 +5185,7 @@ mod program_context_tests {
     fn control_a_delivered_host_tick_is_answered_with_its_response() {
         bounded(|| {
             let server = polling_server();
-            let answered = server.start_now(None, "Main", poll_request(), RequestCaller::default(), None, Booked { minted: Some(Minted::Boot), op: None });
+            let answered = server.start_now(None, "Main", poll_request(), RequestCaller::default(), None, Booked::from(Some(Minted::Boot)));
             assert!(matches!(answered, Ok((ServerProgress::Done(response), _)) if response.success));
             assert_eq!(refused_ticks(&server), 0);
         });
@@ -4980,7 +5210,7 @@ mod program_context_tests {
         bounded(|| {
             let server = asking_for_ana();
             let admitted = server.kernel.host_turn(Some("ana")).admit_or_refuse(Some("ana"), false, false).expect("the mounted session admits");
-            let work = server.waiting_work(7, "Main".to_string(), ana_request(), RequestCaller::default(), admitted, Booked { minted: None, op: None });
+            let work = server.waiting_work(7, "Main".to_string(), ana_request(), RequestCaller::default(), admitted, Booked::from(None));
             let seen = Arc::new(Mutex::new(None));
             let (into, kernel, ready) = (Arc::clone(&seen), Arc::clone(&server.kernel), Arc::clone(&server.ready));
             server.kernel.post_host_run(None, false, Box::new(move |turn| {

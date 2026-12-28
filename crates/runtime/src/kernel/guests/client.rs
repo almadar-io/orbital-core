@@ -189,18 +189,19 @@ fn client_dispatch_answer(
     holds: bool,
     step: ClientStep,
     dispatch: crate::kernel::ClientDispatch,
-) -> Result<ClientParts, AgentPortFailure> {
+) -> Result<DraftedAnswer, AgentPortFailure> {
     let ran = dispatch.outcomes.clone();
     let wire = embedded.unflown_wire(&step.orbital, dispatch).map_err(|e| failure(format!("program/dispatch: {e}")))?;
     let (legs, awaiting) = client_planned(embedded, holds, &wire)?;
     let kernel = embedded.kernel();
     let orbitals = painter_orbitals(kernel, &ran);
     let embeds = step.route.read().embedded.clone();
-    let mut answer = guest_answer(kernel, &orbitals, &embeds, Stepped { outcomes: &ran, seed_trait: &step.trait_name, event: &step.event, ran_as: RanAs::PROGRAM }, AnswerContext::default())?;
-    if let Value::Object(fields) = &mut answer {
+    let mut drafted = draft_answer(kernel, &orbitals, &embeds, Stepped { outcomes: &ran, seed_trait: &step.trait_name, event: &step.event, ran_as: RanAs::PROGRAM }, AnswerContext::default())?;
+    if let Value::Object(fields) = &mut drafted.answer {
         fields.insert("seedRow".into(), step.seed_row);
     }
-    Ok((answer, legs, awaiting))
+    drafted.answer = client_answer(embedded, (std::mem::replace(&mut drafted.answer, Value::Null), legs, awaiting))?;
+    Ok(drafted)
 }
 
 #[cfg(feature = "std")]
@@ -398,11 +399,10 @@ impl RuntimeKernel {
                         embedded.kernel_arc().dispatch_with_server_leg_later(
                             super::ClientFire { orbital: &orbital, trait_name: &trait_name, entity_id: None, event: &event, payload, client_id: Some(embedded.client_id()), op },
                             Box::new(move |dispatch| {
-                                let answered = dispatch
+                                let drafted = dispatch
                                     .map_err(|e| failure(format!("program/dispatch: {e}")))
-                                    .and_then(|dispatch| client_dispatch_answer(&planning, holds, step, dispatch))
-                                    .and_then(|parts| client_answer(&planning, parts));
-                                done(answered.map_err(guest_failed))
+                                    .and_then(|dispatch| client_dispatch_answer(&planning, holds, step, dispatch));
+                                deliver_answer(planning.kernel(), drafted, done)
                             }),
                         );
                     });
@@ -504,11 +504,9 @@ impl crate::kernel::Turn<'_> {
                     }
                     let session = client_guest_session(embedded, &kernel, holds, opener_session, owner, &embeds, &seeds);
                     guests.write().insert(handle.clone(), session);
-                    let mut answer = guest_answer(
+                    let mut answer = idle_answer(
                         &kernel,
-                        &std::collections::HashMap::new(),
                         &embeds,
-                        Stepped { outcomes: &[], seed_trait: "", event: "INIT", ran_as: RanAs::PROGRAM },
                         AnswerContext { guest: Some(&handle), page: Some((&page, resolved.as_deref())), access: Some(&access), ..Default::default() },
                     )?;
                     if let Value::Object(fields) = &mut answer {

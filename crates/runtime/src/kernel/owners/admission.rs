@@ -372,6 +372,32 @@ impl OwnerPool {
         }
     }
 
+    /// Count `message` on the delivery it is open work of when `process`, which waits for that delivery's answer, holds
+    /// it back; answers the lineage counted on.
+    pub(super) fn hold_back(&self, process: &ProcessId, proc: &Proc, message: &mut OwnerMessage) -> Option<Arc<crate::kernel::mount_barrier::MountLineage>> {
+        let lineage = match &*message {
+            OwnerMessage::Dispatch(sent) => sent.dispatch.lineage.as_ref(),
+            OwnerMessage::Completion(completion) => completion.context.lineage(),
+            _ => None,
+        };
+        let lineage = Arc::clone(lineage.filter(|lineage| lineage.is_awaited_by(process))?);
+        if self.admits_under_hold(proc, message) {
+            return None;
+        }
+        match message {
+            OwnerMessage::Dispatch(sent) => {
+                sent.dispatch.held_back = Some(lineage.hold_back(1 + usize::from(sent.dispatch.completes_ask)));
+                Some(lineage)
+            }
+            OwnerMessage::Completion(completion) => {
+                let receipt = completion.receipt.as_mut()?;
+                receipt.held_back = Some(lineage.hold_back(receipt.tickets));
+                Some(lineage)
+            }
+            _ => None,
+        }
+    }
+
     fn could_close(&self, proc: &Proc, message: &OwnerMessage) -> bool {
         !(proc.waits.is_empty() && proc.answering.is_empty()) && message.refusable() && !self.admits_under_hold(proc, message)
     }

@@ -58,6 +58,10 @@ enum Kind {
 pub struct MountLineage {
     state: Mutex<Lineage>,
     kind: Kind,
+    /// The process parked until this inbound delivery is answered (EXEC-CONC-14).
+    asker: std::sync::OnceLock<super::process::ProcessId>,
+    /// The open tickets that stand for messages the asker's mailbox holds back.
+    held_back: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for MountLineage {
@@ -78,7 +82,27 @@ fn fill_all(replies: Vec<Arc<CallSlot<()>>>) {
 
 impl MountLineage {
     pub fn announcing(outer: Option<Arc<MountLineage>>) -> Self {
-        Self { state: Mutex::default(), kind: Kind::Announcing { outer, over: Default::default() } }
+        Self { kind: Kind::Announcing { outer, over: Default::default() }, ..Self::default() }
+    }
+
+    pub(super) fn awaited_by(&self, asker: super::process::ProcessId) {
+        let _ = self.asker.set(asker);
+    }
+
+    pub(super) fn is_awaited_by(&self, process: &super::process::ProcessId) -> bool {
+        self.asker.get() == Some(process)
+    }
+
+    pub(super) fn hold_back(self: &Arc<Self>, tickets: usize) -> HeldBack {
+        self.held_back.fetch_add(tickets, std::sync::atomic::Ordering::AcqRel);
+        HeldBack(Arc::clone(self), tickets)
+    }
+
+    /// Every open ticket waits in the mailbox of the process that waits for them all: none of them can ever run.
+    pub(super) fn waits_on_its_asker(&self) -> bool {
+        let held = self.held_back.load(std::sync::atomic::Ordering::Acquire);
+        let open = self.open_tickets();
+        self.asker.get().is_some() && open > 0 && open <= held
     }
 
     /// Whether this is a route mount's `$MOUNT` work: nothing it delivers is held (EXEC-SEED-2).
@@ -214,6 +238,16 @@ impl Drop for LineageTicket {
             state.take_met()
         };
         fill_all(met);
+    }
+}
+
+/// Tickets of a lineage counted as held back while the message standing for them is queued.
+#[derive(Debug)]
+pub(crate) struct HeldBack(Arc<MountLineage>, usize);
+
+impl Drop for HeldBack {
+    fn drop(&mut self) {
+        self.0.held_back.fetch_sub(self.1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 

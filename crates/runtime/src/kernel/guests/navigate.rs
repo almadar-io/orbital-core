@@ -153,11 +153,9 @@ impl Navigation {
             access,
             super::page_circuit::PageAccessVerdict::Denied { .. }
         ) {
-            return guest_answer(
+            return idle_answer(
                 guest,
-                &std::collections::HashMap::new(),
                 &embedded,
-                Stepped { outcomes: &[], seed_trait: "", event: "INIT", ran_as: mounted_as(viewer.as_ref()) },
                 AnswerContext { guest: Some(&handle), page: Some((&[], None)), access: Some(&access), ..Default::default() },
             )
             .map(Opened::Answer);
@@ -173,7 +171,7 @@ impl Navigation {
         let (mounting, mount_route, mount_seeds_of) = (Arc::clone(&session.kernel), resolved.clone(), fresh.clone());
         let stamp = mount.then(|| now.map(|now| mounting.program_turn().hold_stamp(now))).flatten();
         let judged = viewer.clone();
-        let answer_mounted = move |outcomes: crate::resumable::DispatchOutcomes| -> Result<Value, AgentPortFailure> {
+        let answer_mounted = move |outcomes: crate::resumable::DispatchOutcomes, done: super::guest_hosting::GuestLegDone| {
             let _stamp = stamp;
             let guest = &session.kernel;
             view_page(guest, &page, &embedded);
@@ -184,21 +182,24 @@ impl Navigation {
                 held.embedded = embedded.clone();
             }
             let seed_trait = fresh.first().map(|s| s.r#trait.clone()).unwrap_or_default();
-            let mut answer = guest_answer(
+            let drafted = draft_answer(
                 guest,
                 &orbitals,
                 &embedded,
                 Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "INIT", ran_as: mounted_as(judged.as_ref()) },
                 AnswerContext { guest: Some(&handle), page: Some((&page, resolved.as_deref())), access: Some(&access), ..Default::default() },
-            )?;
-            if let (false, Value::Object(fields)) = (mount, &mut answer) {
-                let unmounted = seed_rows(&fresh);
-                fields.insert("seeds".into(), Value::array(unmounted));
-            }
-            Ok(answer)
+            )
+            .map(|mut drafted| {
+                if let (false, Value::Object(fields)) = (mount, &mut drafted.answer) {
+                    let unmounted = seed_rows(&fresh);
+                    fields.insert("seeds".into(), Value::array(unmounted));
+                }
+                drafted
+            });
+            deliver_answer(guest, drafted, done);
         };
         if !mount {
-            return answer_mounted(Vec::new()).map(Opened::Answer);
+            return Ok(Opened::Judging(Box::new(answer_mounted)));
         }
         let payload = mount_payload(&mounting.program_turn(), mount_route.as_deref(), &mount_seeds_of);
         Ok(Opened::Mounting { mounter, route: mount_route, crumb, program_seeds: Vec::new(), seeds: mount_seeds_of, viewer, payload, op: "program/navigate", then: Box::new(answer_mounted) })
@@ -210,11 +211,15 @@ impl Opened {
     fn start(self, carried: Option<crate::kernel::OpId>, done: super::guest_hosting::GuestLegDone) {
         match self {
             Opened::Answer(answer) => done(Ok(answer)),
+            Opened::Judging(then) => then(Vec::new(), done),
             Opened::Mounting { mounter, route, crumb, program_seeds, seeds, viewer, payload, op, then } => {
                 let named = route.clone();
                 let done = owed(done);
                 let finish: super::guest_hosting::MountDone =
-                    Box::new(move |mounted| done(mounted.map_err(|e| mount_failure(op, named.as_deref(), e)).and_then(then).map_err(guest_failed)));
+                    Box::new(move |mounted| match mounted.map_err(|e| mount_failure(op, named.as_deref(), e)) {
+                        Ok(outcomes) => then(outcomes, done),
+                        Err(refused) => done(Err(guest_failed(refused))),
+                    });
                 if program_seeds.is_empty() {
                     return mounter.mount_later(route.as_deref(), crumb.as_deref(), &seeds, payload, MountAsker { viewer: viewer.as_ref(), op: carried }, finish);
                 }

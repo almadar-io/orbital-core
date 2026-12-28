@@ -1676,6 +1676,167 @@ fn an_unjudgeable_guest_item_stays_behind_and_the_poll_reports_the_fault() {
     assert!(fault.contains("could not be judged"), "{fault}");
 }
 
+/// [`owned_program`]'s shape with `Note` read through `@held` membership of a store-bound entity, so its judgement must
+/// wait for the `Rows` driver.
+fn member_read_program() -> OrbitalSchema {
+    let text = |names: &[&str]| names.iter().map(|n| json!({ "name": n, "type": "string" })).collect::<Vec<_>>();
+    let call = |method: &str, args: serde_json::Value, then: &str| json!(["call-service", "svc", method, args, { "emit": { "success": then } }]);
+    let keep = json!(["set", "@entity.key", "@payload.key"]);
+    let on = |event: &str, effects: serde_json::Value| json!({ "from": "ready", "to": "ready", "event": event, "effects": effects });
+    from_json_value(&json!({ "name": "member-read", "typeContractVersion": 1, "orbitals": [
+        { "name": "Back",
+          "entity": { "name": "Note", "persistence": "runtime",
+                      "read_policy": ["array/includes", "@held.Member.channel", ["object/get", "@entity", "channel"]],
+                      "fields": text(&["id", "channel"]) },
+          "auxiliaryEntities": [
+              { "name": "Member", "persistence": "persistent", "store": "Rows", "collection": "members",
+                "read_policy": ["=", ["object/get", "@entity", "member"], "@user.id"],
+                "create_policy": false, "update_policy": false, "delete_policy": false, "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" },
+                           { "name": "member", "type": "relation", "relation": { "entity": "Person", "cardinality": "one" } }] },
+              { "name": "Person", "identity": true, "persistence": "runtime", "read_policy": true,
+                "access_waivers": { "create_anyone": true }, "update_policy": true, "delete_policy": true, "fields": text(&["id"]) }
+          ],
+          "traits": [
+              { "name": "Walker", "linkedEntity": "Note",
+                "emits": [{ "event": "SAID", "scope": "external", "payloadSchema": [{ "name": "row", "type": "object", "entity": "Note" }] }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "WALK", "effects": [["emit", "SAID", { "row": { "id": "n1", "channel": "c1" } }]] }] } },
+              { "name": "Screen", "linkedEntity": "Note", "dispatch": "client",
+                "listens": [{ "event": "SAVED", "source": { "kind": "trait", "trait": "Walker" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Walker" }] },
+                    { "name": "Home", "path": "/", "traits": [{ "ref": "Screen" }] }] },
+        { "name": "Rows",
+          "entity": { "name": "Flight", "persistence": "runtime", "read_policy": true,
+              "access_waivers": { "create_anyone": true }, "update_policy": true, "delete_policy": true, "fields": text(&["id", "key"]) },
+          "traits": [{ "name": "RowsDriver", "linkedEntity": "Flight",
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                  "events": [{ "key": "ROW_LIST", "name": "ROW_LIST" }, { "key": "ROW_READ", "name": "ROW_READ" }, { "key": "LISTED", "name": "LISTED" }, { "key": "FOUND", "name": "FOUND" }],
+                  "transitions": [
+                      on("ROW_LIST", json!([keep, call("list", json!({ "collection": "@payload.collection" }), "LISTED")])),
+                      on("LISTED", json!([["emit", "ROWS_LISTED", { "key": "@entity.key", "rows": "@payload.value.rows" }]])),
+                      on("ROW_READ", json!([keep, call("read", json!({ "collection": "@payload.collection", "id": "@payload.id" }), "FOUND")])),
+                      on("FOUND", json!([["emit", "ROW_FOUND", { "key": "@entity.key", "row": "@payload.value.row" }]]))
+                  ] } }],
+          "pages": [{ "name": "RowsBoot", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] }
+    ] }))
+    .unwrap()
+}
+
+/// The guest's host over [`member_read_program`], its store holding one `Member` row of `c1` for `member`, and an opener
+/// that opened it with `options`.
+fn member_guest(member: &'static str, options: serde_json::Value) -> (Arc<LaterHost>, Arc<RuntimeKernel>, Vec<Arc<orbital_core_runtime::os_host::OsHandles>>) {
+    let config = orbital_core_runtime::config::KernelConfig {
+        service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
+        ..crate::support::threads_config()
+    };
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
+    kernel.register_schema(member_read_program()).unwrap();
+    let guest_handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+    let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
+        store,
+        Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
+        orbital_core_runtime::os_host::OsGrants::default(),
+        guest_handles.clone(),
+    ));
+    let answer: Arc<dyn CompletionAnswerer> = crate::support::answers(move |ask: &_, request: &IoRequest| match request {
+        IoRequest::CallService { method, .. } => {
+            let row = json!({ "id": "m1", "channel": "c1", "member": member });
+            let out = if method.as_str() == "list" { json!({ "rows": [row] }) } else { json!({ "row": row }) };
+            orbital_core_runtime::resumable::IoAnswer::Service(Ok(from_json_value::<Value>(&out).unwrap()))
+        }
+        other => native.answer(ask, other),
+    });
+    let sink = Arc::new(KernelCompletionSink::new(
+        kernel.clone(),
+        answer,
+        Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {}),
+    ));
+    guest_handles.completions.set_sink(sink);
+    let _ = kernel.start_owners();
+    let host = Arc::new(LaterHost { kernel, held: Default::default(), dispatched: Default::default(), passes: Default::default(), items: Default::default() });
+    let opener: OrbitalSchema = from_json_value(&json!({
+        "name": "Opener", "typeContractVersion": 1,
+        "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }] },
+        "orbitals": [{ "name": "Main",
+            "osGrants": { "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Opener", "linkedEntity": "Run",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
+                    { "from": "idle", "to": "idle", "event": "LEG", "effects": [["program/dispatch", "Back.Walker.WALK", {}, { "guest": "@entity.guest", "orbital": "Back", "clientId": "@payload.client" }, { "emit": { "success": "LANDED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "TELL", "effects": [["program/dispatch", "WALK", {}, { "guest": "@entity.guest" }, { "emit": { "success": "LANDED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "LANDED", "effects": [["set", "@entity.leg", "@payload.value"]] }] } }] }]
+    }))
+    .unwrap();
+    let (opener, _sink, opener_handles) = served(opener);
+    opener.set_guest_hosting(Arc::new(LaterHosting(Arc::clone(&host))));
+    let guest = serde_json::to_value(member_read_program()).unwrap();
+    crate::support::door::run(&opener.program_turn(), "Opener", None, "OPEN", from_json_value(&json!({ "program": guest })).unwrap()).unwrap();
+    (host, opener, vec![guest_handles, opener_handles])
+}
+
+/// What a viewer `ana` of a split guest receives of a pushed `Note` of `c1`, `c1`'s one member being `member`.
+fn member_pushed_rows(member: &'static str) -> Vec<serde_json::Value> {
+    let (host, opener, _handles) = member_guest(member, json!({ "split": true, "integrations": "live" }));
+    let handle = opener_entity(&opener)["guest"].as_str().expect("the split guest opened").to_string();
+    host.kernel.host_turn(Some("ana")).bind_test_identity(from_json_value(&json!({ "id": "ana" })).unwrap());
+    host.kernel.mount_client("ana", "Back", ["Screen"]);
+    let asking = Arc::clone(&opener);
+    let asked = std::thread::spawn(move || crate::support::door::run(&asking.program_turn(), "Opener", None, "LEG", from_json_value(&json!({ "client": "ana" })).unwrap()).map(|_| ()).map_err(|e| e.to_string()));
+    taken_within(&host.held, Duration::from_secs(5)).expect("the leg reached the guest's host")(Ok(Value::Null));
+    bounded("the leg", move || asked.join()).unwrap().expect("the leg's dispatch ended");
+    *host.items.lock().unwrap() = vec![Some(row_item("Note", json!({ "id": "n1", "channel": "c1" }), LiveTarget::Peers, "bo"))];
+    pushed_rows(&next_pass(&opener, &handle).expect("the pass painted"))
+}
+
+// G-ORBITAL-CORE-761: EXEC-STORE, a membership read the store must answer is waited for on a guest's live items.
+#[test]
+fn a_split_guests_member_receives_a_live_row_read_through_store_held_membership() {
+    assert_eq!(member_pushed_rows("ana"), vec![json!({ "id": "n1", "channel": "c1" })]);
+}
+
+#[test]
+fn control_a_split_guests_non_member_receives_the_live_item_without_the_row() {
+    assert_eq!(member_pushed_rows("cy"), vec![serde_json::Value::Null]);
+}
+
+/// The `emitted` a hosted guest's answer tells its opener, `c1`'s one member being `member`.
+fn member_answer_emitted(member: &'static str) -> String {
+    let (host, opener, _handles) = member_guest(member, json!({ "integrations": "live" }));
+    let asking = Arc::clone(&opener);
+    let asked = std::thread::spawn(move || crate::support::door::run(&asking.program_turn(), "Opener", None, "TELL", Value::Null).map(|_| ()).map_err(|e| e.to_string()));
+    let done = taken_within(&host.dispatched, Duration::from_secs(5)).expect("the dispatch reached the guest's host");
+    host.kernel.host_turn(Some("ana")).bind_test_identity(from_json_value(&json!({ "id": "ana" })).unwrap());
+    done(Ok(host.kernel.host_turn(Some("ana")).dispatch("Walker", None, "WALK", Value::Null).unwrap()));
+    bounded("the dispatch", move || asked.join()).unwrap().expect("the opener's step ended");
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let entity = opener_entity(&opener);
+        if !entity["leg"].is_null() {
+            return entity["leg"]["emitted"].to_string();
+        }
+        assert!(std::time::Instant::now() < until, "the answer never landed: {entity}");
+        std::thread::yield_now();
+    }
+}
+
+// G-ORBITAL-CORE-761: the guest answer exit waits for the same read, for the person the step ran as.
+#[test]
+fn a_hosted_guests_answer_keeps_an_emitted_row_a_store_held_membership_admits() {
+    let emitted = member_answer_emitted("ana");
+    assert!(emitted.contains("SAID") && emitted.contains("n1"), "{emitted}");
+}
+
+#[test]
+fn control_a_hosted_guests_answer_drops_an_emitted_row_of_a_non_member() {
+    let emitted = member_answer_emitted("cy");
+    assert!(emitted.contains("SAID") && !emitted.contains("n1"), "{emitted}");
+}
+
 /// Notes read by their owner or when open; `Signer` signs the guest in from a dev token and out, and `Teller` emits one
 /// row of each owner, a row-less `PING`, and the `@user` its step reads.
 fn telling_program() -> OrbitalSchema {
