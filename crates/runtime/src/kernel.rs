@@ -118,6 +118,10 @@ pub enum KernelError {
     #[error("lazy orbital `{orbital}` could not be loaded: {reason}")]
     LazyLoad { orbital: String, reason: String },
 
+    /// Several parts loaded together could not be: each failure, as its own part tells it.
+    #[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    LazyParts(Vec<KernelError>),
+
     /// The installed language data cannot answer a lookup a step needs (an operator table older than this orb).
     #[error("{code}: {0}", code = .0.code())]
     LanguageData(#[from] orbital_core_base::language_data::LanguageDataError),
@@ -175,7 +179,7 @@ impl KernelError {
             KernelError::Internal(_) => Refusal::EVENT_PROCESSING_ERROR,
             KernelError::PayloadInvalid(_) | KernelError::KeyRefused { .. } => Refusal::PAYLOAD_INVALID,
             KernelError::UnresolvedProgram { .. } => Refusal::PROGRAM_UNRESOLVED,
-            KernelError::LazyLoad { .. } => Refusal::LAZY_LOAD_FAILED,
+            KernelError::LazyLoad { .. } | KernelError::LazyParts(_) => Refusal::LAZY_LOAD_FAILED,
             KernelError::LanguageData(_) => Refusal::LANGUAGE_DATA_UNAVAILABLE,
             KernelError::NestedCrossing(_) => Refusal::NESTED_CROSSING,
             KernelError::LoadRefused(_) | KernelError::LinkFailed(_) | KernelError::DuplicateProgram { .. } | KernelError::ConfigEnv(_) => Refusal::LOAD_REFUSED,
@@ -196,7 +200,7 @@ impl KernelError {
         match self {
             KernelError::TraitNotFound(_) | KernelError::TickNotFound { .. } | KernelError::ProcessNotFound { .. } => FailureKind::NotFound,
             KernelError::PayloadInvalid(_) | KernelError::KeyRefused { .. } | KernelError::InvalidResponse(_) => FailureKind::Invalid,
-            KernelError::LazyLoad { .. } | KernelError::ProcessBusy { .. } => FailureKind::Unavailable,
+            KernelError::LazyLoad { .. } | KernelError::LazyParts(_) | KernelError::ProcessBusy { .. } => FailureKind::Unavailable,
             KernelError::Down(down) => down.failure(),
             KernelError::SessionEnded { .. } => FailureKind::Ended,
             KernelError::Denied(_) => FailureKind::Denied,

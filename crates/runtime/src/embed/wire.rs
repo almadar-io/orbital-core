@@ -173,6 +173,14 @@ pub struct AppliedWire {
     pub surfaced: Vec<crate::effects::response::TransitionRejection>,
 }
 
+/// One lazy file a server did not take, and why (EXEC-LOAD-2).
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefusedLazyFile {
+    pub file: String,
+    pub reason: String,
+}
+
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 pub struct FiredTick {

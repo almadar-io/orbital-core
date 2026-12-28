@@ -5741,6 +5741,81 @@ fn control_a_press_its_traits_guard_refuses_reaches_no_server_run_listener() {
     assert_eq!(posted_in(from_json_value(&program).unwrap(), press()).0.len(), 1, "one its arm takes is handed on once");
 }
 
+/// A page whose server-run `Catalog` draws a button it has no arm for, heard by the browser-run `Drawer`.
+fn server_press_schema() -> serde_json::Value {
+    serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Catalog", "linkedEntity": "Item",
+                "emits": [{ "event": "CREATE", "scope": "external" }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] }
+            }, {
+                "name": "Drawer", "linkedEntity": "Item", "dispatch": "client",
+                "listens": [{ "event": "CREATE", "triggers": "VIEW", "source": { "kind": "trait", "trait": "Catalog" } }],
+                "stateMachine": {
+                    "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }, { "name": "twice" }],
+                    "transitions": [{ "from": "closed", "to": "open", "event": "VIEW" }, { "from": "open", "to": "twice", "event": "VIEW" }]
+                }
+            }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Catalog" }, { "ref": "Drawer" }] }]
+        }]
+    })
+}
+
+/// The state `Drawer` ends in after `event` is pressed on `Catalog`; empty when it never stepped.
+fn drawer_after(program: serde_json::Value, event: &str) -> String {
+    let port = ClientPort::new(from_json_value(&program).unwrap(), "port-test", crate::support::SCHEDULER).unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Dispatch { trait_name: "Catalog".into(), entity_id: None, event: event.into(), payload: Some(opened()) });
+    port.run(0);
+    port.kernel().snapshot_trait("Drawer", None).state
+}
+
+/// EXEC-DIST-8: the press of a server-run trait with no arm for it reaches a browser-run listener, once.
+#[test]
+fn a_press_a_server_run_trait_only_passes_on_reaches_a_browser_run_listener() {
+    assert_eq!(drawer_after(server_press_schema(), "CREATE"), "open");
+}
+
+#[test]
+fn control_a_server_run_press_nobody_hears_or_a_listen_refuses_or_an_arm_takes_steps_no_browser_listener() {
+    assert_eq!(drawer_after(server_press_schema(), "UNHEARD"), "");
+    let mut refused = server_press_schema();
+    refused["orbitals"][0]["traits"][1]["listens"][0]["guard"] = serde_json::json!(["=", "@payload.channel", "another"]);
+    assert_eq!(drawer_after(refused, "CREATE"), "");
+    let mut armed = server_press_schema();
+    armed["orbitals"][0]["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap().push(serde_json::json!({ "from": "idle", "to": "idle", "event": "CREATE" }));
+    assert_eq!(drawer_after(armed, "CREATE"), "", "its arm is the server's to run");
+}
+
+/// The server hands the press on to its own listeners; what a browser listener's step tells a server trait is posted once.
+#[test]
+fn a_server_run_press_a_browser_listener_takes_is_posted_once_and_its_follow_on_once() {
+    let mut program = serde_json::to_value(passing_on_schema()).unwrap();
+    let traits = program["orbitals"][0]["traits"].as_array_mut().unwrap();
+    traits[0].as_object_mut().unwrap().remove("dispatch");
+    traits[1]["listens"].as_array_mut().unwrap().push(serde_json::json!({ "event": "NOTED", "triggers": "MARK", "source": { "kind": "trait", "trait": "Note" } }));
+    traits[1]["stateMachine"]["transitions"].as_array_mut().unwrap().push(serde_json::json!({ "from": ["closed", "open"], "to": "open", "event": "MARK", "effects": [["call-service", "svc", "read", {}]] }));
+    traits[2]["emits"] = serde_json::json!([{ "event": "NOTED", "scope": "internal", "payloadSchema": [{ "name": "channel", "type": "string" }] }]);
+    traits[2]["stateMachine"]["transitions"][0]["effects"] = serde_json::json!([["emit", "NOTED", { "channel": "@payload.channel" }]]);
+    let port = ClientPort::new(from_json_value(&program).unwrap(), "port-test", crate::support::SCHEDULER).unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Dispatch { trait_name: "Header".into(), entity_id: None, event: "OPENED".into(), payload: Some(opened()) });
+    port.run(0);
+    let posted: Vec<(String, String)> = taken(&port)
+        .into_iter()
+        .filter_map(|out| if let ClientOut::Post { leg, .. } = out { Some((leg.target_trait.clone().unwrap_or_default(), leg.event.clone())) } else { None })
+        .collect();
+    assert_eq!(port.kernel().snapshot_trait("Note", None).state, "told");
+    assert_eq!(posted, [("Header".to_string(), "OPENED".to_string()), ("Panel".to_string(), "MARK".to_string())], "Panel hears OPENED from the server, not from here");
+}
+
 fn paged_books_schema() -> OrbitalSchema {
     from_json_value(&(serde_json::json!({
         "name": "books", "typeContractVersion": 1, "orbitals": [{

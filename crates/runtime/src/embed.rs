@@ -773,11 +773,12 @@ impl EmbeddedKernel {
         for (orbital, mut schema) in parts {
             match orbital_core_eval::link::link(&mut schema) {
                 Ok(_) => linked.push((orbital, crate::LazyProgram { schema })),
-                Err(e) => refused.push(crate::kernel::KernelError::LinkFailed(e).to_string()),
+                Err(e) => refused.push(format!("{orbital}: {}", crate::kernel::KernelError::LinkFailed(e))),
             }
         }
-        if let Err(e) = self.kernel.load_orbitals_from(linked) {
-            refused.push(e.to_string());
+        match self.kernel.load_orbitals_from(linked) {
+            Ok(left) => refused.extend(left.into_iter().map(|(_, e)| e.to_string())),
+            Err(e) => refused.push(e.to_string()),
         }
         *self.trait_owners.lock() = Arc::new(TraitOwners::from_kernel(&self.kernel));
         if refused.is_empty() { Ok(()) } else { Err(refused.join("; ")) }

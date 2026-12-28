@@ -363,7 +363,8 @@ impl RuntimeKernel {
     }
 
     /// Load every orbital of `orbitals` still pending as one registration: publishing works out facts of the whole program,
-    /// so parts needed together are published once. When one cannot be loaded each is loaded alone: the failure is that part's.
+    /// so parts needed together are published once. When one cannot be loaded each is tried alone: every other part is loaded
+    /// and each failure is that part's.
     pub(super) fn ensure_orbitals_loaded(&self, orbitals: &[String]) -> Result<(), KernelError> {
         let read_in_place = !self.host_reads_lazy_files();
         if read_in_place && orbitals.iter().filter(|orbital| self.lazy_orbital_pending(orbital)).nth(1).is_some() {
@@ -379,7 +380,12 @@ impl RuntimeKernel {
                 return together;
             }
         }
-        orbitals.iter().try_for_each(|orbital| self.ensure_orbital_loaded(orbital))
+        let mut failed: Vec<KernelError> = orbitals.iter().filter_map(|orbital| self.ensure_orbital_loaded(orbital).err()).collect();
+        match failed.len() {
+            0 => Ok(()),
+            1 => Err(failed.remove(0)),
+            _ => Err(KernelError::LazyParts(failed)),
+        }
     }
 
     /// Load the still pending lazy orbital `orbital` from `program`, which the host read from the stub's file: the path for a
@@ -392,8 +398,9 @@ impl RuntimeKernel {
     }
 
     /// [`Self::ensure_orbitals_loaded`] from the programs the host read: the parts still pending are one registration, in
-    /// the order the program declares their stubs. When one cannot be loaded each is loaded alone: the failure is that part's.
-    pub fn load_orbitals_from(&self, mut parts: Vec<(String, LazyProgram)>) -> Result<(), KernelError> {
+    /// the order the program declares their stubs. When one cannot be loaded each is tried alone; answers each orbital not
+    /// taken with its failure. `Err` is a failure after the parts were published, which is no one part's.
+    pub fn load_orbitals_from(&self, mut parts: Vec<(String, LazyProgram)>) -> Result<Vec<(String, KernelError)>, KernelError> {
         let program = self.program();
         parts.retain(|(orbital, _)| program.lazy_pending.iter().any(|s| s.orbital == *orbital));
         parts.sort_by_key(|(orbital, _)| program.lazy_pending.iter().position(|s| s.orbital == *orbital));
@@ -408,29 +415,37 @@ impl RuntimeKernel {
             });
             // Nothing pending is left: the parts were published, and what failed came after it.
             if together.is_ok() || !parts.iter().any(|(orbital, _)| self.lazy_orbital_pending(orbital)) {
-                return together;
+                return together.map(|()| Vec::new());
             }
         }
-        parts.into_iter().fold(Ok(()), |first, (orbital, part)| {
-            let loaded = self.load_orbital_from(&orbital, part);
-            first.and(loaded)
-        })
+        Ok(parts
+            .into_iter()
+            .filter_map(|(orbital, part)| self.load_orbital_from(&orbital, part).err().map(|e| (orbital, e)))
+            .collect())
     }
 
     /// Load the programs the host read, each from the `file` a pending stub names ([`Self::load_orbitals_from`]). A program
     /// whose orbitals are all registered is loaded already; any other file no pending orbital names is refused, alone.
-    pub(crate) fn load_lazy_files(&self, files: Vec<(String, LazyProgram)>) -> Result<(), KernelError> {
+    /// Answers each file not taken with its failure.
+    pub(crate) fn load_lazy_files(&self, files: Vec<(String, LazyProgram)>) -> Result<Vec<(String, KernelError)>, KernelError> {
         let mut parts = Vec::new();
-        let mut refused = Ok(());
+        let mut named = Vec::new();
+        let mut refused = Vec::new();
         for (file, program) in files {
             let orbital = self.program().lazy_pending.iter().find(|s| s.file == file).map(|s| s.orbital.clone());
             match orbital {
-                Some(orbital) => parts.push((orbital, program)),
+                Some(orbital) => {
+                    named.push((orbital.clone(), file));
+                    parts.push((orbital, program));
+                }
                 None if program.schema.orbitals.iter().all(|o| self.get_orbital(&o.name).is_some()) => {}
-                None => refused = refused.and(Err(KernelError::LazyLoad { orbital: file, reason: "no page of the program names this file".to_string() })),
+                None => refused.push((file.clone(), KernelError::LazyLoad { orbital: file, reason: "no page of the program names this file".to_string() })),
             }
         }
-        self.load_orbitals_from(parts).and(refused)
+        for (orbital, error) in self.load_orbitals_from(parts)? {
+            refused.extend(named.iter().find(|(part, _)| *part == orbital).map(|(_, file)| (file.clone(), error)));
+        }
+        Ok(refused)
     }
 
     /// Read lazy `file` through the installed source, where it stands ([`Self::reads_lazy_files`]).
@@ -1080,6 +1095,28 @@ mod tests {
         assert!(kernel.get_orbital("Late").is_some());
     }
 
+    #[test]
+    fn a_first_part_that_cannot_be_read_does_not_keep_the_second_out() {
+        let (kernel, _source) = late_parts(Some("lazy/Late.orb"));
+        let refused = kernel.ensure_orbitals_loaded(&["Late".to_string(), "Later".to_string()]).unwrap_err();
+        assert!(matches!(&refused, KernelError::LazyLoad { orbital, .. } if orbital == "Late"), "{refused:?}");
+        assert!(kernel.get_orbital("Later").is_some());
+    }
+
+    #[test]
+    fn two_parts_that_cannot_be_loaded_are_each_named() {
+        let (kernel, _pending) = two_read_parts();
+        let files = vec![
+            ("lazy/Late.orb".to_string(), LazyProgram { schema: renamed(&late_program(false)) }),
+            ("lazy/Later.orb".to_string(), LazyProgram { schema: late_program(false) }),
+        ];
+        let refused = kernel.load_lazy_files(files).unwrap();
+        assert_eq!(refused.iter().map(|(file, _)| file.as_str()).collect::<Vec<_>>(), ["lazy/Late.orb", "lazy/Later.orb"], "{refused:?}");
+        let unread = kernel.ensure_orbitals_loaded(&["Late".to_string(), "Later".to_string()]).unwrap_err();
+        assert!(matches!(&unread, KernelError::LazyParts(each) if each.len() == 2), "{unread:?}");
+        assert_eq!(kernel.lazy_pending(), ["Late", "Later"]);
+    }
+
     /// A kernel whose host reads files, holding two pending parts; answers how many were pending as each part landed.
     fn two_read_parts() -> (Arc<RuntimeKernel>, Arc<std::sync::Mutex<Vec<usize>>>) {
         let kernel = bare_kernel();
@@ -1100,7 +1137,8 @@ mod tests {
             ("lazy/Late.orb".to_string(), LazyProgram { schema: late_program(false) }),
             ("lazy/Later.orb".to_string(), LazyProgram { schema: renamed(&late_program(false)) }),
         ];
-        kernel.load_lazy_files(files).unwrap();
+        let refused = kernel.load_lazy_files(files).unwrap();
+        assert!(refused.is_empty(), "control: both are taken: {refused:?}");
         assert_eq!(*pending.lock().unwrap(), [0, 0], "a part was published without the other");
     }
 
@@ -1111,8 +1149,8 @@ mod tests {
             ("lazy/Late.orb".to_string(), LazyProgram { schema: late_program(false) }),
             ("lazy/Later.orb".to_string(), LazyProgram { schema: late_program(false) }),
         ];
-        let refused = kernel.load_lazy_files(files).unwrap_err();
-        assert!(matches!(&refused, KernelError::LazyLoad { orbital, .. } if orbital == "Later"), "{refused:?}");
+        let refused = kernel.load_lazy_files(files).unwrap();
+        assert!(matches!(&refused[..], [(file, KernelError::LazyLoad { orbital, .. })] if file == "lazy/Later.orb" && orbital == "Later"), "{refused:?}");
         assert_eq!(kernel.lazy_pending(), ["Later"]);
     }
 

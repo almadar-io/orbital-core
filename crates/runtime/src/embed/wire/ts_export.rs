@@ -130,6 +130,7 @@ fn collect_all(cfg: &Config) -> Collect<'_> {
     collect.visit::<crate::kernel::contract_query::BusRoute>();
     collect.visit::<crate::kernel::contract_query::ProgramSurface>();
     collect.visit::<crate::embed::wire::TraitConfigWire>();
+    collect.visit::<crate::embed::wire::RefusedLazyFile>();
     collect.visit::<crate::kernel::SessionViewerWire>();
     collect.visit::<Entered>();
     collect.visit::<FrameWire>();
@@ -1096,6 +1097,7 @@ function obj<T>(v: JsonValue | undefined, p: string, known: readonly string[] | 
 
 /// The wire types a host receives or posts as JSON, each with an exported guard `is<Name>`.
 const GUARDED: &[&str] = &[
+    "RefusedLazyFile",
     "DispatchWire",
     "AppliedWire",
     "MountWire",
@@ -1539,6 +1541,7 @@ fn every_wire_type_is_declared() {
         "StatefulLegWire",
         "FrameWire",
         "FiredTick",
+        "RefusedLazyFile",
         "FrameDispatch",
         "SnapshotWire",
         "AmbiguousTrait",

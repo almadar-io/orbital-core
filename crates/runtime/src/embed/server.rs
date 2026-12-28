@@ -1344,21 +1344,20 @@ impl EmbeddedServer {
 
     /// Load the lazy files the host read, each with its resolved program, so the requests for their traits run here
     /// (EXEC-LOAD-2): the door of a host that reads files only asynchronously. They are one registration; a file loaded
-    /// already is nothing to do, and one that cannot be loaded fails alone.
-    pub fn load_lazy_files(&self, files: Vec<(String, OrbitalSchema)>) -> Result<(), String> {
+    /// already is nothing to do, and one that cannot be loaded fails alone: it is answered with why, the rest are taken.
+    pub fn load_lazy_files(&self, files: Vec<(String, OrbitalSchema)>) -> Result<Vec<super::wire::RefusedLazyFile>, String> {
         let _call = self.kernel.host_drain();
         let mut refused = Vec::new();
         let mut linked = Vec::new();
         for (file, mut schema) in files {
             match orbital_core_eval::link::link(&mut schema) {
                 Ok(_) => linked.push((file, crate::kernel::lazy::LazyProgram { schema })),
-                Err(e) => refused.push(format!("{file}: {}", crate::kernel::KernelError::LinkFailed(e))),
+                Err(e) => refused.push(super::wire::RefusedLazyFile { file, reason: crate::kernel::KernelError::LinkFailed(e).to_string() }),
             }
         }
-        if let Err(e) = self.kernel.load_lazy_files(linked) {
-            refused.push(e.to_string());
-        }
-        if refused.is_empty() { Ok(()) } else { Err(refused.join("; ")) }
+        let left = self.kernel.load_lazy_files(linked).map_err(|e| e.to_string())?;
+        refused.extend(left.into_iter().map(|(file, e)| super::wire::RefusedLazyFile { file, reason: e.to_string() }));
+        Ok(refused)
     }
 
     /// A server holding this one's registered program and none of its session ([`RuntimeKernel::fork_session`]):
@@ -4499,15 +4498,15 @@ mod program_context_tests {
         let server = EmbeddedServer::with_halves(stub, crate::config::ProgramHalves::Whole, crate::config::HostScheduler::CallingThread, Some(std::sync::Arc::new(crate::HostReadLazy))).unwrap();
         let stores = |server: &EmbeddedServer| server.kernel().contract_query(crate::kernel::contract_query::ContractQuery::BrowserStores).unwrap();
         assert_eq!(stores(&server), json!({ "Kept": "kept" }), "the stub names the store before the file is loaded");
-        server.load_lazy_files(vec![("lazy/Late.orb".to_string(), program())]).unwrap();
-        server.load_lazy_files(vec![("lazy/Late.orb".to_string(), program())]).expect("a file loaded already is nothing to do");
+        assert!(server.load_lazy_files(vec![("lazy/Late.orb".to_string(), program())]).unwrap().is_empty());
+        assert!(server.load_lazy_files(vec![("lazy/Late.orb".to_string(), program())]).unwrap().is_empty(), "a file loaded already is nothing to do");
         let request = EventRequest { event: "HEARD".to_string(), target_trait: Some("Hear".to_string()), ..Default::default() };
         assert!(matches!(server.start("Late", request), Ok(ServerProgress::Done(_))), "the run ends");
         assert_eq!(surface_orbitals(&server)[0]["name"], json!("Late"));
         let mut other = program();
         other.orbitals[0].name = "Elsewhere".into();
-        let refused = server.load_lazy_files(vec![("lazy/Elsewhere.orb".to_string(), other)]).unwrap_err();
-        assert!(refused.contains("lazy/Elsewhere.orb"), "a file no page names is refused: {refused}");
+        let refused = server.load_lazy_files(vec![("lazy/Elsewhere.orb".to_string(), other)]).unwrap();
+        assert!(matches!(&refused[..], [left] if left.file == "lazy/Elsewhere.orb"), "a file no page names is refused: {refused:?}");
     }
 
     #[test]

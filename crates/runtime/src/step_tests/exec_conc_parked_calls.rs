@@ -822,7 +822,8 @@ fn a_unit_calling_another_unit_parks_and_resumes_through_its_mailbox() {
     let called = called_at(&ran).unwrap_or_else(|| panic!("the callee's turn: {ran:?}"));
     let between = position(&ran, RecordedMessage::Dispatch, "session:other").unwrap_or_else(|| panic!("the other turn: {ran:?}"));
     let resumed = position(&ran, RecordedMessage::Continue, "session:caller").unwrap_or_else(|| panic!("the resume: {ran:?}"));
-    assert!(asked < called && called < resumed && between < resumed, "{ran:?}");
+    // The callee may end before the asking turn is recorded: only the resume has a fixed place.
+    assert!(asked < resumed && called < resumed && between < resumed, "{ran:?}");
     no_call_left(&served.kernel, "the parked caller resumed");
 }
 

@@ -580,7 +580,7 @@ impl RuntimeKernel {
                     Ok(begun) => begun,
                     Err(error) => return done(Err(error)),
                 };
-                let cascade = turn.client_cascade(&begun);
+                let cascade = turn.client_cascade(&begun, true);
                 let steps = matches!(cascade, ClientCascade::Through(_)).then(|| SelfSteps::new(orbital_core_base::sync::Mutex::new(Some(Vec::new()))));
                 let collecting = steps.clone();
                 let op = turn.thread_op();
@@ -793,7 +793,7 @@ impl crate::kernel::Turn<'_> {
         let begun = self.host_entry()?.value_event(trait_name, event, move |kernel, trait_name, event| {
             kernel.begin_client_dispatch(&orbital, &trait_name, entity_id.as_deref(), &event, payload, client_id.as_deref())
         })?;
-        let outcomes = match self.client_cascade(&begun) {
+        let outcomes = match self.client_cascade(&begun, false) {
             ClientCascade::HostRuns => Vec::new(),
             ClientCascade::Through(kernel_trait) => self.run_client_dispatch_through(&begun, &kernel_trait)?,
             ClientCascade::Native => self.run_client_dispatch(&begun)?,
@@ -924,8 +924,12 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Where a begun client dispatch's cascade runs.
-    fn client_cascade(&self, begun: &ClientDispatchBegun) -> ClientCascade {
-        if self.kernel().effect_executor.environment().is_client() && !matches!(begun.mode, DispatchMode::HybridClientOnly) {
+    fn client_cascade(&self, begun: &ClientDispatchBegun, pressed: bool) -> ClientCascade {
+        // EXEC-DIST-8: a press a server-run trait only passes on reaches the browser's own listeners here.
+        let passed_on = pressed
+            && !self.kernel().trait_declares(&begun.trait_name, &begun.event)
+            && !orbital_core_base::events::is_bus_excluded_event(&begun.event);
+        if self.kernel().effect_executor.environment().is_client() && !matches!(begun.mode, DispatchMode::HybridClientOnly) && !passed_on {
             return ClientCascade::HostRuns;
         }
         self.program()
