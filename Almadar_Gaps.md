@@ -1122,11 +1122,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 - **G-ORBITAL-CORE-743** [architectural] — A request a server's front door refuses (401, 502, 503) before the app sees it leaves its number open in the app's order (EXEC-CONC-8). The page then reports the number as lost, which needs a free connection; when requests waiting behind it hold every connection of the browser, the page stands still until one times out. Owner: orbital-core runtime (`client/client_kernel/legs.rs`, `kernel/request_order.rs`) with almadar-std (`net/atoms/std-app-route.lolo`, `cli/atoms/std-program-host.lolo`). By reading; the 409 case of the same class was seen on /chat and is fixed (almadar-std 3f02e0425). Prevention rung: none in validate; a port test with every connection held.
   Severity: medium. Root cause: one-off. Pillar: 2. Evidence: latent. Validate-preventable: no.
 
-- **G-ORBITAL-CORE-760** [mechanical] — Carried rows of a server-run trait are still folded into the host's rows. EXEC-DIST-11 says a stateful host keeps its own value for every field no step of the client writes (marked "Phase 8: code pending"); the code folds every field the browser reads or writes (`kernel/client_leg.rs` `browser_held`, `narrow_to_browser_held`, `seed_leg`). Owner: orbital-core runtime. Symptom (by reading, not reproduced): a field the browser only reads and a server guard reads is set by the client (`entityByTrait: {Order: {status: "approved"}}`), so the guard judges the client's value. The target's own row on a leg needs an owner ruling; rows of other server-run traits can be dropped now. Related: G-ORBITAL-CORE-690 (rows of traits the gate did not admit), G-ORBITAL-CORE-746 (the row choosing the instance). Reproduction: none run. Prevention rung: (3) a kernel test with a read-only field, beside `a_stateful_leg_keeps_the_fields_the_browser_never_held`.
-  Pillar: 1. Severity: high.
-  Root cause: one-off.
-  Evidence: latent.
-  Validate-preventable: no.
+
 - **G-ORBITAL-CORE-761** [architectural] — Direct item doors still judge leaving rows in place, so where a `@read` names `@held` over a store-bound entity they refuse instead of waiting: `EmbeddedServer::live_item_for_client` (`live_item_to`; exported by the wasm and napi bridges), guest live items (`kernel/guests/ticks.rs`, `live_item_to_minted_by`) and the guest answer exit. c3bddddd makes direct answers, their stream items and `live_publish` wait; these doors were not moved. Owner: orbital-core. Symptom: by reading the call sites; that each refuses on a host-answered store is inferred. Reproduction (not run): the `exec_store_held_driver` program, a member's row pushed through `live_item_for_client`. Prevention rung: (3) kernel parity over a deferring store-bound `@held` read.
   Pillar: 2. Severity: high.
   Root cause: one-off.
@@ -1145,12 +1141,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-764** [mechanical] — A browser's message to a waiting shared (program-wide) part is dropped instead of held (EXEC-QUEUE-14). A posted delivery whose listen has no `per` key takes the seed path (`kernel/dispatch_run/units.rs`, `Stage::Scopes`), which releases held mail and never postpones; only `step_unit` calls `postpone_message`. Second occurrence, spec reading needed (the mark is deliberate in code and EXEC-QUEUE-14 never postpones completions): `kernel/cascade.rs` marks every listener item of a completion-fired emit `completion`, so another trait's listener is never held for a persist or fetch success. Owner: orbital-core runtime. Reproduction (by reading; tests drafted, not run): a boot-page trait in `asked`, then a client leg its `ready` state would take; no answer and nothing held. Fix: one postpone helper used by both paths. Removing the `busy` refusals in std (the root entry on shared atoms) depends on this one. Prevention rung: (3) kernel tests through the client leg; a single-trait replay cannot tell held from dropped.
-  2026-12-28: a delivery the browser posts is held and stepped later as its sender (`a_posted_browser_delivery_its_receiver_cannot_take_yet_is_held_and_then_stepped`). Left: whether an emit made by a completion waits too (owner), and a held item sent a second time loses its `when`.
-  Pillar: 1. Severity: high.
-  Root cause: one-off.
-  Evidence: finding.
-  Validate-preventable: no.
+- **G-ORBITAL-CORE-764** [owner-decision] — An emit made by a completion is never held for a waiting listener: `kernel/cascade.rs` marks every listener item of a completion-fired emit `completion`, so another trait's listener that cannot take it yet misses a persist or fetch success (EXEC-QUEUE-14 never postpones completions; whether that covers the listeners of their emits is the owner's reading). A posted browser delivery is now held and judged by its `when` again (`a_posted_browser_delivery_its_receiver_cannot_take_yet_is_held_and_then_stepped`, `a_browser_delivery_held_twice_is_still_judged_by_its_listens_when`). Owner: orbital-core runtime. Reproduction: by reading. Prevention rung: (3) a kernel test with a busy listener of a completion-fired emit. Pillar: 1. Severity: high. Root cause: one-off. Evidence: finding. Validate-preventable: no.
 
 - **G-ORBITAL-CORE-765** [architectural] — A followed schedule records no entry for a store driver's turns, though the order messages reach a driver's process decides which reads are shared and the order of serial writes. Owner: orbital-core runtime (`kernel/owners/mailbox.rs` `records`). Symptom: a recorded run cannot say or replay the order a driver took its asks in, and parity compares no such fact. Reproduction: by reading; follow a schedule over a program with a `store:` driver and read the recorded entries. Prevention rung: (3) the verifiers, parity comparing driver entries once the `.lolo` kernel has a driver process.
   Pillar: 2. Severity: medium.
@@ -1222,11 +1213,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-780** [owner-decision] — A request refused `SESSION_ENDED` after its ask already ran may be sent, and run, a second time. Owner: orbital-core runtime (`embed/server.rs` `drop_ended_flights` / `missing_flight`, `client/client_kernel/port.rs` revival). Symptom (by reading, not reproduced): a payment, send or model call made twice, because the client revives the session and posts the request again under a new order number, which `REQUEST_STALE` does not stop. Reached only by a forced session end while a request is parked (`free_session`, or a `proc/submit` that ends a Session process); no shipped caller of the first was found. The served Rust shell's parked path was not checked. Question for the owner: may a refusal that follows a run carry its own code beside `SESSION_ENDED` (a wire code and an EXEC-DIST-19 sentence)? Prevention rung: (3) an embedded-server test counting the ask across the retry, with an admission refusal as control.
-  Pillar: 2. Severity: high.
-  Root cause: one-off.
-  Evidence: finding.
-  Validate-preventable: no.
+
 - **G-ORBITAL-CORE-781** [mechanical] — Some row removals are never told to a viewer, so a page keeps showing a deleted row until it fetches again. Owner: orbital-core runtime. Occurrences (by reading, nothing run): (1) `seal_pushed` (`kernel/client_leg.rs`) takes the removed-row list in `frame_writes` and then seals only if a client takes the push; (2) `drop_refused_frame` (`kernel/dispatch_scope.rs`) puts a removal on a row or driver record, which no seal takes; (3) a keyed row the program holds and a viewer's page shows goes to the program's list, which no viewer takes. Occurrence (3) needs a design: the program would have to message each viewer's process. Reproduction: none run. Prevention rung: (3) a kernel test with two viewers that deletes a shown row, with the deleting viewer as control.
   Pillar: 3. Severity: medium.
   Root cause: one-off.
@@ -1309,7 +1296,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Validate-preventable: no.
 - **G-ORBITAL-CORE-798** [architectural] — A row given to a viewer is judged in places that cannot wait for a store, so an `@held` membership a store driver keeps is never answered there and the row is withheld from a member too (EXEC-STORE-4). Owner: orbital-core runtime. The asker's own copies of a saved row were cured on 2026-12-28: the saving step judges and may wait (`kernel/drawing.rs` `saves_refused`; seen on a real server, 464 refusals on a chat page). Left, by reading, nothing run: (1) a `per` row of its own process on a driver-kept entity read under `@held`: the seal of the answer and the page opening judge it in place (`kernel/view_record.rs` `frame_writes`, `cut_hidden_rows`, `withhold_hidden`), so its frames, states and emits are withheld; (2) the push of a watched row waits for its verdicts, then `watched_drawing` / `redrawn` judge its payload and `let`s again in place (`kernel/drawing.rs`, `kernel/live.rs`), so a member gets no drawing. No std or behaviors program has such a row (text scan 2026-12-28). Fix: the stepping run judges what it leaves, as it does its saves, and the opening of a page collects its rows and judges them in one read that may wait. Prevention: `step_tests/exec_store_held_driver.rs` with a `per` trait over a driver-kept entity; a type that lets only a run that can wait make a verdict. Severity: medium. Root cause: one-off. Pillar: 1. Evidence: finding. Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-799` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
+Next code: `G-ORBITAL-CORE-800` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
 
 - **G-ORBITAL-CORE-734** [architectural] — A committed `kernel/submit` step silently drops the request's `entity` seed. Owner: orbital-core runtime. `frame_isolated_step` records `frame.entity` only as `before` and returns at `if frame.keep` (`kernel/kernel_introspect.rs`), ahead of `restore_trait`. Symptom: the `.lolo` kernel steps an attached guest with `{ commit: request + entity }` (`std-kernel-dispatch.lolo`), so seeded fields are lost, the step runs on the guest's stored row and no refusal says so. Reproduction: a one-case probe 2026-12-26 with seeded `keys`/`expiresAt`: the answer's `before` holds them, its `entity` does not. Fix needs a ruling: a commit applies `entity`, or refuses it by name. Related: G-STD-895. Prevention rung: (3) verifiers: a commit with a seed whose outcome depends on it.
   Pillar: none. Severity: medium.
@@ -1608,11 +1595,7 @@ Next code: `G-ORBITAL-CORE-799` (748 to 751, 755 and 756 are taken by drafts tha
   Evidence: finding.
   Validate-preventable: no.
 
-- **G-ORBITAL-CORE-616** [architectural] — A program that delivers to its OWN hook with an unkeyed `program/dispatch { inbound }`, where the handler's answer needs a later turn of the asking process (a keyed I/O completion), appears never to return: admission refuses `Dispatch`/`Completion` while the process is asking (`kernel/owners/admission.rs` `admits_under_hold`), and the children are sent `DoesNotWait`, so no wait cycle is seen or refused. It should be refused as a self-wait (EXEC-CONC-14), never hang. Found by reading on 2026-12-23 while repairing a shell test; not proven by a run. Proof owed: a kernel test in `kernel/dispatch_own.rs`: a program's unkeyed inbound delivery to its own hook whose handler answers after a keyed ask ends with a self-wait refusal inside 5 s. A hook into a hosted guest runs on another kernel and is not affected. Owner: orbital-core.
-  Pillar: 2. Severity: high.
-  Root cause: one-off.
-  Evidence: finding.
-  Validate-preventable: no.
+- **G-ORBITAL-CORE-616** [architectural] — What is left of a program delivering to its own hook from the step that must answer it. The unkeyed delivery whose answer waits in the asking process is refused (EXEC-CONC-14; `an_unkeyed_delivery_to_its_own_late_answering_hook_is_refused_as_a_self_wait`). Left (by reading, nothing run), still able to hang: a keyed `program/dispatch { inbound }` made inside the handler; a completion held by `completion_waits` rather than by the hold; a crossing delivery held back; the embedded server's door. No test covers the completion count or `release_held_back`, and the EXEC-CONC-14 sentence is not written. Owner: orbital-core runtime (`kernel/owners`, `kernel/mount_barrier.rs`). Reproduction: none run. Prevention rung: a kernel test per case in `kernel/dispatch_own.rs`. Pillar: 2. Severity: medium. Root cause: one-off. Evidence: finding. Validate-preventable: no.
 
 - **G-ORBITAL-CORE-623** [owner-decision] — A row of an entity that a program only `expects` (no definition, so no policy) is delivered to any client unjudged: `read_gate` answers `Unscoped` for it (`crates/runtime/src/stores/entity_access.rs` ~:1303) and `retain_readable_by` returns the rows unchanged (`crates/runtime/src/kernel/viewer_scope.rs` ~:752). Reached when an atom runs on its own (the playground); a composed app binds the expectation to a real entity with its policies. Owner: `orbital-core` (read gate). Pillar: 3. Severity: medium. Root cause: one-off. Evidence: finding. Validate-preventable: no.
   Owner question: should such rows be withheld (deny by default), which empties lists of atoms opened alone, or stay as they are. Parity is held by `an_expected_entity_row_in_a_typed_emit_field_is_judged_like_its_list_field`. Found 2026-12-23 while fixing the registration refusal of an emit field typed with an expected entity (`an_emit_field_typed_with_an_expected_entity_registers`).
@@ -1928,12 +1911,7 @@ Next code: `G-ORBITAL-CORE-799` (748 to 751, 755 and 756 are taken by drafts tha
   Evidence: observed.
   Validate-preventable: no.
 
-- **G-ORBITAL-CORE-593** [owner-decision] — Ticks of rows mailed to another scheduler (keyed server-endpoint traits, deadline rows armed by a viewer session) never reach the tick relay: `drive_owned` reports `due_tick: None` (EXEC-TICK-7). Owner: orbital-core runtime (tick relay). Symptom: peers get no notice of those ticks; fixing it sends them a notice they do not get today. Reproduction: by reading. Prevention rung: a host twin test that a tick of a mailed row is relayed.
-  Pillar: 2. Severity: high.
-  Root cause: one-off.
-  Evidence: finding.
-  Validate-preventable: no.
-  2026-12-23 severity re-judged by one rubric, medium to high: Peers never notified of keyed or deadline ticks, so live screens stay stale; by reading.
+- **G-ORBITAL-CORE-593** [mechanical] — No test shows that the tick of a keyed (`per`) server-endpoint row mailed to another scheduler reaches the tick relay. By reading, the code now carries the fired tick's session on the mailed message (`MailedTick`, kernel/owners/run.rs, process_drive.rs); the session-armed deadline row is covered by `a_session_armed_deadline_row_ticks_emit_reaches_that_sessions_client`. Owner: orbital-core runtime (tick relay). Prevention rung: a host twin test that a tick of a mailed keyed row is relayed. Pillar: 2. Severity: medium. Root cause: one-off. Evidence: finding. Validate-preventable: no.
 
 - **G-ORBITAL-CORE-594** [owner-decision] — `@user` in a scheduled tick's guard is the mounting session's user, while EXEC-FIELD-3 says a program-session tick reads the anonymous viewer: spec and code disagree. Owner: orbital-core runtime (tick viewer) with `docs/Almadar_Execution_Semantics.md`. Reproduction: the two-session pair in `exec_tick::server_tick` passes against the code's behavior. Prevention rung: a test that states the ruled viewer.
   Pillar: 3. Severity: medium.
@@ -2043,11 +2021,7 @@ Next code: `G-ORBITAL-CORE-799` (748 to 751, 755 and 756 are taken by drafts tha
   Evidence: observed.
   Prevention rung: (3) a kernel test that persists through a store driver and reads a second connection's stream; if an external event is required, (2) a lint on a listener of another session's internal event.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-746** [architectural] — Which process a carried request steps is taken from the client's row: `seed_carried_request` (`runtime/src/kernel/client_leg.rs:1746`) uses the target trait's carried `id` as the request's instance id when the request names no `entity_id`, and `seed_leg` skips such a row only for a persisted `[shared]` entity. A persisted, unshared trait that declares no `per` key is then stepped as a second instance under the row's id (EXEC-OWNER: which process owns an instance is declared). Symptom (observed): Project Friday's Start timer was lost whenever the page mounted once, because the web client carried the row (worked around on the web by 4e9b83ea, which stops the carry). Reproduction: post a leg with `targetTrait` and `entityByTrait[target].id` to a stateful or stateless host for such a trait; none run here. Owner: orbital-core runtime. Prevention rung: (3) parity, comparing the instance a delegated leg steps.
-  Pillar: 1. Severity: high.
-  Root cause: one-off.
-  Evidence: observed.
-  Validate-preventable: no.
+
 - **G-ORBITAL-CORE-747** [mechanical] — Placement of a `persist batch` reads only its ops: `effect_site` (`base/contract/runs_on.rs:252-258`) calls `batch_placement(ops)`, which answers `Undetermined`, so server, for ops built at run time, and never reads the `targets` the batch declares (`batch_declared_targets`, `base/contract/persist_batch.rs:386`, which the effect parser and entity slots do read). Symptom: a batch whose declared targets are all browser-stored counts as server work, so a page with no server cannot run the step. Reproduction: by reading; `std-seed-instances`' batch is built at run time. Owner: orbital-core base (placement), with the lints that read `effect_placements`. Prevention rung: (2) validate reads the same placement, so it moves with the fix; a `runs_on` test with a literal `targets`.
   Pillar: 3. Severity: medium.
   Root cause: one-off.
@@ -2058,4 +2032,6 @@ Next code: `G-ORBITAL-CORE-799` (748 to 751, 755 and 756 are taken by drafts tha
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
+
+- **G-ORBITAL-CORE-799** [owner-decision] — Past 64 held messages an instance drops the oldest without a word to anyone: it is only counted (`kernel/dispatch_scope.rs` `postpone`, `kernel/dispatch_run/units.rs`, `POSTPONED_BOUND`), so its sender gets no answer and no failure. EXEC-QUEUE-14 states drop-and-count; telling the sender needs an owner ruling. Owner: orbital-core runtime. Symptom (by reading): with 65 waiting calls on one shared part (a save slot, an HTTP request) one is lost silently. Reproduction: by reading. Prevention rung: none in validate; a kernel test of what the 65th sender hears. Pillar: 1. Severity: high. Root cause: one-off. Evidence: latent. Validate-preventable: no.
 
