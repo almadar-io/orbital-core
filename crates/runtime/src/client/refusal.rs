@@ -121,6 +121,7 @@ mod tests {
         assert_eq!(refusal_of_answer(409, r#"{"code":"SESSION_ENDED"}"#), HostRefusal::SessionEnded { reason: "the session ended".to_string() });
     }
 
+    // EXEC-DIST-22.
     #[test]
     fn only_a_missing_answer_or_an_unstated_server_fault_is_no_answer() {
         let refused = |status, body: &str| got_no_answer(&BridgeError::Refused { status, body: body.to_string() });

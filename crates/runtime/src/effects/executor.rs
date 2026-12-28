@@ -76,6 +76,11 @@ pub trait PersistenceHandler: Send + Sync {
     /// context ([`crate::entity_access::bind_held_persist`]); `Err` is a read still awaited. A handler that holds no
     /// store of memberships answers [`crate::entity_access::without_memberships`].
     fn bind_held_read<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault>;
+    /// [`Self::bind_held_read`] as the `planned` writes of an atomic batch leave the memberships. A handler that cannot
+    /// read them so leaves a rule that reads `@held` unjudged.
+    fn bind_held_over<'a>(&self, directives: &[&Value], _planned: &[&RowWriteOp], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
+        Ok(crate::entity_access::without_memberships(directives, ctx))
+    }
 }
 
 /// Why a fetch did not answer. `Denied` is a read the declared access refuses (EXEC-FETCH-3: the failure completion

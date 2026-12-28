@@ -156,6 +156,8 @@ pub struct ClientCore {
     pub trail: Vec<crate::client::client_kernel::Crumb>,
     /// The kernel opened the host's own sign-in screen, with the path to return to; the host takes it.
     pub sign_in: Option<Option<String>>,
+    /// Where the kernel's traced hops go; the host sets it, and a client started afresh keeps it.
+    pub on_traced: Option<TracedSink>,
     asked: HashMap<u64, Asked>,
     awaiting_by_input: HashMap<u64, Vec<u64>>,
     next_wake_ms: Option<u64>,
@@ -168,6 +170,9 @@ pub struct ClientCore {
     /// What was last posted of each trait's output: absent when nothing was.
     shown_reported: HashMap<String, TraitOutput>,
 }
+
+/// Hears each batch of hops the client's kernel traced (a program with a `trace`).
+pub type TracedSink = Arc<dyn Fn(&crate::kernel::HopBatch) + Send + Sync>;
 
 /// What an input posted to the port was, for painting its outs.
 enum Asked {
@@ -278,6 +283,7 @@ impl ClientCore {
             route_params: ValueMap::default(),
             trail: Vec::new(),
             sign_in: None,
+            on_traced: None,
             asked: HashMap::new(),
             awaiting_by_input: HashMap::new(),
             next_wake_ms: None,
@@ -321,6 +327,7 @@ impl ClientCore {
         let Some(driver) = self.driver.take() else { return };
         let mut next = Self::over(self.schema.clone(), driver.afresh());
         next.leaving = std::mem::take(&mut self.leaving);
+        next.on_traced = self.on_traced.take();
         if driver.bridge().is_some() {
             let client = driver.port().kernel().embedded().client_id();
             let asked = driver.rest(self.now_ms()).into_iter().filter_map(|work| match work {
@@ -675,6 +682,11 @@ impl ClientCore {
                 self.next_wake_ms = if picture { Some(now_ms) } else { in_ms.map(|ms| now_ms.saturating_add(ms)) };
             }
             ClientOut::Entered { .. } => {}
+            ClientOut::Traced { batch } => {
+                if let Some(told) = &self.on_traced {
+                    told(&batch);
+                }
+            }
             other => tracing::debug!(target: "almadar::client", out = ?other, "port out with nothing to paint"),
         }
     }

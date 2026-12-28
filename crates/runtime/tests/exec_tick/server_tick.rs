@@ -677,8 +677,11 @@ fn pinger() -> OrbitalSchema {
 
 fn hits(rows: &[&str]) -> usize {
     let server = EmbeddedServer::new(pinger(), crate::support::SCHEDULER).unwrap();
-    drive(&server, start("Pinger"), rows);
-    emitted(&drive(&server, tick("Pinger", None), rows)).iter().filter(|event| **event == "HIT").count()
+    // Both requests are one session's: an unnamed one is a visitor of its own.
+    support::mount_session(&server, "Board", "tab-1");
+    let of_tab = |request: EventRequest| EventRequest { client_id: Some("tab-1".to_string()), ..request };
+    drive(&server, of_tab(start("Pinger")), rows);
+    emitted(&drive(&server, of_tab(tick("Pinger", None)), rows)).iter().filter(|event| **event == "HIT").count()
 }
 
 #[test]

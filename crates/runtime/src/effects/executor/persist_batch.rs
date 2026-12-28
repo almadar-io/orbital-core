@@ -3,10 +3,16 @@
 use super::*;
 use crate::entity_access::{AccessDenied, Denied};
 
+/// Whether `directives` read `@held` of an entity one of `writes` changes.
+fn changes_held<'a>(directives: &[&Value], writes: impl Iterator<Item = &'a PreparedWrite> + Clone) -> bool {
+    crate::entity_access::held_entities(directives).any(|held| writes.clone().any(|p| p.entity_type == held))
+}
+
 impl EffectExecutor {
     /// Decide how one evaluated persist is sent to the store: as a conditional write (`Push`), refused here
     /// before any I/O (`Refused`, the failed result), or through the read-then-write path (`Legacy`).
-    pub(super) fn prepare_push(&self, push: PushArgs<'_>, ctx: &BindingContext, view: &mut RunRows) -> PersistPrep {
+    /// `planned` is the atomic batch's earlier writes, none landed yet; a run passes none, having flushed them.
+    pub(super) fn prepare_push(&self, push: PushArgs<'_>, ctx: &BindingContext, view: &mut RunRows, planned: &[PreparedWrite]) -> PersistPrep {
         let PushArgs { operation, entity_type, resolved_data, id, effect } = push;
         let legacy = |reason: &str| {
             tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_FETCH, entity = %entity_type, operation = ?operation, reason, "kernel.write.per-op");
@@ -20,7 +26,13 @@ impl EffectExecutor {
         let held_rules = policies.map_or_else(Vec::new, |policies| crate::entity_access::held_rules_of(policies, operation));
         let mut directives = policies.map_or_else(Vec::new, |policies| crate::entity_access::directives_of(policies, operation));
         directives.extend(&held_rules);
-        let bound = match persistence.bind_held_read(&directives, ctx) {
+        let read = if !planned.is_empty() && changes_held(&directives, planned.iter()) {
+            let ops: Vec<&RowWriteOp> = planned.iter().map(|p| &p.op).collect();
+            persistence.bind_held_over(&directives, &ops, ctx)
+        } else {
+            persistence.bind_held_read(&directives, ctx)
+        };
+        let bound = match read {
             Ok(bound) => bound,
             Err(fault) => {
                 let (message, code) = Self::refusal(Denied::Unjudged(AccessDenied(fault.to_string())));
@@ -151,7 +163,7 @@ impl EffectExecutor {
         let held_rules = crate::entity_access::held_rules_of(policies, operation);
         let mut directives = crate::entity_access::directives_of(policies, operation);
         directives.extend(&held_rules);
-        crate::entity_access::held_entities(&directives).any(|held| pending.iter().any(|(_, p)| p.entity_type == held))
+        changes_held(&directives, pending.iter().map(|(_, p)| p))
     }
 
     /// The persist result of the outcome the store answered for a prepared write.
@@ -272,7 +284,7 @@ impl EffectExecutor {
                 id: id.as_deref(),
                 effect: result_effect.clone(),
             };
-            match self.prepare_push(push, ctx, &mut run_rows) {
+            match self.prepare_push(push, ctx, &mut run_rows, &[]) {
                 PersistPrep::Push(mut prepared) if matches!(prepared.effect, Effect::Persist { before: true, .. }) => {
                     // Alone in its batch, behind the row it replaces.
                     let key = (prepared.operation != PersistOperation::Create).then(|| prepared.row_id.clone());
@@ -520,7 +532,7 @@ impl EffectExecutor {
                 id: b.row_id.as_deref(),
                 effect: op_effect(b),
             };
-            match self.prepare_push(push, ctx, &mut batch_rows) {
+            match self.prepare_push(push, ctx, &mut batch_rows, &prepared) {
                 PersistPrep::Push(p) => prepared.push(*p),
                 PersistPrep::Refused(refused) => {
                     let detail = refused.error.clone().unwrap_or_else(|| "not executed".to_string());

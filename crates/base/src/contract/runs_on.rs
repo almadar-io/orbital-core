@@ -514,7 +514,15 @@ pub fn serves_only_protocol_pages(orbital: &Value) -> bool {
         && !orbital
             .get("traits")
             .and_then(Value::as_boxed_list)
-            .is_some_and(|traits| traits.iter().any(|t| t.get("dispatch").and_then(Value::as_str) == Some("client")))
+            .is_some_and(|traits| traits.iter().any(|t| trait_fact(t, "dispatch").and_then(Value::as_str) == Some("client")))
+}
+
+/// A trait's `key` in either wire form: flat, or a bound use's `binding` over its shared `body`.
+fn trait_fact<'a>(trait_def: &'a Value, key: &str) -> Option<&'a Value> {
+    match (trait_def.get("binding"), trait_def.get("body")) {
+        (Some(binding), Some(body)) => binding.get(key).or_else(|| body.get(key)),
+        _ => trait_def.get(key),
+    }
 }
 
 /// [`serves_only_protocol_pages`] read from the typed orbital, for a kernel that holds the schema and builds no value
@@ -576,9 +584,8 @@ fn orbital_name(orbital: &Value) -> &str {
 }
 
 fn is_listed_trait(owner: &str, trait_def: &Value, listed: &ListedTraits) -> bool {
-    trait_def.get("id").and_then(Value::as_str).is_some_and(|id| listed.ids.contains(id))
-        || trait_def
-            .get("name")
+    trait_fact(trait_def, "id").and_then(Value::as_str).is_some_and(|id| listed.ids.contains(id))
+        || trait_fact(trait_def, "name")
             .and_then(Value::as_str)
             .is_some_and(|name| listed.names.contains(name) || listed.names.contains(&format!("{owner}.{name}")))
 }
@@ -1147,6 +1154,53 @@ mod tests {
         ] });
         let client = client_program(v(program)).expect("a client program");
         client.get("orbitals").and_then(Value::as_boxed_list).expect("orbitals").len()
+    }
+
+    fn bound_use(body: serde_json::Value, binding: serde_json::Value) -> serde_json::Value {
+        let mut full = serde_json::json!({ "name": "Body", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [] } });
+        for (key, value) in body.as_object().expect("body keys") {
+            full[key.as_str()] = value.clone();
+        }
+        serde_json::json!({ "body": full, "binding": binding })
+    }
+
+    fn kept_traits_beside(page_entry: serde_json::Value, served: serde_json::Value) -> usize {
+        let program = serde_json::json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/", "traits": [page_entry] }], "traits": [] },
+            { "name": "Creds", "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [served] }
+        ] });
+        let client = client_program(v(program)).expect("a client program");
+        let orbitals = client.get("orbitals").and_then(Value::as_boxed_list).expect("orbitals");
+        orbitals.iter().skip(1).filter_map(|o| o.get("traits").and_then(Value::as_boxed_list)).map(<[Value]>::len).sum()
+    }
+
+    #[test]
+    fn a_bound_trait_a_page_lists_is_kept_by_the_name_and_id_its_use_states() {
+        use serde_json::json;
+        let renamed = bound_use(json!({ "id": "atom" }), json!({ "name": "Policy", "id": "t-use" }));
+        assert_eq!(kept_traits_beside(json!({ "ref": "Policy" }), renamed.clone()), 1);
+        assert_eq!(kept_traits_beside(json!({ "refId": "t-use" }), renamed.clone()), 1);
+        assert_eq!(kept_traits_beside(json!({ "ref": "Body" }), renamed.clone()), 0, "control: the use renamed it");
+        assert_eq!(kept_traits_beside(json!({ "refId": "atom" }), renamed), 0, "control: the use has its own id");
+        assert_eq!(kept_traits_beside(json!({ "ref": "Body" }), bound_use(json!({}), json!({}))), 1, "a use that renames nothing keeps the body's name");
+    }
+
+    #[test]
+    fn a_bound_traits_dispatch_answers_as_its_typed_orbital_does() {
+        use serde_json::json;
+        let cases = [
+            (json!({}), json!({ "dispatch": "client" }), false),
+            (json!({ "dispatch": "client" }), json!({}), false),
+            (json!({ "dispatch": "client" }), json!({ "dispatch": "server" }), true),
+            (json!({}), json!({}), true),
+        ];
+        for (body, binding, expected) in cases {
+            let json = json!({ "name": "O", "entity": { "name": "E", "fields": [] }, "pages": [{ "name": "Boot", "protocol": "boot", "path": "boot" }], "traits": [bound_use(body, binding)] });
+            let typed: crate::schema::Orbital = from_json_value(&json).expect("an orbital");
+            assert_eq!(orbital_serves_only_protocol_pages(&typed), expected, "{json}");
+            let value = crate::value_serialize::to_value(&typed).expect("a value");
+            assert_eq!(serves_only_protocol_pages(&value), expected, "the value of the same orbital agrees: {json}");
+        }
     }
 
     #[test]

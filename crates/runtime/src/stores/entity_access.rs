@@ -24,6 +24,7 @@ use orbital_core_base::shared_entity::SharedEntity;
 use orbital_core_base::value::Value;
 use std::collections::HashMap;
 use crate::kernel::reads_root;
+use crate::row_query::RowWriteOp;
 
 /// Every literal an expression compares against `@user.<field>` (any field),
 /// keyed by field name — the `SExpression` twin of `orbital-compiler`'s
@@ -1417,6 +1418,49 @@ fn memberships_of(source: &dyn crate::entity_source::EntitySource, entity: &str,
     }
 }
 
+/// `rows`, the viewer's stored rows of an entity, as the `planned` writes not yet landed leave them.
+fn after_writes(
+    rows: &mut Vec<Value>,
+    planned: &[&RowWriteOp],
+    source: &dyn crate::entity_source::EntitySource,
+    (entity, identity_field, viewer): (&str, &str, &Value),
+) -> Result<(), String> {
+    use crate::row_query::{apply_write, touched_ids, CreateIds, RowTable};
+    use orbital_core_base::row_set::{row_field, same_value};
+    let writes = || planned.iter().filter(|op| op.entity_type() == entity);
+    if writes().next().is_none() {
+        return Ok(());
+    }
+    let touched: Vec<String> = writes().flat_map(|op| touched_ids(op)).collect();
+    let mut table = RowTable::default();
+    for id in &touched {
+        if let Some(row) = source.find(entity, id)? {
+            table.insert(id.clone(), row);
+        }
+    }
+    let mut vocabulary = orbital_core_base::intern::KeyVocabulary::default();
+    for op in writes() {
+        // A write the store would refuse fails the whole batch there.
+        apply_write(&mut table, op, &mut CreateIds::Strict, &mut vocabulary);
+    }
+    let own = |row: &Value| row_field(row, identity_field).as_deref().is_some_and(|value| same_value(value, viewer));
+    rows.retain_mut(|row| {
+        let Some(id) = row_field(row, "id").and_then(|id| id.as_str().map(str::to_string)) else { return true };
+        if !touched.contains(&id) {
+            return true;
+        }
+        match table.shift_remove(&id).filter(|next| own(next)) {
+            Some(next) => {
+                *row = (*next).clone();
+                true
+            }
+            None => false,
+        }
+    });
+    rows.extend(table.values().filter(|row| own(row)).map(|row| (**row).clone()));
+    Ok(())
+}
+
 /// EXEC-FIELD-5: binds `@held.<Entity>.<field>` for the access directive `policy`: the `<field>` values, without
 /// repeats and in the store's order, over the viewer's own rows of `<Entity>`, where the viewer's own rows are those
 /// whose one relation field to the `[identity]` entity (`identity_fields`, entity name to field name) is `@user.id`.
@@ -1434,12 +1478,13 @@ pub fn resolve_held(
     source: &dyn crate::entity_source::EntitySource,
     ctx: &BindingContext,
 ) -> Result<BindingContext, String> {
-    resolve_memberships(policy, identity_fields, source, ctx).map(|(bound, _)| bound).map_err(|waiting| waiting.message)
+    resolve_memberships(policy, &[], identity_fields, source, ctx).map(|(bound, _)| bound).map_err(|waiting| waiting.message)
 }
 
 /// [`resolve_held`] with the first membership read that failed; `Err` is a membership read still awaited.
 fn resolve_memberships(
     policy: &Value,
+    planned: &[&RowWriteOp],
     identity_fields: &HashMap<String, String>,
     source: &dyn crate::entity_source::EntitySource,
     ctx: &BindingContext,
@@ -1463,7 +1508,9 @@ fn resolve_memberships(
                 fault.get_or_insert_with(|| ReadFault { entity: entity.clone(), message: "no relation field to the identity entity".into() });
                 None
             }
-            (Some(viewer), Some(field)) => match memberships_of(source, entity, field, viewer) {
+            (Some(viewer), Some(field)) => match memberships_of(source, entity, field, viewer).and_then(|mut rows| {
+                after_writes(&mut rows, planned, source, (entity, field, viewer)).map(|()| rows)
+            }) {
                 Ok(rows) => Some(rows),
                 // A read still awaited is no failure: nothing to log, the step parks.
                 Err(_) if source.awaiting() => {
@@ -1594,12 +1641,13 @@ pub fn bind_held_read<'a>(
     source: &dyn crate::entity_source::EntitySource,
     ctx: &'a BindingContext,
 ) -> (std::borrow::Cow<'a, BindingContext>, Option<ReadFault>) {
-    bind_memberships(directives, identity_fields, source, ctx)
+    bind_memberships(directives, &[], identity_fields, source, ctx)
         .unwrap_or_else(|waiting| (std::borrow::Cow::Borrowed(ctx), Some(waiting)))
 }
 
 fn bind_memberships<'a>(
     directives: &[&Value],
+    planned: &[&RowWriteOp],
     identity_fields: &HashMap<String, String>,
     source: &dyn crate::entity_source::EntitySource,
     ctx: &'a BindingContext,
@@ -1610,7 +1658,7 @@ fn bind_memberships<'a>(
         return Ok((std::borrow::Cow::Borrowed(ctx), None));
     }
     let named = Value::array(directives.iter().map(|directive| (*directive).clone()).collect::<Vec<Value>>());
-    let (bound, fault) = resolve_memberships(&named, identity_fields, source, ctx)?;
+    let (bound, fault) = resolve_memberships(&named, planned, identity_fields, source, ctx)?;
     Ok((std::borrow::Cow::Owned(bound), fault))
 }
 
@@ -1655,7 +1703,18 @@ pub fn bind_held_persist<'a>(
     source: &dyn crate::entity_source::EntitySource,
     ctx: &'a BindingContext,
 ) -> Result<std::borrow::Cow<'a, BindingContext>, ReadFault> {
-    let (bound, fault) = bind_memberships(directives, identity_fields, source, ctx)?;
+    bind_held_planned(directives, &[], identity_fields, source, ctx)
+}
+
+/// [`bind_held_persist`] with the memberships read as the `planned` writes of an atomic batch leave them.
+pub fn bind_held_planned<'a>(
+    directives: &[&Value],
+    planned: &[&RowWriteOp],
+    identity_fields: &HashMap<String, String>,
+    source: &dyn crate::entity_source::EntitySource,
+    ctx: &'a BindingContext,
+) -> Result<std::borrow::Cow<'a, BindingContext>, ReadFault> {
+    let (bound, fault) = bind_memberships(directives, planned, identity_fields, source, ctx)?;
     Ok(match fault {
         Some(fault) => std::borrow::Cow::Owned(carrying(bound.into_owned(), fault)),
         None => bound,

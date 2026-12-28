@@ -456,7 +456,8 @@ fn a_members_row_step_is_answered_with_the_row_it_left() {
 #[test]
 fn control_a_non_members_row_step_is_answered_with_none_of_the_row() {
     let told = row_step_answer("bob");
-    assert!(!told.contains("SAID") && !told.contains("news"), "{told}");
+    // His own step's effect list names the emit; the event itself and the row are withheld.
+    assert!(told.contains(r#""emittedEvents":[]"#) && !told.contains("news"), "{told}");
 }
 
 #[test]

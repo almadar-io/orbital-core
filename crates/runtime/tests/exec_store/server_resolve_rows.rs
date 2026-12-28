@@ -364,13 +364,21 @@ fn leaving_server() -> (EmbeddedServer, std::sync::Arc<InMemoryEntityCache>) {
         "name": "ChannelMember", "persistence": "persistent",
         "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" },
                    { "name": "member", "type": "relation", "relation": { "entity": "TestPrincipal", "cardinality": "one" } }],
-        "delete_policy": true,
-        "access_waivers": { "read": "test fixture", "create": "test fixture", "update": "test fixture" }
+        "create_policy": true, "delete_policy": true,
+        "access_waivers": { "read": "test fixture", "update": "test fixture" }
     }]);
     orbital["traits"][0]["stateMachine"]["transitions"] = json!([
         arm("LEAVE_AND_CLOSE", json!([leave.clone(), close.clone()])),
         arm("LEAVE", json!([leave])),
-        arm("CLOSE", json!([close]))
+        arm("CLOSE", json!([close])),
+        arm("BATCH_LEAVE_AND_CLOSE", json!([["persist", "batch", [
+            ["delete", "ChannelMember", "m1"], ["update", "Ticket", "t1", { "status": "closed" }]]]])),
+        arm("BATCH_OTHER_LEAVES_AND_CLOSE", json!([["persist", "batch", [
+            ["delete", "ChannelMember", "m2"], ["update", "Ticket", "t1", { "status": "closed" }]]]])),
+        arm("BATCH_JOIN_AND_CLOSE", json!([["persist", "batch", [
+            ["create", "ChannelMember", { "id": "m3", "channel": "c2", "member": "ann" }], ["update", "Ticket", "t2", { "status": "closed" }]]]])),
+        arm("BATCH_MOVE_AND_CLOSE", json!([["persist", "batch", [
+            ["update", "Ticket", "t1", { "channel": "c2" }], ["update", "Ticket", "t1", { "status": "closed" }]]]]))
     ]);
     let store = std::sync::Arc::new(InMemoryEntityCache::new());
     let server = EmbeddedServer::with_source(from_json_value(&program).unwrap(), store.clone() as std::sync::Arc<dyn EntitySource>, orbital_core_runtime::config::HostScheduler::CallingThread).unwrap();
@@ -378,7 +386,9 @@ fn leaving_server() -> (EmbeddedServer, std::sync::Arc<InMemoryEntityCache>) {
     server.kernel().set_write_capabilities("ChannelMember", orbital_core_runtime::row_query::WriteCapabilities::full());
     identity::enable(server.kernel(), &[]);
     store.write("Ticket", "t1", &v(&json!({ "id": "t1", "channel": "c1", "status": "open" }))).unwrap();
+    store.write("Ticket", "t2", &v(&json!({ "id": "t2", "channel": "c2", "status": "open" }))).unwrap();
     store.write("ChannelMember", "m1", &v(&json!({ "id": "m1", "channel": "c1", "member": "ann" }))).unwrap();
+    store.write("ChannelMember", "m2", &v(&json!({ "id": "m2", "channel": "c1", "member": "bob" }))).unwrap();
     crate::support::mount_session(&server, "Main", "ann");
     identity::sign_in_server(&server, "ann", "ann", json!({}));
     (server, store)
@@ -417,6 +427,44 @@ fn a_write_after_the_step_removed_its_own_membership_is_judged_without_it() {
     post_as_ann(&server, &store, "LEAVE_AND_CLOSE");
     assert!(store.read("ChannelMember", "m1").map_or(true, |row| matches!(row.as_ref(), Value::Null)), "control: the membership was removed");
     assert_eq!(status_of_t1(&store), json!("open"), "a non-member updated the ticket");
+}
+
+fn row_is_gone(store: &InMemoryEntityCache, id: &str) -> bool {
+    store.read("ChannelMember", id).map_or(true, |row| matches!(row.as_ref(), Value::Null))
+}
+
+#[test]
+fn an_atomic_batch_judges_a_later_operation_without_the_membership_it_removes() {
+    let (server, store) = leaving_server();
+    post_as_ann(&server, &store, "BATCH_LEAVE_AND_CLOSE");
+    assert_eq!(status_of_t1(&store), json!("open"), "a non-member updated the ticket");
+    assert!(!row_is_gone(&store, "m1"), "a refused batch writes nothing");
+}
+
+#[test]
+fn control_an_atomic_batch_removing_another_members_row_lands_whole() {
+    let (server, store) = leaving_server();
+    post_as_ann(&server, &store, "BATCH_OTHER_LEAVES_AND_CLOSE");
+    assert_eq!(status_of_t1(&store), json!("closed"));
+    assert!(row_is_gone(&store, "m2"));
+}
+
+#[test]
+fn an_atomic_batch_judges_a_later_operation_with_the_membership_it_creates() {
+    let (server, store) = leaving_server();
+    post_as_ann(&server, &store, "BATCH_JOIN_AND_CLOSE");
+    let row = serde_json::to_value(store.read("Ticket", "t2").unwrap().as_ref()).unwrap();
+    assert_eq!(row["status"], json!("closed"), "a member by the batch's own write");
+    assert!(!row_is_gone(&store, "m3"));
+}
+
+#[test]
+fn control_an_atomic_batch_judges_a_second_write_to_a_row_as_the_first_left_it() {
+    let (server, store) = leaving_server();
+    post_as_ann(&server, &store, "BATCH_MOVE_AND_CLOSE");
+    let row = serde_json::to_value(store.read("Ticket", "t1").unwrap().as_ref()).unwrap();
+    assert_eq!(row["status"], json!("open"), "the row had left the viewer's channel");
+    assert_eq!(row["channel"], json!("c1"), "a refused batch writes nothing");
 }
 
 #[test]
