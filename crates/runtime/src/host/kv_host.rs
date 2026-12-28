@@ -14,7 +14,7 @@ use orbital_core_base::json_value::from_json_str;
 use std::prelude::v1::*;
 
 use crate::os_host::{OsHost, OsRequirement};
-use orbital_core_base::kv_wire::{check_request, check_segment, fail, order_scan, BatchOp, KvAction};
+use orbital_core_base::kv_wire::{check_request, check_segment, fail, order_scan, BatchOp, KvAction, KvRequest};
 use orbital_core_base::os::{OsError, OsErrorKind, OsOp};
 use orbital_core_base::str_utils::js_number_string;
 use orbital_core_base::value::{Value, ValueMap};
@@ -118,6 +118,19 @@ impl KvStores {
             namespace: orbital_core_base::sync::RwLock::new(Some((app.to_string(), locale.to_string()))),
             medium: Mutex::new(KvMedium::Directory(state_dir.into(), HashMap::new())),
         }
+    }
+
+    /// The stores of `schema` kept under `state_dir`, named as [`Self::name_program`] names them.
+    pub fn of_program(state_dir: impl Into<PathBuf>, schema: &orbital_core_base::schema::types::OrbitalSchema) -> Self {
+        let medium = Mutex::new(KvMedium::Directory(state_dir.into(), HashMap::new()));
+        let stores = Self { medium, ..Self::default() };
+        stores.name_program(schema);
+        stores
+    }
+
+    /// Answer a `kv/` host-ask of a client kernel, which has already checked the asking orbital's grant (EXEC-DIST-13).
+    pub fn answer_host_ask(&self, op: OsOp, args: &[Value]) -> Result<Value, OsError> {
+        run(op, check_request(op, args)?, self)
     }
 }
 
@@ -417,7 +430,11 @@ pub fn answer(op: OsOp, args: &[Value], host: &OsHost<'_>) -> Result<Value, OsEr
             format!("no kv grant covers {} on store {store:?}", mode.name()),
         ));
     }
-    let stores = &host.handles.kv;
+    run(op, request, &host.handles.kv)
+}
+
+fn run(op: OsOp, request: KvRequest, stores: &KvStores) -> Result<Value, OsError> {
+    let store = request.store.as_str();
     match request.action {
         KvAction::Get { key } => stores.with_table(op, store, |table| {
             Ok(match table.get(&key) {
@@ -507,6 +524,34 @@ mod tests {
         put_a(&stores, "mine");
         std::fs::write(dir.path().join("kv/shop/en/rows.json"), r#"{"a":"changed behind its back"}"#).expect("write");
         assert_eq!(read_a(&stores), Some(Value::string("mine".to_string())));
+    }
+
+    fn asked(stores: &KvStores, name: &str, args: serde_json::Value) -> Result<Value, OsError> {
+        let args: Vec<Value> = from_json_str(&args.to_string()).expect("args");
+        stores.answer_host_ask(op(name), &args)
+    }
+
+    fn program(locales: serde_json::Value) -> orbital_core_base::schema::types::OrbitalSchema {
+        serde_json::from_value(serde_json::json!({ "name": "shop", "typeContractVersion": 1, "locales": locales, "orbitals": [] })).expect("program")
+    }
+
+    #[test]
+    fn a_clients_ask_is_kept_for_the_programs_next_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shop = program(serde_json::json!(["ar", "en"]));
+        asked(&KvStores::of_program(dir.path(), &shop), "kv/put", serde_json::json!(["settings", "game", { "volume": 0.6 }])).expect("put");
+        let next = KvStores::of_program(dir.path(), &shop);
+        let read = asked(&next, "kv/get", serde_json::json!(["settings", "game"])).expect("get");
+        assert_eq!(json_text(&read), r#"{"found":true,"value":{"volume":0.6}}"#);
+        assert!(dir.path().join("kv/shop/ar").is_dir(), "under the program's default locale, whatever the viewer picks");
+        assert_eq!(asked(&next, "kv/put", serde_json::json!(["settings"])).unwrap_err().kind, OsErrorKind::Invalid, "control: a malformed ask");
+    }
+
+    #[test]
+    fn control_a_program_with_no_locale_has_no_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stores = KvStores::of_program(dir.path(), &program(serde_json::json!(null)));
+        assert_eq!(asked(&stores, "kv/get", serde_json::json!(["settings", "game"])).unwrap_err().kind, OsErrorKind::Unsupported);
     }
 
     #[test]
