@@ -421,7 +421,7 @@ impl crate::kernel::Turn<'_> {
 
     /// The credential operands every call form in `list` and its nested lists names, walked once per call list the program holds.
     fn credential_operands(&self, list: &orbital_core_base::value::Shared<Vec<SExpression>>) -> Vec<SExpression> {
-        self.kernel().program_memo.credential_operands_of(list, || self.walk_credential_operands(list))
+        self.kernel().step_memo().credential_operands_of(list, || self.walk_credential_operands(list))
     }
 
     fn walk_credential_operands(&self, list: &orbital_core_base::value::Shared<Vec<SExpression>>) -> Vec<SExpression> {
@@ -505,7 +505,7 @@ impl crate::kernel::Turn<'_> {
         let SExpression::Array(list) = expr else {
             return Ok(orbital_core_base::effect_types::parse_effect(expr)?.map(Arc::new));
         };
-        self.kernel().program_memo.try_effect_of(list, || Ok(orbital_core_base::effect_types::parse_effect(expr)?.map(Arc::new)))
+        self.kernel().step_memo().try_effect_of(list, || Ok(orbital_core_base::effect_types::parse_effect(expr)?.map(Arc::new)))
     }
 
     /// Execute a single leaf effect (`set`/`render-ui`/`emit`/`fetch`/…) via the

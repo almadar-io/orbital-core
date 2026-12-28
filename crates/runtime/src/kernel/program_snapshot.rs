@@ -531,6 +531,7 @@ impl RuntimeKernel {
         before(&next);
         self.replace_program(next);
         self.program_memo.forget_plans();
+        self.memo_fronts.iter().filter_map(std::sync::OnceLock::get).for_each(|front| front.forget_plans());
     }
 
     /// Swap `next` into the slot, then mark the snapshot it replaced, so a turn holding that one reads again.

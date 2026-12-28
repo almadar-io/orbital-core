@@ -359,7 +359,7 @@ impl crate::kernel::Turn<'_> {
         ctx.set_sealed_outputs(self.sealed_outputs());
         ctx.set_kernel_mem(self.kernel_mem());
         ctx.set_kernel_introspect(self.kernel_introspect());
-        ctx.set_program_memo(Arc::clone(&self.kernel().program_memo));
+        ctx.set_program_memo(self.kernel().step_memo());
         ctx.set_step_meter(self.steps());
         self.hold_islands(&mut ctx);
         ctx

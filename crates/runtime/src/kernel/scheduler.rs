@@ -289,6 +289,33 @@ fn messages_elsewhere() -> u64 {
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub(crate) use threads::{place_on_slot, remove_from_slot, slot_rows};
 
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+use threads::{slot_count, slot_held};
+/// No scheduler thread runs: every step is its host thread's.
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+fn slot_count() -> usize {
+    0
+}
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+fn slot_held() -> Option<usize> {
+    None
+}
+
+/// One place per scheduler slot for its front of a program's memo.
+pub(super) fn memo_fronts() -> Box<[std::sync::OnceLock<std::sync::Arc<orbital_core_eval::evaluator::literal_list::ProgramMemo>>]> {
+    (0..slot_count()).map(|_| Default::default()).collect()
+}
+
+impl super::RuntimeKernel {
+    /// The program's per-list memo as the thread running a step reads it: its scheduler slot's own front, so finding a
+    /// list's plan or a binding's path writes no word another slot writes; the program's memo itself on any other thread.
+    pub(super) fn step_memo(&self) -> std::sync::Arc<orbital_core_eval::evaluator::literal_list::ProgramMemo> {
+        use orbital_core_eval::evaluator::literal_list::ProgramMemo;
+        let front = slot_held().and_then(|slot| self.memo_fronts.get(slot));
+        std::sync::Arc::clone(front.map_or(&self.program_memo, |front| front.get_or_init(|| ProgramMemo::front_of(&self.program_memo))))
+    }
+}
+
 /// No scheduler thread runs here: no slot holds a runnable.
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
 pub(crate) fn remove_from_slot(_at: usize, _pool: u64, _process: &str) -> Option<pick::Queued<Ready>> {

@@ -58,13 +58,22 @@ impl PendingTraitTypes {
 /// What one program keeps per expression list, owned by the program and reached through the evaluation's context: the
 /// plans of its lists and the result kinds declared for its callback lists. Both are keyed by the allocation of a list
 /// the program holds, so a table lives exactly as long as the program it was made for.
+///
+/// A scheduler slot reads through a front of its own ([`Self::front_of`]): every evaluated list and binding looks here, so
+/// a table all slots read would have its lock and its plans' reference counts written by all of them per expression. The
+/// callback kinds and declared shapes, read once per map or typed read, are still the program's one table.
 #[derive(Default)]
 pub struct ProgramMemo {
-    plans: RwLock<ByAllocation<Vec<SExpression>, Arc<ExprPlan>>>,
+    /// The program's memo this one is a front of; `None` for the program's own.
+    behind: Option<Arc<ProgramMemo>>,
+    plans: RwLock<ByAllocation<Vec<SExpression>, HeldPlan>>,
     declared: RwLock<ByAllocation<Vec<SExpression>, Verdict>>,
     paths: RwLock<ByAllocation<String, Arc<super::context::BindingPath>>>,
     shapes: RwLock<DeclaredShapes>,
 }
+
+/// A list's plan, shared by every front, under a reference count of the one front that hands it out.
+type HeldPlan = Arc<Arc<ExprPlan>>;
 
 /// The declared shapes a program reads: by the allocation of the text they were read from, and by the text itself.
 #[derive(Default)]
@@ -84,6 +93,17 @@ impl ProgramMemo {
         Arc::new(Self::default())
     }
 
+    /// A front of `program`'s memo for one reader: what it finds is the program's, found again without touching a word
+    /// another front writes.
+    pub fn front_of(program: &Arc<Self>) -> Arc<Self> {
+        Arc::new(Self { behind: Some(Arc::clone(program)), ..Self::default() })
+    }
+
+    /// The program's own memo: what is declared of a list, and a type's shape, is kept once.
+    fn program(&self) -> &Self {
+        self.behind.as_deref().unwrap_or(self)
+    }
+
     /// Drops every kept plan: the program the lists belonged to was replaced.
     pub fn forget_plans(&self) {
         self.plans.write().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
@@ -91,7 +111,7 @@ impl ProgramMemo {
 
     /// Declares the result kind of each callback list; the store holds no strong reference, so a list's entry dies with it.
     pub fn declare_callback_kinds(&self, kinds: impl IntoIterator<Item = (Shared<Vec<SExpression>>, ListKind)>) {
-        let mut store = self.declared.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut store = self.program().declared.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         for (items, kind) in kinds {
             store.insert(&items, Verdict::Known(kind));
         }
@@ -99,7 +119,7 @@ impl ProgramMemo {
 
     /// Marks each callback list as typed by `pending` on its first read; a list already known keeps its kind.
     pub fn mark_pending_callbacks(&self, lists: impl IntoIterator<Item = Shared<Vec<SExpression>>>, pending: Arc<PendingTraitTypes>) {
-        let mut store = self.declared.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut store = self.program().declared.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         for items in lists {
             if !matches!(store.get(&items), Some(Verdict::Known(_))) {
                 store.insert(&items, Verdict::Pending(pending.clone()));
@@ -108,7 +128,7 @@ impl ProgramMemo {
     }
 
     fn stored(&self, items: &Shared<Vec<SExpression>>) -> Option<Verdict> {
-        self.declared.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(items).cloned()
+        self.program().declared.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(items).cloned()
     }
 
     /// The parse of the binding text `binding`, made once per allocation of that text.
@@ -127,10 +147,11 @@ impl ProgramMemo {
         text: &Shared<String>,
         read: impl FnOnce() -> Result<DeclaredShape, E>,
     ) -> Result<Arc<DeclaredShape>, E> {
-        if let Some(known) = self.shapes.read().unwrap_or_else(|poisoned| poisoned.into_inner()).at.get(text) {
+        let program = self.program();
+        if let Some(known) = program.shapes.read().unwrap_or_else(|poisoned| poisoned.into_inner()).at.get(text) {
             return Ok(known.clone());
         }
-        let mut shapes = self.shapes.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut shapes = program.shapes.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         let shape = match shapes.by_text.get(text.as_str()) {
             Some(known) => known.clone(),
             None => {
@@ -153,15 +174,16 @@ impl ProgramMemo {
         self.plans.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(items).is_some()
     }
 
-    fn plan_for(&self, items: &Shared<Vec<SExpression>>) -> Arc<ExprPlan> {
+    fn plan_for(&self, items: &Shared<Vec<SExpression>>) -> HeldPlan {
         if let Some(kept) = self.plans.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(items) {
             return kept.clone();
         }
+        let plan = self.behind.as_ref().map(|program| Arc::clone(&*program.plan_for(items))).unwrap_or_default();
         let mut table = self.plans.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(kept) = table.get(items) {
             return kept.clone();
         }
-        let made = Arc::new(ExprPlan::default());
+        let made = Arc::new(plan);
         table.insert(items, made.clone());
         made
     }
@@ -208,7 +230,7 @@ pub(crate) fn callback_kind(memo: &Arc<ProgramMemo>, items: &Shared<Vec<SExpress
     }
 }
 
-fn plan_for(memo: &ProgramMemo, items: &Shared<Vec<SExpression>>) -> Arc<ExprPlan> {
+fn plan_for(memo: &ProgramMemo, items: &Shared<Vec<SExpression>>) -> HeldPlan {
     memo.plan_for(items)
 }
 
@@ -288,7 +310,7 @@ fn tier_of(bits: u64) -> Tier {
 }
 
 /// The kept plan of one list, held across the island consult and the evaluation that follows it.
-pub(crate) struct Kept(Arc<ExprPlan>);
+pub(crate) struct Kept(HeldPlan);
 
 impl Kept {
     pub(crate) fn of(memo: &ProgramMemo, items: &Shared<Vec<SExpression>>) -> Self {
@@ -467,6 +489,37 @@ mod tests {
             SExpression::Array(items) => items,
             other => panic!("{other:?}"),
         }
+    }
+
+    // Nothing shared is written to find a list's plan: however often one front reads a list, the plan every front
+    // shares is counted once for that front, so two slots evaluating one program never write the same word.
+    #[test]
+    fn a_fronts_reads_leave_the_shared_plans_count_alone() {
+        let program = ProgramMemo::new();
+        let (one, other) = (ProgramMemo::front_of(&program), ProgramMemo::front_of(&program));
+        let list = literal(31);
+        let first = one.plan_for(&list);
+        let counted = Arc::strong_count(&*first);
+        let held: Vec<HeldPlan> = (0..100).map(|_| one.plan_for(&list)).collect();
+        assert_eq!(Arc::strong_count(&*first), counted, "a read through the front counted on the shared plan");
+        assert!(held.iter().all(|plan| Arc::ptr_eq(plan, &first)));
+        assert!(Arc::ptr_eq(&*other.plan_for(&list), &*first), "each front answers the program's one plan");
+        assert!(program.holds_plan(&list));
+    }
+
+    // Control: what is learned of a list through one front (its plan, its kind) is known through the other, and a
+    // replaced program's plans are dropped from a front as from the program's memo.
+    #[test]
+    fn control_what_one_front_learns_every_front_knows() {
+        let program = ProgramMemo::new();
+        let (one, other) = (ProgramMemo::front_of(&program), ProgramMemo::front_of(&program));
+        let list = literal(32);
+        assert!(shared(&one, &list).is_some());
+        assert!(kept_list(&other, &list).is_some(), "the plan made through one front is made again through the other");
+        one.declare_callback_kinds([(list.clone(), ListKind::Int)]);
+        assert_eq!(callback_kind(&other, &list), Some(ListKind::Int));
+        one.forget_plans();
+        assert!(!one.holds_plan(&list));
     }
 
     #[test]

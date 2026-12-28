@@ -46,6 +46,31 @@
         assert_eq!((traits.first(), traits.last()), (Some(&"Seeder"), Some(&"Page")), "{traits:?}");
     }
 
+    fn fronted_plans(kernel: &RuntimeKernel) -> usize {
+        kernel.memo_fronts.iter().filter_map(std::sync::OnceLock::get).map(|front| front.held_plans()).sum()
+    }
+
+    // A step on a scheduler thread reads the program's plans through its slot's own front, and a published program leaves
+    // none of the replaced one's plans in any front.
+    #[test]
+    fn a_step_on_a_scheduler_thread_plans_through_its_slots_front_until_the_program_is_replaced() {
+        let kernel = mounting_desk();
+        kernel.post_route_mount(&kernel.program_turn(), desk_mount(Some("/desk")), None, None, super::super::viewer_dispatch::PostTo::Program).wait().expect("the mount runs");
+        assert!(fronted_plans(&kernel) > 0, "the step read the shared table itself");
+        assert!(kernel.program_memo.held_plans() > 0, "a front's plan is the program's");
+        kernel.publish_program(Default::default());
+        assert_eq!((fronted_plans(&kernel), kernel.program_memo.held_plans()), (0, 0));
+    }
+
+    // Control: a host's own thread holds no slot, so it reads the program's memo and makes no front.
+    #[test]
+    fn control_a_step_on_the_calling_thread_makes_no_front() {
+        let kernel = mounting_desk_on(true);
+        kernel.post_route_mount(&kernel.program_turn(), desk_mount(Some("/desk")), None, None, super::super::viewer_dispatch::PostTo::Program).wait().expect("the mount runs");
+        assert_eq!(kernel.memo_fronts.iter().filter_map(std::sync::OnceLock::get).count(), 0);
+        assert!(kernel.program_memo.held_plans() > 0);
+    }
+
     // Twin on the calling-thread scheduler: the same mount answers the deliveries then the seeds.
     #[test]
     fn a_posted_route_mount_on_the_calling_thread_answers_the_mount_deliveries_then_the_seeds() {

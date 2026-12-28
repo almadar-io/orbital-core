@@ -605,6 +605,8 @@ pub struct RuntimeKernel {
     trace_steps: orbital_core_base::sync::Mutex<std::collections::BTreeMap<u64, Vec<crate::dispatch_trace::TraceStep>>>,
     /// What the program keeps per expression list: each leaf effect parsed once, plans, declared callback kinds.
     program_memo: Arc<orbital_core_eval::evaluator::literal_list::ProgramMemo>,
+    /// `program_memo` as each scheduler slot reads it, made at the slot's first step ([`Self::step_memo`]).
+    memo_fronts: Box<[std::sync::OnceLock<Arc<orbital_core_eval::evaluator::literal_list::ProgramMemo>>]>,
     /// The context of the program-session turn a blocking drive answers its host's asks under, built once.
     pub(crate) answer_context: Arc<viewer_scope::RunContext>,
     /// The islands this kernel's runs consult: the published set's runners, or `own_islands` when its host installed its own.
@@ -990,6 +992,7 @@ impl RuntimeKernel {
             reply_waiters: Arc::default(),
             trace_steps: orbital_core_base::sync::Mutex::default(),
             program_memo: orbital_core_eval::evaluator::literal_list::ProgramMemo::new(),
+            memo_fronts: scheduler::memo_fronts(),
             answer_context: Arc::new(viewer_scope::RunContext::answering_host()),
             own_islands: rare::Rare::default(),
             entity_source,

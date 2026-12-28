@@ -383,6 +383,7 @@ fn a_dispatch_waiting_on_its_store_lets_another_session_on_its_kernel_run_and_ke
     until("the store driver deferred its keyed ask", || !served.asked.lock().unwrap().is_empty());
     until("the look waits on its store call", || table(&served.kernel, "sessionsWaitingOnCalls") == 1);
     let again = begin(&served.kernel, waiter, "Outer", "TOUCH", serde_json::Value::Null);
+    until("the waiting viewer's second dispatch is queued", || table(&served.kernel, "viewerDispatchesQueued") == 1);
     let other = begin(&served.kernel, other_viewer, "Outer", "TOUCH", serde_json::Value::Null);
     ended(&other, "the other viewer's touch");
     assert_eq!(table(&served.kernel, "viewerDispatchesQueued"), 1, "the waiting viewer's second dispatch is not queued behind its first");

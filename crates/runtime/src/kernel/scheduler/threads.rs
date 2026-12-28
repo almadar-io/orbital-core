@@ -22,7 +22,8 @@ pub(crate) const SPIN_BEFORE_SLEEP: Duration = Duration::from_micros(50);
 /// One slot per core the process may use, at least two (so one long turn never leaves a one-core container with
 /// nothing else running), at most [`MAX_SLOTS`].
 pub(crate) fn slot_count() -> usize {
-    std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, MAX_SLOTS)
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, MAX_SLOTS))
 }
 
 /// What the thread holding a slot owns: only that thread (and the control paths while the slot is free) touches it.
@@ -144,6 +145,11 @@ thread_local! {
 /// Whether the calling thread is one of the process's scheduler threads.
 pub(crate) fn on_scheduler_thread() -> bool {
     ON.with(|on| on.borrow().is_some())
+}
+
+/// The slot of the process's shared scheduler the calling thread holds.
+pub(in crate::kernel) fn slot_held() -> Option<usize> {
+    ON.with(|on| on.borrow().as_ref().filter(|(schedulers, ..)| schedulers.shared).map(|(_, _, slot)| *slot))
 }
 
 /// Count one mailbox message run by the slot of the process's shared scheduler the calling thread holds; `false` when it
