@@ -615,10 +615,10 @@ impl crate::kernel::Turn<'_> {
     /// `None` when the posted `when` refuses. Else what the server's mapping, by the first listen that admits, makes of
     /// what was sent: the one result its payload check and its step both use.
     fn judge_posted(&self, trait_name: &str, row: &str, event: &str, delivery: &Value, view: &crate::kernel::DispatchView) -> Result<Option<Posted>, Fault> {
-        let Some(record) = DeliveryRecord::from_value(delivery) else { return Ok(Some(Posted::AsSent)) };
+        let Some(record) = DeliveryRecord::from_value(delivery) else { return Ok(Some(Posted::Unheard)) };
         let heard = self.posted_listens(trait_name, event, &record);
         if heard.is_empty() {
-            return Ok(Some(Posted::AsSent));
+            return Ok(Some(Posted::Unheard));
         }
         let sent = record.payload.clone().unwrap_or(Value::Null);
         let mut admitted = None;
@@ -631,7 +631,12 @@ impl crate::kernel::Turn<'_> {
             let Some(from) = self.current_state_of(trait_name, Some(row)) else { return Ok(None) };
             let _steps = self.enter_unit_steps(trait_name, event, row);
             let at = crate::kernel::ListenGuard { guard, trait_name, row, source_payload: &sent, from: &from, now: self.stamp_now(), user: &viewer, view };
-            if self.listen_guard_passes(at)? {
+            let passes = self.listen_guard_passes(at);
+            // A guard whose row or viewer still waits for its store has judged nothing.
+            if self.step_io().suspended() {
+                return Err(Fault::Suspended);
+            }
+            if passes? {
                 admitted = Some(listen);
                 break;
             }
@@ -881,8 +886,18 @@ impl crate::kernel::Turn<'_> {
                                 *idx = seed_scopes.len();
                                 return Ok(Flow::More);
                             }
-                            Some(Posted::AsSent) => {}
-                            Some(Posted::Mapped(mapped)) => *payload = mapped,
+                            Some(Posted::Unheard) => {}
+                            // Judged once for the run, so in a unit of its own: a replay of the step never asks what the
+                            // judgement read (EXEC-QUEUE-11).
+                            Some(Posted::AsSent) => {
+                                *heard = true;
+                                return Ok(Flow::More);
+                            }
+                            Some(Posted::Mapped(mapped)) => {
+                                *payload = mapped;
+                                *heard = true;
+                                return Ok(Flow::More);
+                            }
                             // It runs as the delivery it is, so it waits or is refused as any other (EXEC-QUEUE-14).
                             Some(Posted::Unmapped(failed)) => {
                                 let item = CascadeItem {
@@ -1364,6 +1379,10 @@ impl crate::kernel::Turn<'_> {
                             user: &viewer,
                             view: &crate::kernel::DispatchView::default(),
                         });
+                        if self.step_io().suspended() {
+                            cascade.queue.push_front(item);
+                            return Err(Fault::Suspended);
+                        }
                         match passes {
                             Err(error) => {
                                 cascade.queue.push_front(item);

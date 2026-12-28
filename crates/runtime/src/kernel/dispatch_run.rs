@@ -159,6 +159,8 @@ struct SeedPlan {
 
 /// What the owner made of a posted delivery its `when` admitted (EXEC-QUEUE-3).
 enum Posted {
+    /// No listen names it: nothing was judged and nothing was read.
+    Unheard,
     /// No `with` is the server's to apply: the payload stays as it arrived.
     AsSent,
     /// The admitting listen's `with` over what was sent, checked against the trigger's declaration.
@@ -169,7 +171,7 @@ enum Posted {
 impl Posted {
     fn apply(self, item: &mut CascadeItem) {
         match self {
-            Posted::AsSent => {}
+            Posted::Unheard | Posted::AsSent => {}
             Posted::Mapped(payload) => {
                 item.payload = payload;
                 item.mapping_failed = None;

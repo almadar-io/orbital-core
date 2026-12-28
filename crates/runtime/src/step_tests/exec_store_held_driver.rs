@@ -629,3 +629,73 @@ fn control_a_request_whose_judgement_is_answered_at_once_is_answered_with_its_ro
     let (answered, _) = chat.drive(first, false);
     assert_eq!(answered.len(), 1, "{answered:?}");
 }
+
+/// A press a browser part passes on, posted to a server-run part that hears it through `listen` and answers by setting a
+/// field of its `[runtime]` record and reading another entity's row from a store that answers later.
+fn passed_on_to_a_reading_part(guard: Option<Json>) -> (Result<String, String>, String) {
+    let mut chat = Chat::over(program_with(|app| {
+        let main = &mut app["orbitals"][0];
+        let field = |name: &str| json!({ "name": name, "type": "string" });
+        main["auxiliaryEntities"].as_array_mut().unwrap().extend([
+            json!({ "name": "Account", "persistence": "persistent", "store": "Rows", "collection": "accounts",
+                "read_policy": true, "create_policy": false, "update_policy": false, "delete_policy": false,
+                "fields": [field("id"), field("name")] }),
+            json!({ "name": "Form", "persistence": "runtime", "read_policy": true,
+                "access_waivers": { "create_anyone": true, "update_anyone": true }, "update_policy": true, "delete_policy": true,
+                "fields": [field("id"), field("clientId"), field("clientName")] }),
+        ]);
+        let mut listen = json!({ "event": "PRESSED", "triggers": "CLIENT", "source": { "kind": "any" } });
+        if let Some(guard) = guard {
+            listen["guard"] = guard;
+        }
+        let arm = |from: &str, to: &str, event: &str, effects: Json| json!({ "from": from, "to": to, "event": event, "effects": effects });
+        main["traits"].as_array_mut().unwrap().push(json!({ "name": "FormSave", "linkedEntity": "Form", "listens": [listen],
+            "emits": [{ "event": "READ", "payloadSchema": [{ "name": "data", "type": "object", "entity": "Account" }] }, { "event": "FAILED" }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "reading" }, { "name": "ready" }],
+                "transitions": [
+                    arm("idle", "reading", "CLIENT", json!([["set", "@entity.clientId", "@payload.id"],
+                        ["fetch", "Account", { "id": "@payload.id", "emit": { "success": "READ", "failure": "FAILED" } }]])),
+                    arm("reading", "ready", "READ", json!([["set", "@entity.clientName", "@payload.data.name"]])),
+                    arm("reading", "idle", "FAILED", json!([]))
+                ] } }));
+        main["traits"].as_array_mut().unwrap().push(json!({ "name": "Press", "linkedEntity": "Form", "dispatch": "client",
+            "emits": [{ "event": "PRESSED", "payloadSchema": [{ "name": "id", "type": "string" }, { "name": "kind", "type": "string" }] }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [arm("idle", "idle", "NEW", json!([["emit", "PRESSED", { "id": "a1", "kind": "new" }]]))] } }));
+        main["pages"][1]["traits"].as_array_mut().unwrap().extend([json!({ "ref": "FormSave" }), json!({ "ref": "Press" })]);
+    }));
+    chat.tables.insert("accounts".to_string(), vec![json!({ "id": "a1", "name": "Acme" })]);
+    let sent = json!({ "id": "a1", "kind": "new" });
+    let told = chat.ask(EventRequest {
+        event: "CLIENT".to_string(),
+        target_trait: Some("FormSave".to_string()),
+        client_id: Some("ann".to_string()),
+        payload: Some(from_json_value::<Value>(&sent).unwrap()),
+        delivery: Some(from_json_value(&json!({ "event": "PRESSED", "payload": sent, "source": { "trait": "Press" } })).unwrap()),
+        ..Default::default()
+    });
+    chat.run_all();
+    let held = chat.server.kernel().host_turn(Some("ann")).snapshot_trait("FormSave", None);
+    (told, format!("{} {:?}", held.state, held.entity))
+}
+
+/// The listen's `when` reads the record once for the run, so a replay of the step asks what its first run asked.
+#[test]
+fn a_posted_delivery_judged_by_a_when_is_answered_when_its_step_waits_for_the_store() {
+    let (told, held) = passed_on_to_a_reading_part(Some(json!(["=", "@payload.kind", "new"])));
+    told.expect("the press is answered");
+    assert!(held.starts_with("ready") && held.contains("Acme"), "{held}");
+}
+
+#[test]
+fn control_a_posted_delivery_with_no_when_is_answered_when_its_step_waits_for_the_store() {
+    let (told, held) = passed_on_to_a_reading_part(None);
+    told.expect("the press is answered");
+    assert!(held.starts_with("ready") && held.contains("Acme"), "{held}");
+}
+
+#[test]
+fn control_a_posted_delivery_its_when_refuses_steps_nothing() {
+    let (_, held) = passed_on_to_a_reading_part(Some(json!(["=", "@payload.kind", "other"])));
+    assert!(!held.starts_with("rea") && !held.contains("a1"), "{held}");
+}
