@@ -1535,6 +1535,22 @@
         assert!(!kernel.host_turn(Some("ben")).with_frames("Tab", one, |frames| frames.get_at("Tab", one).is_some()));
     }
 
+    // Pillar 1: the process a viewer's turn is held in and entered by comes from the one owner lookup.
+    #[test]
+    fn a_viewers_process_for_its_session_instance_is_the_one_the_owner_lookup_names() {
+        let one = crate::process_result::RUNTIME_SINGLETON;
+        let kernel = placed();
+        assert_eq!(kernel.viewer_process(Some(("Tab", one)), "ana"), kernel.owner_of_instance("Tab", one, Some("ana")));
+    }
+
+    #[test]
+    fn control_a_viewers_turn_on_a_program_wide_or_row_instance_stays_in_the_viewers_process() {
+        let one = crate::process_result::RUNTIME_SINGLETON;
+        assert_eq!(placed().viewer_process(Some(("Line", one)), "ana"), ProcessId::viewer("ana"));
+        assert_eq!(keyed_rows().viewer_process(Some(("Line", "k1")), "ana"), ProcessId::viewer("ana"));
+        assert_eq!(placed().viewer_process(None, "ana"), ProcessId::viewer("ana"));
+    }
+
     #[test]
     fn control_a_viewers_turn_reads_its_own_instances_state_from_its_session() {
         let one = crate::process_result::RUNTIME_SINGLETON;

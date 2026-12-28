@@ -448,14 +448,18 @@ impl crate::kernel::Turn<'_> {
     /// `session`'s turn, kept while its dispatch parks on a call (P5-4): its turn ends, so the mailbox goes on.
     pub(crate) fn hold_session_turn(&self, session: Option<&str>) -> Option<SessionCallTurn> {
         let (Some(session), Some(_)) = (session, self.owner_index()) else { return None };
-        Some(self.kernel().owners.hold(ProcessId::viewer(session)))
+        Some(self.kernel().owners.hold(self.kernel().viewer_process(None, session)))
     }
 
     pub(crate) fn hold_parked_owner(&self, session: Option<&str>) -> Option<SessionCallTurn> {
+        self.hold_owner(None, session)
+    }
+
+    fn hold_owner(&self, instance: Option<&(String, String)>, session: Option<&str>) -> Option<SessionCallTurn> {
         let pool = &self.kernel().owners;
         // At a session place the hold is the viewer's process, and a turn with no viewer holds nothing.
         let process = match self.owner_index() {
-            Some(index) if index < pool.sessions && matches!(self.running_in_pool(), None | Some(ProcessId::Session(_))) => ProcessId::viewer(session?),
+            Some(index) if index < pool.sessions && matches!(self.running_in_pool(), None | Some(ProcessId::Session(_))) => self.kernel().viewer_process(instance.map(|(trait_name, row)| (trait_name.as_str(), row.as_str())), session?),
             _ => self.running_process(),
         };
         Some(pool.hold(process))
@@ -465,7 +469,7 @@ impl crate::kernel::Turn<'_> {
     /// besides (P-058 L2): a call to it waits too, so its replay steps the state it suspended on. `waits_on` is the store
     /// call it parks on.
     pub(crate) fn hold_parked_turn(&self, session: Option<&str>, instance: Option<(String, String)>, waits_on: Option<&crate::kernel::store_park::StoreCall>) -> Option<SessionCallTurn> {
-        let mut held = self.hold_parked_owner(session)?;
+        let mut held = self.hold_owner(instance.as_ref(), session)?;
         let strict = match (instance, &held.process, waits_on) {
             (Some((trait_name, row)), _, _) => Some((self.kernel().row_owner(&trait_name).to_string(), row)),
             (None, ProcessId::Row(trait_name, row), Some(_)) if self.mailbox().is_some_and(|mailbox| mailbox.kind == MessageKind::Completion) => Some((trait_name.to_string(), row.to_string())),

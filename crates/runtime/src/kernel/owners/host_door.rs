@@ -298,7 +298,7 @@ impl crate::kernel::Turn<'_> {
         let process = match self.owner_index() {
             None => ProcessId::Program,
             Some(index) if index < pool.sessions => match self.thread_session().or_else(|| self.thread_asker()) {
-                Some(session) => ProcessId::Session(session),
+                Some(session) => self.kernel().viewer_process(Some((trait_name, entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON))), &session),
                 None => return Ok(None),
             },
             Some(_) => match entity_id {
@@ -350,7 +350,7 @@ impl crate::kernel::Turn<'_> {
         };
         let row = dispatch.target.as_ref().map_or(crate::process_result::RUNTIME_SINGLETON, |(_, row)| row.as_str());
         let programs = named.is_some_and(|name| self.kernel().program_wide(name) && self.kernel().owner_of_instance(name, row, Some(&viewer)) == ProcessId::Program);
-        let to = if programs { ProcessId::Program } else { own.clone() };
+        let to = if programs { ProcessId::Program } else { self.kernel().viewer_process(named.map(|name| (name, row)), &viewer) };
         dispatch.for_ask = self.answers_a_parked_ask().or_else(|| self.answering_for(pool, &to));
         dispatch.asked_by_host = dispatch.asked_by_host.or_else(|| self.parked_asker_host());
         if dispatch.for_ask.is_none() {

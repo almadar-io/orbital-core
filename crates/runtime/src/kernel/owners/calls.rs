@@ -289,6 +289,15 @@ impl RuntimeKernel {
         }
     }
 
+    /// The process `viewer`'s turn is held in and entered by, for a step of `instance` `(trait, row)`: the instance's own
+    /// when [`Self::owner_of_instance`] names one of the viewer's, else the viewer's session, which calls the owner.
+    pub(crate) fn viewer_process(&self, instance: Option<(&str, &str)>, viewer: &str) -> ProcessId {
+        match instance.map(|(trait_name, row)| self.owner_of_instance(trait_name, row, Some(viewer))) {
+            Some(owner @ ProcessId::Session(_)) => owner,
+            _ => ProcessId::viewer(viewer),
+        }
+    }
+
     /// Whether `trait_name`'s instance on `row` is its stepping session's own: a trait with one instance per session,
     /// on no scheduled row. The half of [`Self::owner_of_instance`] that needs no session named.
     pub(crate) fn a_sessions_instance(&self, trait_name: &str, row: &str) -> bool {
