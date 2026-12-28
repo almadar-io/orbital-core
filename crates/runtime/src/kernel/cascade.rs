@@ -601,6 +601,14 @@ impl crate::kernel::Turn<'_> {
                 }
                 admitted
             })
+            .collect();
+        if !self.kernel().host_reads_lazy_files() {
+            if let Err(error) = self.kernel().ensure_owners_loaded(|name| listeners.iter().any(|listener| listener.trait_name == name)) {
+                tracing::error!(event, %error, "a lazy listener's part was not loaded");
+            }
+        }
+        let listeners: Vec<_> = listeners
+            .into_iter()
             .filter(|listener| match self.load_trait(&listener.trait_name) {
                 Ok(()) => true,
                 Err(_) if self.kernel().host_reads_lazy_files() => {

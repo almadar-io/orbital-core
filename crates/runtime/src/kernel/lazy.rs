@@ -362,6 +362,26 @@ impl RuntimeKernel {
         self.build_program(|next, landed| self.load_lazy_into(next, orbital, landed))
     }
 
+    /// Load every orbital of `orbitals` still pending as one registration: publishing works out facts of the whole program,
+    /// so parts needed together are published once. When one cannot be loaded each is loaded alone: the failure is that part's.
+    pub(super) fn ensure_orbitals_loaded(&self, orbitals: &[String]) -> Result<(), KernelError> {
+        let read_in_place = !self.host_reads_lazy_files();
+        if read_in_place && orbitals.iter().filter(|orbital| self.lazy_orbital_pending(orbital)).nth(1).is_some() {
+            let together = self.build_program(|next, landed| {
+                let mut changed = false;
+                for orbital in orbitals {
+                    changed |= self.load_lazy_into(next, orbital, landed)?;
+                }
+                Ok(changed)
+            });
+            // Nothing pending is left: the parts were published, and what failed came after it.
+            if together.is_ok() || !orbitals.iter().any(|orbital| self.lazy_orbital_pending(orbital)) {
+                return together;
+            }
+        }
+        orbitals.iter().try_for_each(|orbital| self.ensure_orbital_loaded(orbital))
+    }
+
     /// Load the still pending lazy orbital `orbital` from `program`, which the host read from the stub's file: the path for a
     /// host that reads files only asynchronously, so it installs no [`LazySource`] (the client port's `readLazy` ask).
     pub fn load_orbital_from(&self, orbital: &str, program: LazyProgram) -> Result<(), KernelError> {
@@ -578,10 +598,21 @@ impl RuntimeKernel {
         }
     }
 
+    /// Load the pending orbitals that own a trait `needed` names, together.
+    pub(super) fn ensure_owners_loaded(&self, needed: impl Fn(&str) -> bool) -> Result<(), KernelError> {
+        let program = self.program();
+        if program.lazy_pending.is_empty() {
+            return Ok(());
+        }
+        let owners: Vec<String> = program.lazy_pending.iter().filter(|stub| stub.traits.iter().any(|t| needed(&t.name))).map(|stub| stub.orbital.clone()).collect();
+        self.ensure_orbitals_loaded(&owners)
+    }
+
     /// Open `route_path`: load the pending lazy orbitals that declare the route page it resolves to, the most specific
     /// pattern among the loaded and the pending route pages (EXEC-ENDPOINT-3), so [`Self::route_mounts`] lists their traits.
     pub fn ensure_route_loaded(&self, route_path: &str) -> Result<(), KernelError> {
-        self.route_lazy_files(route_path).iter().try_for_each(|(orbital, _)| self.ensure_orbital_loaded(orbital))
+        let orbitals: Vec<String> = self.route_lazy_files(route_path).into_iter().map(|(orbital, _)| orbital).collect();
+        self.ensure_orbitals_loaded(&orbitals)
     }
 
     /// Whether lazy orbital `orbital` is declared and its program not loaded yet.
@@ -959,6 +990,64 @@ mod tests {
             names(&expected),
             "the same traits step in the same order"
         );
+    }
+
+    /// Two lazy parts, each with one trait that hears PING; keeps the registration that was published as each file was read.
+    struct LateParts {
+        kernel: std::sync::OnceLock<std::sync::Weak<RuntimeKernel>>,
+        read_at: std::sync::Mutex<Vec<u64>>,
+        missing: Option<&'static str>,
+    }
+
+    impl LazySource for LateParts {
+        fn read(&self, file: &str) -> Result<LazyProgram, String> {
+            if self.missing == Some(file) {
+                return Err(format!("{file}: no such file"));
+            }
+            let kernel = self.kernel.get().and_then(std::sync::Weak::upgrade).expect("the kernel reads it");
+            self.read_at.lock().unwrap().push(kernel.program().registrations);
+            let schema = if file == "lazy/Late.orb" { late_program(false) } else { renamed(&late_program(false)) };
+            Ok(LazyProgram { schema })
+        }
+    }
+
+    /// The second part: the first one under other names.
+    fn renamed<T: serde::Serialize + serde::de::DeserializeOwned>(part: &T) -> T {
+        let text = serde_json::to_string(part).unwrap().replace("Late", "Later").replace("Hear\"", "Hark\"").replace("Memo", "Jot").replace("/late", "/later");
+        orbital_core_base::json_value::from_json_str(&text).unwrap()
+    }
+
+    fn late_parts(missing: Option<&'static str>) -> (Arc<RuntimeKernel>, Arc<LateParts>) {
+        let source = Arc::new(LateParts { kernel: std::sync::OnceLock::new(), read_at: std::sync::Mutex::default(), missing });
+        let kernel = bare_kernel();
+        source.kernel.set(Arc::downgrade(&kernel)).unwrap();
+        kernel.set_lazy_source(source.clone() as Arc<dyn LazySource>);
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
+        let first = late_page(false);
+        let pages = serde_json::json!([first[0], renamed(&first[0])]);
+        kernel.register_schema(program(vec![main], pages)).unwrap();
+        (kernel, source)
+    }
+
+    // Each publication works out facts of the whole program again, so parts needed together are published together.
+    #[test]
+    fn the_parts_that_hear_one_event_are_loaded_in_one_registration() {
+        let (kernel, source) = late_parts(None);
+        kernel.program_turn().dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        for name in ["Hear", "Hark"] {
+            assert_eq!(kernel.program_turn().get_state(name, None).unwrap().current_state, "heard");
+        }
+        let read_at = source.read_at.lock().unwrap().clone();
+        assert_eq!(read_at.len(), 2, "each file is read once");
+        assert_eq!(read_at[0], read_at[1], "the first part was published before the second was read");
+    }
+
+    #[test]
+    fn a_part_that_cannot_be_read_does_not_keep_the_part_loaded_with_it_out() {
+        let (kernel, _source) = late_parts(Some("lazy/Later.orb"));
+        let refused = kernel.ensure_orbitals_loaded(&["Late".to_string(), "Later".to_string()]).unwrap_err();
+        assert!(matches!(&refused, KernelError::LazyLoad { orbital, .. } if orbital == "Later"), "{refused:?}");
+        assert!(kernel.get_orbital("Late").is_some());
     }
 
     /// Two owners that need the lazy trait at the same moment, each held after it saw the orbital still pending;
