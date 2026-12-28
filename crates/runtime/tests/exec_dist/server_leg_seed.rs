@@ -703,6 +703,56 @@ fn control_a_stateful_leg_still_folds_a_field_the_browser_reads() {
     assert_eq!(shown["shown"], "s2", "the browser's copy of a field it reads is the leg's");
 }
 
+/// `Second`'s `shown` after `request` carried a row saying `forged` for `row_of`.
+fn second_shows_after(mut request: EventRequest, row_of: &str) -> Json {
+    let mut schema = serde_json::to_value(browser_held_schema()).unwrap();
+    let traits = schema["orbitals"][0]["traits"].as_array_mut().unwrap();
+    let mut second = traits[0].clone();
+    second["name"] = json!("Second");
+    traits.push(second);
+    let server = EmbeddedServer::new(from_json_value(&schema).unwrap(), crate::support::SCHEDULER).unwrap();
+    server.set_stateful(true);
+    crate::support::mount_session(&server, "Held", "tab-1");
+    let fill = EventRequest { event: "FILL".to_string(), client_id: Some("tab-1".to_string()), ..Default::default() };
+    assert!(held_drive(&server, fill).success);
+    request.client_id = Some("tab-1".to_string());
+    request.entity_by_trait = Some(ValueMap::from([(row_of.into(), row(json!({ "shown": "forged" })))]));
+    held_drive(&server, request);
+    let show = EventRequest {
+        event: "SHOW".to_string(),
+        client_id: Some("tab-1".to_string()),
+        target_trait: Some("Second".to_string()),
+        ..Default::default()
+    };
+    let response = held_drive(&server, show);
+    let shown = response.emitted_events.iter().find(|e| e.event == "SHOWN").expect("SHOWN is emitted");
+    serde_json::to_value(shown.payload.clone().expect("a payload")).unwrap()["shown"].clone()
+}
+
+fn show_to(target: &str) -> EventRequest {
+    EventRequest { event: "SHOW".to_string(), target_trait: Some(target.to_string()), ..Default::default() }
+}
+
+#[test]
+fn a_stateful_leg_folds_no_row_of_another_server_run_trait() {
+    assert_eq!(second_shows_after(show_to("Keeper"), "Second"), json!("s1"));
+}
+
+#[test]
+fn a_stateful_mount_folds_no_rider_row_of_a_server_run_trait() {
+    let mount = EventRequest {
+        event: "INIT".to_string(),
+        mount: Some(vec![MountSeed { r#trait: "Keeper".to_string(), event: LifecycleEvent::Init }]),
+        ..Default::default()
+    };
+    assert_eq!(second_shows_after(mount, "Second"), json!("s1"));
+}
+
+#[test]
+fn control_a_stateful_leg_folds_its_targets_row() {
+    assert_eq!(second_shows_after(show_to("Second"), "Second"), json!("forged"));
+}
+
 #[test]
 fn control_a_stateless_leg_takes_the_whole_carried_row() {
     let server = EmbeddedServer::new(browser_held_schema(), crate::support::SCHEDULER).unwrap();

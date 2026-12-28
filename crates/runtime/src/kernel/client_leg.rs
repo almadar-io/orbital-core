@@ -1776,7 +1776,7 @@ impl crate::kernel::Turn<'_> {
                 .flat_map(|rows| rows.iter())
                 .filter(|(name, _)| {
                     !carried.contains(name.as_str())
-                        && (restored.is_empty() || clients_copy(name.as_str()))
+                        && (clients_copy(name.as_str()) || restored.is_empty() && self.kernel().reads_shared_frame(name.as_str()))
                         && !seeds.iter().any(|seed| seed.r#trait == name.as_str())
                         && !browser_seeds.iter().any(|t| t.r#trait == name.as_str())
                         && defs.contains_key(name.as_str())
@@ -1879,11 +1879,19 @@ impl crate::kernel::Turn<'_> {
             for carried in &own {
                 tracing::debug!(target: "almadar:trace:access", trait_name = carried.r#trait.as_str(), event = %request.event, reason = "host-owned-trait", "carried state not applied");
             }
-            self.seed_leg(
-                &traits,
-                request.entity_by_trait.as_ref(),
-                entity_id.as_deref(),
-            );
+            // EXEC-DIST-11: beside the target's, a host that holds the state takes only rows a browser step can have written.
+            let rows: Option<ValueMap> = request.entity_by_trait.as_ref().map(|rows| {
+                rows.iter()
+                    .filter(|(name, _)| {
+                        !holds_state
+                            || request.target_trait.as_deref() == Some(name.as_str())
+                            || self.kernel().browser_placed(name.as_str())
+                            || self.kernel().reads_shared_frame(name.as_str())
+                    })
+                    .map(|(name, row)| (name.clone(), row.clone()))
+                    .collect()
+            });
+            self.seed_leg(&traits, rows.as_ref(), entity_id.as_deref());
         }
         entity_id
     }
