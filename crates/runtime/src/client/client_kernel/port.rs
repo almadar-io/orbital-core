@@ -1761,16 +1761,11 @@ impl ClientPort {
             ClientIn::Prefetch { path } => self.prefetch(input, &path),
             ClientIn::HostAsked { op, succeeded } => {
                 if succeeded && orbital_core_base::language::registry::try_get_operator(&op).is_some_and(|operator| operator.ends_host_credential) {
-                    let held = self.kernel.embedded.session_identity_frame();
-                    let mut state = self.state.lock();
-                    state.kept.identity = None;
-                    state.kept.signed_out = held;
-                    state.outbox.push_back(ClientOut::KeepIdentity { identity: None });
-                    drop(state);
                     // The credential the host held is gone with it: gated pages close and the sign-in screen opens again.
                     if self.kernel.embedded.kernel().host_credential() == Some(crate::kernel::page_circuit::HostCredential::Held) {
                         return self.credential_changed(input, crate::kernel::page_circuit::HostCredential::Absent, None);
                     }
+                    self.forget_identity();
                 }
                 self.out(ClientOut::done(input, Vec::new(), Vec::new()));
             }
@@ -1883,6 +1878,21 @@ impl ClientPort {
         self.open_page(input, &path, params, crumb, step, false)
     }
 
+    /// Drop the identity this client holds and has its host keep: with no credential it admits no page (EXEC-IDENTITY-4).
+    fn forget_identity(&self) {
+        let held = self.kernel.embedded.session_identity_frame();
+        let signed_in = held.as_ref().is_some_and(|frame| frame.user.is_some());
+        {
+            let mut state = self.state.lock();
+            state.kept.identity = None;
+            state.kept.signed_out = held;
+            state.outbox.push_back(ClientOut::KeepIdentity { identity: None });
+        }
+        if signed_in && self.kernel.embedded.kernel().host_credential() == Some(crate::kernel::page_circuit::HostCredential::Absent) {
+            self.kernel.embedded.mirror_anonymous();
+        }
+    }
+
     fn viewer_changed(&self, input: u64) {
         self.state.lock().pages.viewer_generation += 1;
         self.enter_again(input);
@@ -1911,6 +1921,13 @@ impl ClientPort {
     fn credential_changed(&self, input: u64, credential: crate::kernel::page_circuit::HostCredential, subject: Option<String>) {
         use crate::kernel::page_circuit::HostCredential::{Absent, Held};
         let changed = self.kernel.embedded.kernel().set_host_credential(credential);
+        if changed && credential == Absent {
+            let signed_in = self.kernel.embedded.session_identity_frame().is_some_and(|frame| frame.user.is_some());
+            let ended = self.state.lock().pages.settled == Some(Held);
+            if signed_in || ended {
+                self.forget_identity();
+            }
+        }
         let moves = changed && self.credential_moves_page();
         let moved = {
             let mut state = self.state.lock();
@@ -2079,7 +2096,12 @@ impl ClientPort {
             }
         }
         if let Some(identity) = identity {
-            self.kernel.embedded.seed_cached_identity(&identity);
+            // A kept identity is no credential: a host that already said it holds none has it forgotten.
+            if identity.user.is_some() && self.kernel.embedded.kernel().host_credential() == Some(crate::kernel::page_circuit::HostCredential::Absent) {
+                self.forget_identity();
+            } else {
+                self.kernel.embedded.seed_cached_identity(&identity);
+            }
         }
         if let Some(locale) = locale {
             self.kernel.embedded.seed_cached_locale(&locale);
@@ -2657,7 +2679,9 @@ impl ClientPort {
         let locale = self.session_locale();
         let mut state = self.state.lock();
         if let Some(identity) = identity.filter(|identity| state.kept.signed_out.as_ref() != Some(identity)) {
-            state.kept.signed_out = None;
+            if identity.user.is_some() {
+                state.kept.signed_out = None;
+            }
             if state.kept.identity.as_ref() != Some(&identity) {
                 state.kept.identity = Some(identity.clone());
                 let identity = identity.user.is_some().then_some(identity);

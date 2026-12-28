@@ -18,6 +18,7 @@ use super::session_grant::Act;
 use super::RuntimeKernel;
 use crate::effects::executor::SubstrateHandler;
 use crate::entity_access::{apply_read_access, read_gate, ReadScope, ReadSite};
+use orbital_core_base::effect_types::PersistOperation;
 use orbital_core_base::agent_ports::{
     inputs_reads, plan_dispatch, plan_inputs, read_named_result, read_named_target,
     store_sample_result, store_sample_target, AgentPortFailure, SampleMisfit, DispatchPlan, InputsReads,
@@ -163,7 +164,14 @@ impl RuntimeKernel {
     /// The cells `store/sample` reads of this kernel's own store.
     fn sample_cells(&self, args: &[Value], reader: &BindingContext) -> Result<Value, AgentPortFailure> {
         let failed = |why: String| AgentPortFailure::plain(format!("store/sample: {why}"));
-        let sample = store_sample_target(args, &self.readable_entities())?;
+        let sampled: Vec<String> = self
+            .program()
+            .entity_policies
+            .iter()
+            .filter(|(_, policies)| policies.persistent && policies.states(PersistOperation::Read))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let sample = store_sample_target(args, &sampled)?;
         let policies = self.program().entity_policies.get(&sample.entity).cloned();
         let scope = read_gate(policies.as_ref(), &sample.entity, ReadSite::of(reader));
         if let ReadScope::Refused(message) = &scope {

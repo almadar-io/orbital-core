@@ -3518,6 +3518,40 @@ fn exec_endpoint_3_a_page_opens_once_with_its_content_however_the_visit_starts()
     assert!(wrong.is_empty(), "{} of {played} visits went wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// EXEC-IDENTITY-4: a kept identity is no credential. A host that holds none, told before or after the kept store is read,
+/// has the gated page denied, mounts nothing of it and forgets the identity. Control: under a held credential it opens.
+#[test]
+fn exec_identity_4_a_host_with_no_credential_drops_the_kept_identity() {
+    use crate::kernel::page_circuit::HostCredential;
+    let kept = || ClientIn::Kept { identity: Some(from_json_value(&serde_json::json!({ "user": { "id": "u1" } })).unwrap()), locale: None, trails: None, unread: None };
+    let told = |credential| ClientIn::Credential { credential, subject: None };
+    let forgot = |outs: &[ClientOut]| outs.iter().rev().find_map(|out| if let ClientOut::KeepIdentity { identity } = out { Some(identity.is_none()) } else { None });
+    for kept_first in [true, false] {
+        let port = gated_port();
+        let mut inputs = [kept(), told(HostCredential::Absent)];
+        if !kept_first {
+            inputs.reverse();
+        }
+        for input in inputs {
+            port.post(input);
+        }
+        port.post(navigate("/vault"));
+        port.run(0);
+        let outs = taken(&port);
+        assert_eq!(verdicts(&outs), [(Some("Vault".to_string()), "denied"), (Some("ListPage".to_string()), "admitted")], "kept_first={kept_first}");
+        assert_eq!(seeds_mounted(&outs), ["ListTrait"], "kept_first={kept_first}");
+        assert_eq!(forgot(&outs), Some(true), "kept_first={kept_first}: {outs:?}");
+    }
+    let control = gated_port();
+    control.post(kept());
+    control.post(told(HostCredential::Held));
+    control.post(navigate("/vault"));
+    control.run(0);
+    let outs = taken(&control);
+    assert_eq!(seeds_mounted(&outs), ["DetailTrait"], "{outs:?}");
+    assert_eq!(forgot(&outs), Some(false), "{outs:?}");
+}
+
 /// Edge: a host that holds no credential has the gated page denied and its declared sign-in page opened instead.
 #[test]
 fn edge_a_ported_gated_page_with_no_credential_opens_the_sign_in_page() {

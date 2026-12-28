@@ -20,18 +20,26 @@ fn kernel() -> Arc<RuntimeKernel> {
 }
 
 fn kernel_reading(note_read: serde_json::Value) -> Arc<RuntimeKernel> {
+    kernel_declaring(json!({ "read_policy": note_read }))
+}
+
+fn kernel_declaring(note_access: serde_json::Value) -> Arc<RuntimeKernel> {
     let sample = |event: &str, request: serde_json::Value| {
         json!({ "from": "idle", "to": "idle", "event": event, "effects": [
             ["store/sample", request, { "emit": { "success": "SAMPLED", "failure": "REFUSED" } }]
         ] })
     };
+    let mut note = json!({ "name": "Note", "persistence": "persistent",
+        "fields": [{ "name": "id", "type": "string" }, { "name": "due", "type": "string" }, { "name": "rank", "type": "number" }] });
+    if let (Some(note), Some(access)) = (note.as_object_mut(), note_access.as_object()) {
+        note.extend(access.clone());
+    }
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "Sample",
         "typeContractVersion": 1,
         "orbitals": [
             { "name": "Notes",
-              "entity": { "name": "Note", "persistence": "persistent", "read_policy": note_read,
-                  "fields": [{ "name": "id", "type": "string" }, { "name": "due", "type": "string" }, { "name": "rank", "type": "number" }] },
+              "entity": note,
               "traits": [{ "name": "NoteList", "linkedEntity": "Note",
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] },
             { "name": "Probe",
@@ -68,6 +76,25 @@ fn after(session: Option<&str>, event: &str) -> serde_json::Value {
     };
     crate::support::door::run(&turn, "Sampler", None, event, Value::Null).unwrap();
     serde_json::to_value(&turn.snapshot_trait("Sampler", None).entity).unwrap()
+}
+
+#[test]
+fn a_server_read_entity_is_sampled_by_a_program_step() {
+    let kernel = kernel_declaring(json!({ "access_waivers": { "read_server": "only the server reads it" } }));
+    let turn = kernel.program_turn();
+    crate::support::door::run(&turn, "Sampler", None, "SAMPLE", Value::Null).unwrap();
+    let state = serde_json::to_value(&turn.snapshot_trait("Sampler", None).entity).unwrap();
+    assert_eq!(state["got"]["sampled"], 3.0, "{state}");
+    assert_eq!(state["got"]["hidden"], 0.0, "{state}");
+}
+
+#[test]
+fn control_an_entity_stating_no_read_rule_is_still_refused_by_name() {
+    let kernel = kernel_declaring(json!({}));
+    let turn = kernel.program_turn();
+    crate::support::door::run(&turn, "Sampler", None, "SAMPLE", Value::Null).unwrap();
+    let state = serde_json::to_value(&turn.snapshot_trait("Sampler", None).entity).unwrap();
+    assert!(state["refused"]["error"].as_str().is_some_and(|error| error.contains("'Note'")), "{state}");
 }
 
 #[test]

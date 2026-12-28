@@ -663,6 +663,13 @@ impl EmbeddedKernel {
         Ok(self)
     }
 
+    /// The client reads the anonymous viewer: its host holds no credential for the identity it held.
+    pub(crate) fn mirror_anonymous(&self) {
+        let _call = self.kernel.host_drain();
+        let turn = self.kernel().program_turn();
+        turn.mirror_identity(&crate::effects::frame_delta::FrameIdentity::default())
+    }
+
     /// [`RuntimeKernel::seed_cached_identity`]: the identity the browser kept, taken only while no server frame set one.
     pub fn seed_cached_identity(&self, identity: &crate::effects::frame_delta::FrameIdentity) -> bool {
         let _call = self.kernel.host_drain();
