@@ -226,8 +226,9 @@ pub(super) struct ProcessState {
 pub(super) struct Published {
     /// Who the session is now, once it took part in the identity effects (EXEC-IDENTITY-1).
     pub(super) identity: Option<super::identity_session::IdentityBinding>,
-    /// The identity entity's write count the row in `identity` was read at; past it the row is not held.
-    identity_row_at: u32,
+    /// The identity entity's write count the row in `identity` was read at; past it the row is not held. `None` for a row
+    /// a server named to this client kernel, which only that server replaces (EXEC-IDENTITY-4).
+    identity_row_at: Option<u32>,
     /// The theme key `theme/set` bound (G-CROSS-395).
     pub(super) theme: Option<Arc<str>>,
     /// The locale `locale/set` bound (G-CROSS-941).
@@ -949,11 +950,15 @@ impl ProcessRecords {
     fn held_identity<R>(&self, published: &Published, f: impl FnOnce(&super::identity_session::IdentityBinding) -> R) -> Option<R> {
         use super::identity_session::IdentityBinding;
         match published.identity.as_ref()? {
-            IdentityBinding::Subject { subject, user: Some(_) } if published.identity_row_at != self.identity_writes() => {
+            IdentityBinding::Subject { subject, user: Some(_) } if self.identity_row_outdated(published) => {
                 Some(f(&IdentityBinding::Subject { subject: Arc::clone(subject), user: None }))
             }
             binding => Some(f(binding)),
         }
+    }
+
+    fn identity_row_outdated(&self, published: &Published) -> bool {
+        published.identity_row_at.is_some_and(|at| at != self.identity_writes())
     }
 
     pub(super) fn identity(&self, session: &SessionKey) -> Option<super::identity_session::IdentityBinding> {
@@ -962,7 +967,15 @@ impl ProcessRecords {
 
     /// Binds `binding` to `session`; answers what it was bound to before.
     pub(super) fn set_identity(&self, session: &SessionKey, binding: super::identity_session::IdentityBinding) -> Option<super::identity_session::IdentityBinding> {
-        let at = self.identity_writes();
+        self.bind_identity(session, binding, Some(self.identity_writes()))
+    }
+
+    /// Binds what the server named to `session` of a client kernel (EXEC-IDENTITY-4).
+    pub(super) fn mirror_identity(&self, session: &SessionKey, binding: super::identity_session::IdentityBinding) {
+        self.bind_identity(session, binding, None);
+    }
+
+    fn bind_identity(&self, session: &SessionKey, binding: super::identity_session::IdentityBinding, at: Option<u32>) -> Option<super::identity_session::IdentityBinding> {
         self.publish(session, |published| {
             let published = Arc::make_mut(published.get_or_insert_with(Default::default));
             let previous = self.held_identity(published, Clone::clone);
@@ -979,7 +992,7 @@ impl ProcessRecords {
         use super::identity_session::IdentityBinding;
         let kept = |published: &mut Published| {
             published.identity = Some(IdentityBinding::Subject { subject: Arc::clone(subject), user: Some(row.into_owned()) });
-            published.identity_row_at = since;
+            published.identity_row_at = Some(since);
         };
         if signs_in {
             self.publish(session, |published| kept(Arc::make_mut(published.get_or_insert_with(Default::default))));
@@ -987,7 +1000,7 @@ impl ProcessRecords {
         }
         self.republish(ProcessRef::of(session), |published| {
             let takes = published.as_deref().is_some_and(|now| {
-                matches!(&now.identity, Some(IdentityBinding::Subject { subject: held, user }) if held == subject && (user.is_none() || now.identity_row_at != self.identity_writes()))
+                matches!(&now.identity, Some(IdentityBinding::Subject { subject: held, user }) if held == subject && (user.is_none() || self.identity_row_outdated(now)))
             });
             if let Some(now) = published.as_mut().filter(|_| takes) {
                 kept(Arc::make_mut(now));

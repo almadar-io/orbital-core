@@ -598,7 +598,7 @@ impl crate::kernel::Turn<'_> {
         if let Some(run) = self.run_identity() {
             run.commit(&session, binding.clone());
         }
-        self.kernel().records.set_identity(&session, binding);
+        self.kernel().records.mirror_identity(&session, binding);
     }
 
     /// Whether this client kernel has not yet been told its session's identity by a server frame; the browser shows
@@ -2819,6 +2819,43 @@ mod refusal_log_tests {
         });
         let seen = levels.lock().unwrap().clone();
         (identity, seen)
+    }
+
+    /// A browser's kernel told by its server that the viewer is `u1`, after it folded `answer` of that server.
+    fn mirrored_viewer_after(answer: impl FnOnce(&mut crate::effects::response::EventResponse)) -> Value {
+        let environment = RuntimeEnvironment::Client;
+        let kernel = RuntimeKernel::new(environment, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, crate::config::KernelConfig { environment, ..crate::support::config() });
+        kernel
+            .register_schema(
+                from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
+                    "name": "People",
+                    "entity": { "name": "Person", "identity": true, "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
+                        "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }] },
+                    "traits": [{ "name": "Board", "linkedEntity": "Person",
+                        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } }] }] }))
+                .unwrap(),
+            )
+            .unwrap();
+        let turn = kernel.program_turn();
+        turn.mirror_identity(&FrameIdentity { user: Some(from_json_value(&json!({ "id": "u1", "name": "Ana" })).unwrap()) });
+        let mut response = crate::effects::response::EventResponse::from_process_results(&[], "Board", "INIT");
+        answer(&mut response);
+        turn.apply_server_response(&response, &std::collections::HashSet::new()).expect("the answer folds");
+        kernel.program_turn().session_viewer().expect("the viewer reads")
+    }
+
+    // The server's rows are never this browser's own: the viewer is what the server's frame said, not a row to look up here.
+    #[test]
+    fn a_browser_keeps_the_viewer_its_server_named_when_an_answer_carries_rows_of_people() {
+        let rows = |response: &mut crate::effects::response::EventResponse| {
+            response.data = Some(HashMap::from([("Person".to_string(), vec![from_json_value(&json!({ "id": "u2", "name": "Ben" })).unwrap()])]));
+        };
+        assert_eq!(mirrored_viewer_after(rows).get("name"), Some(&Value::string("Ana")));
+    }
+
+    #[test]
+    fn control_a_browser_reads_the_viewer_its_server_named() {
+        assert_eq!(mirrored_viewer_after(|_| ()).get("name"), Some(&Value::string("Ana")));
     }
 
     #[test]
