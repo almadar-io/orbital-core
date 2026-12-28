@@ -1724,8 +1724,8 @@ fn member_read_program() -> OrbitalSchema {
 }
 
 /// The guest's host over [`member_read_program`], its store holding one `Member` row of `c1` for `member`, and an opener
-/// that opened it with `options`.
-fn member_guest(member: &'static str, options: serde_json::Value) -> (Arc<LaterHost>, Arc<RuntimeKernel>, Vec<Arc<orbital_core_runtime::os_host::OsHandles>>) {
+/// that opened it with `options`, its program session signed in as `signed_in` when one is named.
+fn member_guest(member: &'static str, options: serde_json::Value, signed_in: Option<&str>) -> (Arc<LaterHost>, Arc<RuntimeKernel>, Vec<Arc<orbital_core_runtime::os_host::OsHandles>>) {
     let config = orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
         ..crate::support::threads_config()
@@ -1775,13 +1775,16 @@ fn member_guest(member: &'static str, options: serde_json::Value) -> (Arc<LaterH
     let (opener, _sink, opener_handles) = served(opener);
     opener.set_guest_hosting(Arc::new(LaterHosting(Arc::clone(&host))));
     let guest = serde_json::to_value(member_read_program()).unwrap();
+    if let Some(id) = signed_in {
+        opener.host_turn(None).bind_test_identity(from_json_value(&json!({ "id": id })).unwrap());
+    }
     crate::support::door::run(&opener.program_turn(), "Opener", None, "OPEN", from_json_value(&json!({ "program": guest })).unwrap()).unwrap();
     (host, opener, vec![guest_handles, opener_handles])
 }
 
 /// What a viewer `ana` of a split guest receives of a pushed `Note` of `c1`, `c1`'s one member being `member`.
 fn member_pushed_rows(member: &'static str) -> Vec<serde_json::Value> {
-    let (host, opener, _handles) = member_guest(member, json!({ "split": true, "integrations": "live" }));
+    let (host, opener, _handles) = member_guest(member, json!({ "split": true, "integrations": "live" }), None);
     let handle = opener_entity(&opener)["guest"].as_str().expect("the split guest opened").to_string();
     host.kernel.host_turn(Some("ana")).bind_test_identity(from_json_value(&json!({ "id": "ana" })).unwrap());
     host.kernel.mount_client("ana", "Back", ["Screen"]);
@@ -1806,12 +1809,11 @@ fn control_a_split_guests_non_member_receives_the_live_item_without_the_row() {
 
 /// The `emitted` a hosted guest's answer tells its opener, `c1`'s one member being `member`.
 fn member_answer_emitted(member: &'static str) -> String {
-    let (host, opener, _handles) = member_guest(member, json!({ "integrations": "live" }));
+    let (host, opener, _handles) = member_guest(member, json!({ "integrations": "live" }), Some("ana"));
     let asking = Arc::clone(&opener);
     let asked = std::thread::spawn(move || crate::support::door::run(&asking.program_turn(), "Opener", None, "TELL", Value::Null).map(|_| ()).map_err(|e| e.to_string()));
     let done = taken_within(&host.dispatched, Duration::from_secs(5)).expect("the dispatch reached the guest's host");
-    host.kernel.host_turn(Some("ana")).bind_test_identity(from_json_value(&json!({ "id": "ana" })).unwrap());
-    done(Ok(host.kernel.host_turn(Some("ana")).dispatch("Walker", None, "WALK", Value::Null).unwrap()));
+    done(Ok(host.kernel.program_turn().dispatch("Walker", None, "WALK", Value::Null).unwrap()));
     bounded("the dispatch", move || asked.join()).unwrap().expect("the opener's step ended");
     let until = std::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -1824,7 +1826,8 @@ fn member_answer_emitted(member: &'static str) -> String {
     }
 }
 
-// G-ORBITAL-CORE-761: the guest answer exit waits for the same read, for the person the step ran as.
+// G-ORBITAL-CORE-761: the guest answer exit waits for the same read. The opener's program session is signed in as `ana`, so the
+// guest's step runs as her (`guest_run_viewer`); an anonymous viewer holds no membership (EXEC-FIELD-5).
 #[test]
 fn a_hosted_guests_answer_keeps_an_emitted_row_a_store_held_membership_admits() {
     let emitted = member_answer_emitted("ana");
