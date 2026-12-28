@@ -233,7 +233,7 @@ impl NativeHost {
     /// A keyed `call-service` with a declared route, when a completion sink is installed, runs as a dispatch of its own
     /// (R-a): the ask is answered `ServiceDeferred` and the handler's outcome settles through the sink.
     fn defer_service(&self, request: &IoRequest) -> Option<IoAnswer> {
-        let IoRequest::CallService { service, method, args, key: Some(key), caller, site: Some(site) } = request else {
+        let IoRequest::CallService { service, method, args, key: Some(key), caller, site: Some(site), .. } = request else {
             return None;
         };
         let handler = self.service.clone()?;
@@ -627,6 +627,7 @@ pub(crate) mod tests {
             args: Value::Null,
             key: key.map(str::to_string),
             caller: Some(ServiceCaller { principal: "u1".to_string(), role: None }),
+            record: None,
             site: key.and(site),
         }
     }

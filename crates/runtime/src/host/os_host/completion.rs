@@ -3702,7 +3702,7 @@ mod tests {
         let scope = sink.begin_dispatch();
         let mut streaming = site(Some("OK"), None);
         streaming.emit.on_message = Some("MSG".to_string());
-        let call = IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some("c1".to_string()), caller: None, site: Some(streaming.clone()) };
+        let call = IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some("c1".to_string()), caller: None, record: None, site: Some(streaming.clone()) };
         assert!(matches!(scope.answer(&deferred, &call), IoAnswer::ServiceDeferred));
         let asking = asked_under_an_op(&sink, "c1");
         drop(scope);
@@ -3771,7 +3771,7 @@ mod tests {
     }
 
     fn keyed_call(key: Option<&str>) -> IoRequest {
-        IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: key.map(str::to_string), caller: None, site: Some(site(Some("OK"), None)) }
+        IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: key.map(str::to_string), caller: None, record: None, site: Some(site(Some("OK"), None)) }
     }
 
     #[test]

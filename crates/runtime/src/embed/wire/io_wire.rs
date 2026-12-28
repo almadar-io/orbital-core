@@ -47,6 +47,10 @@ pub enum IoRequestWire {
         key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller: Option<CallerWire>,
+        /// The kernel's own name for a keyless call's record; it never crosses to a host.
+        #[cfg_attr(all(test, feature = "ts-export"), ts(skip))]
+        #[serde(skip)]
+        record: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         site: Option<CallSiteWire>,
     },

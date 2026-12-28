@@ -1508,6 +1508,7 @@ fn the_wire_round_trips_every_request_and_answer() {
                 principal: "p".into(),
                 role: None,
             }),
+            record: None,
             site: None,
         },
         IoRequest::CallService {
@@ -1528,6 +1529,7 @@ fn the_wire_round_trips_every_request_and_answer() {
                     on_message: Some("M".into()),
                 },
             }),
+            record: None,
         },
         IoRequest::CancelCall { key: "k".into() },
         IoRequest::Substrate {

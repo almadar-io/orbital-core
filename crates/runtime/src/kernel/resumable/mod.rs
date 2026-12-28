@@ -59,7 +59,7 @@ pub(crate) use asks::GuestWorkLaterFn;
 pub(crate) use asks::OwnerLabel;
 #[cfg(feature = "wire-drivers")]
 pub(crate) use ledger::SocketCall;
-pub(crate) use continuation::{accept_into, Judgement, ReadInstead, ServiceRead, StoreLeg};
+pub(crate) use continuation::{accept_into, Judgement, ReadInstead, SeedClaim, ServiceRead, StoreLeg};
 pub use continuation::{
     DispatchContinuation, DispatchError, IoReply, PendingRequest, Progress, ResolveContinuation,
     ResolveProgress, ResumeError,

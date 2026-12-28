@@ -283,9 +283,6 @@ impl crate::kernel::Turn<'_> {
             };
             let StoreLeg { ask, seed, call, .. } = *leg;
             if let Some(error) = super::store_park::driver_failure(&reply) {
-                if let Some(origin) = &seed {
-                    self.kernel().release_seed_retry(origin);
-                }
                 if let Some(ReadInstead::Judge { judgement, .. }) = c.instead.as_deref_mut() {
                     judgement.end(Err(KernelError::Internal(error.to_string())));
                     return Ok(ResolveProgress::Done(RowPage { total: 0, rows: Vec::new() }));
@@ -346,10 +343,10 @@ impl crate::kernel::Turn<'_> {
 
     /// The driver's reply to a resolve's store ask, journaled as the asking step's answer or checked as a seed's. It names
     /// the `call` that carried the ask, which another run's ask opened when this one shares it.
-    fn resolve_answered(&self, c: &mut ResolveContinuation, ask: crate::resumable::StoreAsk, call: &str, seed: Option<String>, reply: super::store_park::CallReply) {
+    fn resolve_answered(&self, c: &mut ResolveContinuation, ask: crate::resumable::StoreAsk, call: &str, seed: Option<crate::resumable::SeedClaim>, reply: super::store_park::CallReply) {
         let answer = self.store_answered(&crate::resumable::StoreAsk { key: call.to_string(), ..ask.clone() }, reply);
         match seed {
-            Some(origin) => self.kernel().seed_landed(&ask, &answer, &origin),
+            Some(origin) => self.kernel().seed_landed(&ask, &answer, origin),
             None => c.journal.push(Exchange::new(ask.request, answer)),
         }
     }

@@ -324,6 +324,8 @@ struct Tickets {
 /// What the kernel holds of a keyless call for its completion: the site as it asked, requester included.
 struct AskedCall {
     site: CallSiteWire,
+    /// The record this ask is named by.
+    record: Option<Arc<str>>,
     /// [`CallScope::scratch`] of the asking dispatch.
     scratch: Option<String>,
     program: bool,
@@ -346,8 +348,8 @@ pub(super) struct Booked {
     op: Option<OpId>,
     /// The host key of the keyed call this completion ends: refused before its step, its record goes.
     answers: Option<Arc<str>>,
-    /// The site of the keyless call this completion answers: no payload key ends its record.
-    keyless: Option<Arc<CallSiteWire>>,
+    /// The record of the keyless call this completion answers: no payload key ends it, so it goes when its run opens.
+    keyless: Option<Arc<str>>,
 }
 
 impl From<Option<Minted>> for Booked {
@@ -616,11 +618,11 @@ impl Core {
         self.start_kept(message, orbital, (request, caller), ticket, booked, None)
     }
 
-    /// End the record of the keyless call at `site`.
-    fn end_answered(&self, site: &CallSiteWire, program: bool) {
-        let session = site.asker.as_ref().and_then(|asker| asker.client_id.clone());
-        let site = CallSite::from(site.clone());
-        self.kernel.release_keyless(session.as_deref(), &site.trait_name, &site.entity_id, program);
+    /// No step comes for the call `booked` ends: its record goes. Every such way out calls this.
+    fn release_booked(&self, booked: &Booked) {
+        for record in booked.answers.iter().chain(&booked.keyless) {
+            self.kernel.release_ask(record);
+        }
     }
 
     /// [`Self::start_now`] of a numbered request: its client's `next` one opens once its run has ended or its dispatch is in
@@ -634,7 +636,10 @@ impl Core {
             }
         }
         if message.is_none() {
-            refuse_in_turn().map_err(|refused| dispatch_error(DispatchError::Kernel(refused)))?;
+            if let Err(refused) = refuse_in_turn() {
+                self.release_booked(&booked);
+                return Err(dispatch_error(DispatchError::Kernel(refused)));
+            }
         }
         let turn = in_message(message, self.kernel.host_turn(request.client_id.as_deref()));
         let opened = {
@@ -644,12 +649,7 @@ impl Core {
         };
         // Refused or answered at the door: no step comes for the call this completion ends.
         if !matches!(opened, Ok(Opened::Run(_))) {
-            if let Some(key) = &booked.answers {
-                self.kernel.release_ask(key);
-            }
-            if let Some(site) = booked.keyless.as_deref() {
-                self.end_answered(site, minted.is_some_and(|minted| minted.steps_as_program()));
-            }
+            self.release_booked(&booked);
         }
         let mut run = match opened.map_err(Core::refused)? {
             Opened::Answered(answer) => return Ok((self.done(*answer, request.client_id.as_deref(), caller)?, Stream::new())),
@@ -657,8 +657,8 @@ impl Core {
         };
         let _next = next.and_then(|next| run.keep_next(next, false));
         // The run holds its session from here to its end, so the ask's record can go.
-        if let Some(site) = booked.keyless.as_deref() {
-            self.end_answered(site, minted.is_some_and(|minted| minted.steps_as_program()));
+        if let Some(record) = &booked.keyless {
+            self.kernel.release_ask(record);
         }
         if minted == Some(Minted::OutsideCompletion) {
             run.posted_to = run.request.target_trait.clone().map(|trait_name| Arc::<[String]>::from([trait_name]));
@@ -1970,17 +1970,19 @@ impl EmbeddedServer {
         if let Some(asker) = request.asked_under {
             if self.flights.lock().get(&asker).is_some_and(|f| f.holds_process() && f.owed.scope().session == process) {
                 let refusal = ServerRefusal::of(Refusal::DISPATCH_NO_REPLY, format!("a dispatch made while answering dispatch #{asker}'s host asks runs in the process that dispatch holds until this answer: it would wait on itself (EXEC-CONC-2)"));
+                self.release_booked(&booked);
                 return Err(self.refused_in_place(process.zip(request.order), refusal));
             }
         }
         if let Some(heard) = self.kernel.page_says(&request) {
+            self.release_booked(&booked);
             let answer = Core::told(&self.kernel, heard.clone(), heard, caller);
             let answer = self.settle_after(Ok((answer, Stream::new())));
             return self.publish(answer);
         }
         if let (Some(place), Some(client)) = (request.order.clone(), process.as_deref()) {
             let orbital = orbital.to_string();
-            return self.start_in_order(&place, client, RuntimeKernel::request_mounts(&request), move |core, message, next, ticket| {
+            return self.start_in_order(&place, client, RuntimeKernel::request_mounts(&request), booked, move |core, message, next, ticket, booked| {
                 core.start_kept(Some(message), &orbital, (request, caller), Some(ticket), booked, Some(next))
             });
         }
@@ -1998,7 +2000,10 @@ impl EmbeddedServer {
         });
         // Published after the settle: a callback told during it may drive, and this call's stream is the one left to read.
         match (posted, pending) {
-            (Err(refusal), _) => self.settle_after(Err(refusal)),
+            (Err(refusal), _) => {
+                self.release_booked(&booked);
+                self.settle_after(Err(refusal))
+            }
             (Ok(crate::kernel::owners::HostSlot::Posted), _) => self.settle_after(Ok(ServerProgress::Queued { ticket: ticket.get() })),
             (Ok(crate::kernel::owners::HostSlot::Free(claim)), Some((request, caller))) => {
                 let started = self.start_now(None, orbital, request, caller, None, booked);
@@ -2018,7 +2023,8 @@ impl EmbeddedServer {
         place: &RequestPlace,
         client: &str,
         mounts: bool,
-        start: impl FnOnce(&Core, &crate::kernel::Turn<'_>, NextRequest, u64) -> Landed + Send + 'static,
+        booked: Booked,
+        start: impl FnOnce(&Core, &crate::kernel::Turn<'_>, NextRequest, u64, Booked) -> Landed + Send + 'static,
     ) -> Result<ServerProgress, ServerRefusal> {
         let ticket = self.next_id();
         let core = self.weakly();
@@ -2027,11 +2033,12 @@ impl EmbeddedServer {
             let (message, next) = match opening {
                 Ok(opening) => opening,
                 Err(refused) => {
+                    core.release_booked(&booked);
                     core.answer_ready(ticket, Err(Core::refused(refused)));
                     return core.tell_ready();
                 }
             };
-            let started = start(&core, message, next, ticket);
+            let started = start(&core, message, next, ticket, booked);
             if !matches!(started, Ok((ServerProgress::Queued { .. }, _))) {
                 core.answer_ready(ticket, started);
                 core.tell_ready();
@@ -2128,25 +2135,19 @@ impl EmbeddedServer {
             if let Some(ask_ref) = site.ask_ref {
                 let kept = self.tickets.lock().asked.remove(&ask_ref).ok_or_else(|| format!("no keyless call is asked as askRef {ask_ref}"))?;
                 *site = kept.site;
-                // The record's key names the session the call was made in.
-                let mut recorded = site.clone();
-                if let Some(asker) = recorded.asker.as_mut() {
-                    asker.client_id = asker.client_id.take().or_else(|| kept.scratch.clone());
-                }
-                keyless = Some(Arc::new(recorded));
+                keyless = kept.record;
                 scratch = kept.scratch;
                 program = kept.program;
                 outside = kept.outside;
                 asker_op = kept.op;
             }
         }
-        // The call this completion ends; a stream's item ends none.
-        let ends = match &completion {
+        // The keyed call this completion ends; a stream's item ends none.
+        let answers: Option<Arc<str>> = match &completion {
             CompletionWire::Message { .. } => None,
-            CompletionWire::Os { site, key, .. } | CompletionWire::Substrate { site, key, .. } => Some((site.clone(), Some(key.clone()))),
-            CompletionWire::Call { site, key, .. } => Some((site.clone(), key.clone())),
+            CompletionWire::Os { key, .. } | CompletionWire::Substrate { key, .. } => Some(Arc::from(key.as_str())),
+            CompletionWire::Call { key, .. } => key.as_deref().map(Arc::from),
         };
-        let answers: Option<Arc<str>> = ends.as_ref().and_then(|(_, key)| key.as_deref()).map(Arc::from);
         let waited = match &completion {
 
 
@@ -2158,13 +2159,12 @@ impl EmbeddedServer {
         let made = match waited {
             Some(made) => made,
             None => {
-                let made = completion.fired()?.and_then(|(site, (event, payload))| self.fired_request(site, event, payload));
+                let ended = Booked { answers: answers.clone(), keyless: keyless.clone(), ..Booked::from(None) };
+                let fired = completion.fired().inspect_err(|_| self.release_booked(&ended))?;
+                let made = fired.and_then(|(site, (event, payload))| self.fired_request(site, event, payload));
                 // No route: no step comes, so the call ends here.
-                if let (None, Some((site, key))) = (&made, &ends) {
-                    match key {
-                        Some(key) => self.kernel.release_ask(key),
-                        None => self.end_answered(keyless.as_deref().unwrap_or(site), program),
-                    }
+                if made.is_none() {
+                    self.release_booked(&ended);
                 }
                 made
             }
@@ -2577,6 +2577,10 @@ impl EmbeddedServer {
         let mut traced = Vec::new();
         for pending in requests.iter_mut() {
             let keyless_call = matches!(pending.request, super::wire::IoRequestWire::CallService { key: None, .. });
+            let record: Option<Arc<str>> = match &pending.request {
+                super::wire::IoRequestWire::CallService { record, .. } => record.as_deref().map(Arc::from),
+                _ => None,
+            };
             match &pending.request {
                 super::wire::IoRequestWire::Substrate { op, args, key: Some(key), .. } if orbital_core_base::runs_on::is_trace_subscription(op, args) => {
                     self.traces.open(key, scope.session.as_deref());
@@ -2599,7 +2603,7 @@ impl EmbeddedServer {
                     let outside = crate::kernel::addresses(posted_to.as_ref(), &site.trait_name);
                     let mut tickets = self.tickets.lock();
                     let ask_ref = tickets.next_id();
-                    tickets.asked.insert(ask_ref, AskedCall { site: site.clone(), scratch: scope.scratch.clone(), program, outside, op: scope.op });
+                    tickets.asked.insert(ask_ref, AskedCall { site: site.clone(), record, scratch: scope.scratch.clone(), program, outside, op: scope.op });
                     site.ask_ref = Some(ask_ref);
                     asked.push((pending.id, ask_ref));
                 }
@@ -2631,9 +2635,15 @@ impl EmbeddedServer {
 
     /// Drop a held completion payload no request will start (its call was cancelled); whether one was held.
     pub fn drop_held_payload(&self, ticket: u64) -> bool {
+        let _call = self.kernel.host_drain();
         let held = self.held.lock().payloads.remove(&ticket).is_some();
-        held || self.tickets.lock().minted.remove(&ticket).is_some()
-    }
+        let minted = self.tickets.lock().minted.remove(&ticket);
+        // A keyed call's key may name a newer call by now (cancelled, then asked again): only a keyless record is this
+        // request's own.
+        if let Some(record) = minted.as_ref().and_then(|made| made.booked.keyless.as_deref()) {
+            self.kernel.release_ask(record);
+        }
+        held || minted.is_some()    }
 
     /// A held deferring ask finished: the route event its outcome fires, its payload held for the request the host
     /// starts. `None` when the ask has no route for this outcome (EXEC-QUEUE-10).
@@ -4925,6 +4935,124 @@ mod program_context_tests {
                 "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }] }] }))
         .unwrap();
         EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
+    }
+
+    /// [`keyless_writer`] whose `GO` makes `calls` keyless calls in one step.
+    fn keyless_caller(calls: usize) -> EmbeddedServer {
+        let call = json!(["call-service", "svc", "work", {}, { "emit": { "success": "DONE", "failure": "FAILED" } }]);
+        let schema = from_json_value(&json!({
+            "name": "App", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Writer", "linkedEntity": "Note", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "GO", "name": "GO" }, { "key": "DONE", "name": "DONE" }, { "key": "FAILED", "name": "FAILED" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GO", "effects": vec![call; calls] },
+                        { "from": "idle", "to": "idle", "event": "DONE", "effects": [] },
+                        { "from": "idle", "to": "idle", "event": "FAILED", "effects": [] }] } }],
+                "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }] }] }))
+        .unwrap();
+        EmbeddedServer::new(schema, crate::support::SCHEDULER).unwrap()
+    }
+
+    /// `GO`, every call it asks deferred; the completion each would post.
+    fn defer_all(server: &EmbeddedServer) -> Vec<CompletionWire> {
+        let mut progress = server.start_released("Main", released_go(), Some(Minted::ProgramCompletion)).unwrap();
+        let mut completions = Vec::new();
+        loop {
+            let ServerProgressWire::Await { flight, mut requests } = server.started_wire(&progress) else { return completions };
+            let site = requests[0].request.site_mut().expect("a call has a site").clone();
+            completions.push(CompletionWire::Call { site, key: None, outcome: CallOutcomeWire::Answered { ok: Value::Null } });
+            progress = server.resume(flight, vec![IoReply { id: RequestId::from_raw(requests[0].id), answer: IoAnswer::ServiceDeferred }]).unwrap();
+        }
+    }
+
+    fn records(server: &EmbeddedServer) -> usize {
+        server.kernel.settle_host_work();
+        server.kernel.deferred_keys().len()
+    }
+
+    fn finishes(server: &EmbeddedServer, completion: CompletionWire) {
+        let (orbital, request) = server.completion_request(completion).unwrap().expect("the site routes success");
+        assert!(matches!(server.start(&orbital, request), Ok(ServerProgress::Done(_))));
+    }
+
+    #[test]
+    fn a_keyless_call_is_recorded_once_however_often_its_step_is_replayed() {
+        bounded(|| {
+            let server = keyless_caller(2);
+            let completions = defer_all(&server);
+            assert_eq!(records(&server), 2);
+            completions.into_iter().for_each(|completion| finishes(&server, completion));
+            assert_eq!(records(&server), 0);
+        });
+    }
+
+    #[test]
+    fn control_one_keyless_call_has_one_record_named_by_its_ask_until_its_completion_runs() {
+        bounded(|| {
+            let server = keyless_caller(1);
+            let completion = defer_all(&server).remove(0);
+            let named: Vec<String> = server.tickets.lock().asked.values().filter_map(|asked| asked.record.as_deref().map(str::to_string)).collect();
+            assert_eq!(server.kernel.deferred_keys(), named);
+            finishes(&server, completion);
+            assert_eq!(records(&server), 0);
+        });
+    }
+
+    #[test]
+    fn a_completion_that_is_no_outcome_releases_its_record() {
+        bounded(|| {
+            let server = keyless_caller(1);
+            let CompletionWire::Call { site, key, .. } = defer_all(&server).remove(0) else { panic!("a call") };
+            let bad = CompletionWire::Call { site, key, outcome: CallOutcomeWire::Cancelled { cancelled: false } };
+            assert!(server.completion_request(bad).is_err());
+            assert_eq!(records(&server), 0);
+        });
+    }
+
+    #[test]
+    fn a_completion_refused_before_it_starts_releases_its_record() {
+        bounded(|| {
+            let server = keyless_caller(1);
+            let completion = defer_all(&server).remove(0);
+            let (orbital, mut request) = server.completion_request(completion).unwrap().expect("the site routes success");
+            let (flight, asks) = awaiting(server.start_released("Main", released_go(), Some(Minted::ProgramCompletion)));
+            assert!(server.holds_process(flight), "control: an unkeyed call holds the process");
+            request.asked_under = Some(flight);
+            let refused = server.start(&orbital, request).err().expect("refused");
+            assert_eq!(refused.code, "DISPATCH_NO_REPLY");
+            // The release waits in the held process's mailbox until the holding turn has ended.
+            assert!(server.resume(flight, served_ok(&asks)).is_ok());
+            assert_eq!(records(&server), 0);
+        });
+    }
+
+    #[test]
+    fn a_dropped_completion_request_releases_its_record() {
+        bounded(|| {
+            let server = keyless_caller(1);
+            let completion = defer_all(&server).remove(0);
+            let (_, request) = server.completion_request(completion).unwrap().expect("the site routes success");
+            assert!(server.drop_held_payload(request.held_payload.expect("a ticket")));
+            assert_eq!(records(&server), 0);
+        });
+    }
+
+    #[test]
+    fn control_dropping_a_keyed_completion_leaves_the_record_its_key_may_now_name() {
+        bounded(|| {
+            let server = keyless_caller(1);
+            defer_all(&server);
+            // Stands for the newer call under the dropped completion's key.
+            let record: Arc<str> = server.kernel.deferred_keys().remove(0).into();
+            server.held.lock().payloads.insert(u64::MAX, (Value::Null, None, Some(Arc::clone(&record))));
+            assert!(server.drop_held_payload(u64::MAX));
+            let mut request = released_go();
+            server.mint_booked("Main", &mut request, Booked { answers: Some(record), ..Booked::from(None) });
+            assert!(server.drop_held_payload(request.held_payload.expect("a ticket")));
+            assert_eq!(records(&server), 1);
+        });
     }
 
     /// The completion a JSON host posts for the call it deferred, echoing the site as it got it.

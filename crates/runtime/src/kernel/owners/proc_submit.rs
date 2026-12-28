@@ -644,6 +644,19 @@ mod tests {
         parked.answer(Vec::new());
     }
 
+    // The record outlives the check-out of its rest: at no moment has the process neither.
+    #[test]
+    fn a_drop_between_a_keyed_answer_and_the_mailing_of_its_rest_is_refused() {
+        let (kernel, id, mut parked) = parked_for_a_keyed_ask();
+        let rest = parked.rest_of(Ok(Vec::new())).expect("the turn is parked");
+        let (done, answered) = mpsc::channel();
+        kernel.begin_drop(&id, Box::new(move |answer| done.send(answer.map_err(|refused| refused.kind)).expect("the test listens")));
+        assert_eq!(answered.try_recv(), Ok(Err("invalid")));
+        parked.mail(rest);
+        kernel.settle_host_work();
+        drop_and_settle(&kernel, id);
+    }
+
     #[test]
     fn control_a_drop_is_taken_once_the_keyed_host_ask_is_answered() {
         let (kernel, id, parked) = parked_for_a_keyed_ask();

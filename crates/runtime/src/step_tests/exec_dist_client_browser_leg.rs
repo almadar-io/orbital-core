@@ -337,3 +337,37 @@ fn a_folded_server_emit_opens_a_local_mock_guest_in_the_browser() {
     let opened = format!("{folded:?}");
     assert!(opened.contains("guest-") && !opened.contains("answers later"), "{opened}");
 }
+
+/// std-guest-session's shape: a server trait asks, the `[client]` trait opens with routed outcomes.
+#[test]
+fn a_local_open_asked_by_a_server_emit_answers_its_success_route_in_the_browser() {
+    let open = json!([["program/open", ["quote", mock_guest_program().to_string()], { "local": true },
+        { "emit": { "success": "GUEST_OPENED", "failure": "GUEST_FAILED" } }]]);
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "books", "typeContractVersion": 1, "orbitals": [{
+            "name": "Books",
+            "entity": { "name": "Invoice", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Session", "linkedEntity": "Invoice",
+                  "emits": [{ "event": "LOCAL_OP", "scope": "external" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "ASK", "effects": [["emit", "LOCAL_OP", {}]] }] } },
+                { "name": "Front", "linkedEntity": "Invoice", "dispatch": "client",
+                  "listens": [{ "event": "LOCAL_OP", "triggers": "LOCAL_OP", "source": { "kind": "trait", "trait": "Session" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "opening" }, { "name": "opened" }, { "name": "failed" }],
+                      "transitions": [
+                          { "from": "idle", "to": "opening", "event": "LOCAL_OP", "effects": open },
+                          { "from": "opening", "to": "opened", "event": "GUEST_OPENED" },
+                          { "from": "opening", "to": "failed", "event": "GUEST_FAILED" }
+                      ] } }
+            ]
+        }]
+    }))
+    .unwrap();
+    let k = crate::support::TestKernel::client().register(schema);
+    let answer = from_json_value(&json!({ "success": true,
+        "emittedEvents": [{ "event": "LOCAL_OP", "source": { "orbital": "Books", "trait": "Session", "dispatched": true } }] }))
+    .unwrap();
+    let folded = k.program_turn().apply_server_response(&answer, &Default::default()).unwrap();
+    assert_eq!(k.program_turn().get_state("Front", None).map(|s| s.current_state).as_deref(), Some("opened"), "{folded:?}");
+}

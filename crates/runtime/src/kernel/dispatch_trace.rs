@@ -477,7 +477,7 @@ mod tests {
         let requests = [
             PendingRequest {
                 id: crate::resumable::RequestId::from_raw(1),
-                request: IoRequest::CallService { service: "fixture".into(), method: "read".into(), args: Value::Null, key: Some("call".into()), caller: None, site: None },
+                request: IoRequest::CallService { service: "fixture".into(), method: "read".into(), args: Value::Null, key: Some("call".into()), caller: None, record: None, site: None },
             },
             PendingRequest {
                 id: crate::resumable::RequestId::from_raw(2),

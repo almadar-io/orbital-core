@@ -378,7 +378,7 @@ mod unprovided_tests {
 
     #[test]
     fn control_an_unanswered_http_ask_still_fails_as_a_service_error() {
-        let call = IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: None, caller: None, site: None };
+        let call = IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: None, caller: None, record: None, site: None };
         assert_eq!(accepted(call), IoAnswer::Service(Err("Integration not configured: s.m".to_string())));
     }
 
@@ -390,6 +390,7 @@ mod unprovided_tests {
             args: Value::Null,
             key: None,
             caller: None,
+            record: None,
             site: None,
         };
         let service: Arc<dyn ServiceHandler> = Arc::new(HostAnswered);
@@ -407,6 +408,7 @@ mod unprovided_tests {
             args: Value::Null,
             key: None,
             caller: None,
+            record: None,
             site: None,
         };
         let host = BlockingHost { source: &HostAnswered, service: None, substrate: None };

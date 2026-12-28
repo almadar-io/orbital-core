@@ -314,6 +314,8 @@ pub enum IoRequest {
         args: Value,
         key: Option<String>,
         caller: Option<ServiceCaller>,
+        /// A keyless call's record, named by its ask: [`host_call_key`] with no program key.
+        record: Option<String>,
         /// Where the call is made from; `None` for a call outside a transition's effects.
         site: Option<CallSite>,
     },
@@ -1305,7 +1307,7 @@ mod call_completion_tests {
             IoRequest::DeleteRow { entity_type: text(), collection: text(), id: text() },
         ];
         let others = [
-            IoRequest::CallService { service: text(), method: text(), args: Value::from(0.0), key: None, caller: None, site: None },
+            IoRequest::CallService { service: text(), method: text(), args: Value::from(0.0), key: None, caller: None, record: None, site: None },
             IoRequest::CancelCall { key: text() },
             IoRequest::Substrate { op: text(), args: Vec::new(), key: None, site: None, asker: Asker::default() },
             IoRequest::Guest {

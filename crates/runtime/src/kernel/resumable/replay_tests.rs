@@ -11,6 +11,7 @@ fn call(id: u64, key: Option<&str>) -> PendingRequest {
             args: Value::Null,
             key: key.map(str::to_string),
             caller: None,
+            record: None,
             site: None,
         },
     }
@@ -403,6 +404,7 @@ fn keyed(key: &str) -> IoRequest {
         args: Value::Null,
         key: Some(key.into()),
         caller: None,
+        record: None,
         site: None,
     }
 }

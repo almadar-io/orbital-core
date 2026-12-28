@@ -418,7 +418,7 @@ fn a_completion_arriving_mid_dispatch_waits_in_the_mailbox_and_reads_what_the_di
 fn booked(sink: &orbital_core_runtime::os_host::completion::KernelCompletionSink, key: &str, site: &orbital_core_runtime::resumable::CallSite) {
     use orbital_core_runtime::resumable::{IoAnswer, IoRequest};
     let scope = sink.begin_dispatch();
-    let request = IoRequest::CallService { service: "gate".into(), method: "wait".into(), args: Value::Null, key: Some(key.to_string()), caller: None, site: Some(site.clone()) };
+    let request = IoRequest::CallService { service: "gate".into(), method: "wait".into(), args: Value::Null, key: Some(key.to_string()), caller: None, record: None, site: Some(site.clone()) };
     assert!(matches!(scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &request), IoAnswer::ServiceDeferred));
 }
 

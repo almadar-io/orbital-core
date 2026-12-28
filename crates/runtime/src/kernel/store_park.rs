@@ -811,7 +811,7 @@ impl DriverCalls {
 
 impl crate::kernel::Turn<'_> {
     /// Ask `ask` of its driver's process: the leg waits on the call's reply. `shared`: a step's own ask ([`Asked::shared`]).
-    pub(crate) fn ask_driver(&self, ask: StoreAsk, shared: bool, seed: Option<String>) -> crate::resumable::StoreLeg {
+    pub(crate) fn ask_driver(&self, ask: StoreAsk, shared: bool, seed: Option<crate::resumable::SeedClaim>) -> crate::resumable::StoreLeg {
         let call = StoreCall::new(&ask.key, self.call_landing(|| ask.key.clone()));
         let kernel = self.kernel();
         let asked = Asked::new(&ask, call.clone(), self.running_process(), shared, kernel.io.serial_stores_of(&ask.request), self.store_ask_envelope(), self.origin()).under(kernel.program().registrations);

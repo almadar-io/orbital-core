@@ -200,6 +200,24 @@
         assert_eq!(row_parks_after_ana_ends(false)[1], Some((false, false)));
     }
 
+    /// The asks holding the program's process and its records, after `end` ends a holding park.
+    fn left_by_a_holding_park(end: fn(HostParked)) -> Option<(usize, usize)> {
+        let kernel = calling_kernel();
+        end(kernel.park_for_host(&kernel.program_turn(), held_turn(&kernel), None, true));
+        kernel.settle_host_work();
+        kernel.owner_pool().procs.with(&ProcessId::Program, |proc| (proc.asking, proc.host_parks.len()))
+    }
+
+    #[test]
+    fn control_an_answered_park_lets_its_process_go() {
+        assert_eq!(left_by_a_holding_park(|parked| parked.answer(Vec::new())), Some((0, 0)));
+    }
+
+    #[test]
+    fn control_a_dropped_park_lets_its_process_go() {
+        assert_eq!(left_by_a_holding_park(drop), Some((0, 0)));
+    }
+
     #[test]
     fn work_posted_for_a_parked_ask_stays_admitted_until_its_last_answer_lands() {
         let (dones, admitted) = started(2);

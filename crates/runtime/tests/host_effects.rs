@@ -2326,6 +2326,7 @@ mod os_twin {
                 args: Value::Null,
                 key: None,
                 caller: None,
+                record: None,
                 site: None,
             };
             let IoAnswer::Service(Err(message)) = native_host().answer(&orbital_core_runtime::kernel::Answering::outside(), &request) else {

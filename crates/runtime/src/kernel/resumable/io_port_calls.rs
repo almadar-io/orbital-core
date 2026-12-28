@@ -280,6 +280,7 @@ impl ServiceHandler for IoPort {
             args: args.clone(),
             key: key.map(|key| self.host_key(key)),
             caller: caller.cloned(),
+            record: key.is_none().then(|| self.host_key("")),
             site: self.scratch().site.lock().clone(),
         }) {
             Asked::Answer(IoAnswer::Service(out)) => out,

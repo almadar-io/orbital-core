@@ -125,7 +125,7 @@ pub struct DispatchContinuation {
     /// The asker-turn work this dispatch is running for one of its asks, or was posted to run.
     pub(crate) own: Option<Box<crate::kernel::dispatch_run::OwnLeg>>,
     /// The boot seeds still to write before this dispatch's first step; `None` until taken (the seed barrier).
-    pub(crate) seeds: Option<std::collections::VecDeque<(String, StoreAsk)>>,
+    pub(crate) seeds: Option<std::collections::VecDeque<(SeedClaim, StoreAsk)>>,
     /// Whether this dispatch yielded at a unit boundary: its rest is its process's own next message, ahead of the
     /// process's other mail, whatever the process holds.
     pub(crate) running: bool,
@@ -213,6 +213,22 @@ impl DispatchContinuation {
     }
 }
 
+/// A run's hold on one registered seed. A failed ensure's retry is claimed while this lives, so a run that ends before
+/// the answer gives it back.
+#[derive(Debug)]
+pub(crate) struct SeedClaim {
+    pub(crate) origin: String,
+    pub(crate) retries: Option<Arc<Mutex<HashSet<String>>>>,
+}
+
+impl Drop for SeedClaim {
+    fn drop(&mut self) {
+        if let Some(retries) = &self.retries {
+            retries.lock().remove(&self.origin);
+        }
+    }
+}
+
 /// A parked row ask, answered by its driver's process.
 pub(crate) struct StoreLeg {
     pub(crate) ask: StoreAsk,
@@ -220,7 +236,7 @@ pub(crate) struct StoreLeg {
     pub(crate) call: crate::kernel::store_park::StoreCall,
     /// A boot ensure of a driver's declared indexes and fields (its registered key): no step asked it, so its answer is checked,
     /// never journaled.
-    pub(crate) seed: Option<String>,
+    pub(crate) seed: Option<SeedClaim>,
     /// Set on a leg of a round of several asks (EXEC-QUEUE-8a): the round's later legs, their drivers already sent,
     /// journaled in order after this one.
     pub(crate) round: Option<std::collections::VecDeque<StoreLeg>>,
@@ -296,7 +312,7 @@ pub struct ResolveContinuation {
     /// The store ask this resolve is parked on and its driver's dispatch (EXEC-STORE-4).
     pub(crate) store: Option<Box<StoreLeg>>,
     /// The boot seeds still to write before the resolve reads; `None` until taken (the seed barrier).
-    pub(crate) seeds: Option<std::collections::VecDeque<(String, StoreAsk)>>,
+    pub(crate) seeds: Option<std::collections::VecDeque<(SeedClaim, StoreAsk)>>,
     /// What is read instead of the row-set reference.
     pub(crate) instead: Option<Box<ReadInstead>>,
 }

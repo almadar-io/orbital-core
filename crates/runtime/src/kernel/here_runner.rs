@@ -330,7 +330,7 @@ impl HereRunner {
             return;
         };
         let join = kernel.park_for_host(message, turn, frame, holds).join();
-        let holds = join.parked.holds_process();
+        let Some(holds) = join.parked.holds_process() else { return };
         self.advance(token, unposted, holds, join, stages(requests), &own);
     }
 

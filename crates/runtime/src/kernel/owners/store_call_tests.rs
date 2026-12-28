@@ -533,7 +533,7 @@
         let pool = Arc::clone(kernel.owner_pool());
         let ask = super::process_drive::AskId::of_parked(ProcessId::Program);
         let origin = Origin::root().also(Work::Program).also(Work::Tick(sender.0, sender.1));
-        let park = super::host_asks::HostPark { ask: ask.clone(), origin, wait: None, turn: None, holds: false, session: None, ended: false };
+        let park = super::host_asks::HostPark { ask: ask.clone(), origin, wait: None, turn: None, holds: false, for_ask: None, owed: None, session: None, ended: false };
         pool.procs.with_or_new(&ProcessId::Program, |proc| proc.host_parks.push(park));
         held_mailbox(&pool, &line("k1"));
         pool.procs.with(&line("k1"), |proc| proc.asking = 1);
@@ -2426,7 +2426,7 @@
         let site = crate::resumable::CallSite { orbital: None, trait_name: "Beat".into(), follow_on: false, entity_id: crate::process_result::RUNTIME_SINGLETON.into(), emit: Default::default() };
         for session in [Some("ana"), None] {
             let key = crate::resumable::host_call_key(session, "Beat", "", "k");
-            let call = crate::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some(key.clone()), caller: None, site: Some(site.clone()) };
+            let call = crate::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some(key.clone()), caller: None, record: None, site: Some(site.clone()) };
             let _ = served.sink.begin_dispatch().answer(&|_: &crate::resumable::IoRequest| crate::resumable::IoAnswer::ServiceDeferred, &call);
             served.sink.complete(&site, &key, Ok(Value::Null));
         }
@@ -2652,7 +2652,7 @@
     }
 
     fn desk_call(site: &crate::resumable::CallSite, key: &str) -> crate::resumable::IoRequest {
-        crate::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some(key.to_string()), caller: None, site: Some(site.clone()) }
+        crate::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some(key.to_string()), caller: None, record: None, site: Some(site.clone()) }
     }
 
     // EXEC-CONC-1 (owner 2026-11-30, Q1): the completion of an ask session `ana` made waits in its receiver's mailbox

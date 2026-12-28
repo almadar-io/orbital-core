@@ -123,23 +123,18 @@ impl RuntimeKernel {
     /// Every registered seed not yet landed, each under a fresh ask key: a run writes them before its first step,
     /// even while another run's leg for one awaits the host (seeds are creates; `duplicate-id` is their no-op).
     /// A failed ensure stays registered, so the next run asks it again (EXEC-STORE-6): its entity's row asks answer the recorded failure until an ensure lands.
-    pub(crate) fn pending_store_seeds(&self) -> std::collections::VecDeque<(String, StoreAsk)> {
+    pub(crate) fn pending_store_seeds(&self) -> std::collections::VecDeque<(crate::resumable::SeedClaim, StoreAsk)> {
         let mut retries = self.ensure_retries.lock();
         self.store_seeds
             .lock()
             .iter()
-            .filter(|ask| match &ask.ensure {
-                Some(ensure) if self.io.has_index_failure(&ensure.entity_type) => retries.insert(ask.key.clone()),
-                _ => true,
-            })
-            .map(|ask| {
-                (
-                    ask.key.clone(),
-                    StoreAsk {
-                        key: self.io.next_store_key(),
-                        ..ask.clone()
-                    },
-                )
+            .filter_map(|ask| {
+                let failed = ask.ensure.as_ref().is_some_and(|ensure| self.io.has_index_failure(&ensure.entity_type));
+                if failed && !retries.insert(ask.key.clone()) {
+                    return None;
+                }
+                let claim = crate::resumable::SeedClaim { origin: ask.key.clone(), retries: failed.then(|| self.ensure_retries.clone()) };
+                Some((claim, StoreAsk { key: self.io.next_store_key(), ..ask.clone() }))
             })
             .collect()
     }
@@ -151,7 +146,7 @@ impl RuntimeKernel {
 
     /// The ensures still registered for an entity `asks` touches: a program loaded after this run took its seeds binds
     /// it, and EXEC-STORE-6 sends the ensure before the entity's first row ask.
-    fn ensures_due(&self, asks: &[StoreAsk]) -> std::collections::VecDeque<(String, StoreAsk)> {
+    fn ensures_due(&self, asks: &[StoreAsk]) -> std::collections::VecDeque<(crate::resumable::SeedClaim, StoreAsk)> {
         let touches = |request: &IoRequest, entity: &str| match request {
             IoRequest::ReadRow { entity_type, .. }
             | IoRequest::ListRows { entity_type, .. }
@@ -165,17 +160,11 @@ impl RuntimeKernel {
             .filter(|seed| seed.ensure.as_ref().is_some_and(|ensure| {
                 !self.io.has_index_failure(&ensure.entity_type) && asks.iter().any(|ask| touches(&ask.request, &ensure.entity_type))
             }))
-            .map(|seed| (seed.key.clone(), StoreAsk { key: self.io.next_store_key(), ..seed.clone() }))
+            .map(|seed| (crate::resumable::SeedClaim { origin: seed.key.clone(), retries: None }, StoreAsk { key: self.io.next_store_key(), ..seed.clone() }))
             .collect()
     }
 
-    /// The retry of the seed `origin` is no longer in flight: a later run may ask it again.
-    pub(crate) fn release_seed_retry(&self, origin: &str) {
-        self.ensure_retries.lock().remove(origin);
-    }
-
-    pub(crate) fn seed_landed(&self, ask: &StoreAsk, answer: &IoAnswer, origin: &str) {
-        self.release_seed_retry(origin);
+    pub(crate) fn seed_landed(&self, ask: &StoreAsk, answer: &IoAnswer, claim: crate::resumable::SeedClaim) {
         if let Some(ensure) = &ask.ensure {
             match answer {
                 IoAnswer::Wrote(Err(message)) => {
@@ -197,7 +186,7 @@ impl RuntimeKernel {
         if !failed_ensure {
             self.store_seeds
                 .lock()
-                .retain(|registered| registered.key != origin);
+                .retain(|registered| registered.key != claim.origin);
         }
     }
 
@@ -540,16 +529,13 @@ impl crate::kernel::Turn<'_> {
                     return Ok(Progress::Await { continuation: c, requests: Vec::new() });
                 };
                 if let Some(error) = crate::kernel::store_park::driver_failure(&reply) {
-                    if let Some(origin) = &seed {
-                        self.kernel().release_seed_retry(origin);
-                    }
                     self.observe_dispatch(&c.run, Some(error.to_string()));
                     return Err(error);
                 }
                 let answered = StoreAsk { key: call.key().to_string(), ..ask.clone() };
                 let answer = self.store_answered(&answered, reply);
                 if let Some(origin) = seed {
-                    self.kernel().seed_landed(&ask, &answer, &origin);
+                    self.kernel().seed_landed(&ask, &answer, origin);
                     continue;
                 }
                 c.journal.push(Exchange::new(ask.request, answer).answered_ahead(round.is_some()));
@@ -968,12 +954,12 @@ impl crate::kernel::Turn<'_> {
         RuntimeKernel::continuation_of(self.run_of(Vec::new()))
     }
 
-    pub(crate) fn seed_leg_for(&self, origin: String, ask: StoreAsk) -> Option<Box<StoreLeg>> {
+    pub(crate) fn seed_leg_for(&self, claim: crate::resumable::SeedClaim, ask: StoreAsk) -> Option<Box<StoreLeg>> {
         // Another run's leg landed it while this run was on the seeds before it.
-        if !self.kernel().store_seeds.lock().iter().any(|registered| registered.key == origin) {
+        if !self.kernel().store_seeds.lock().iter().any(|registered| registered.key == claim.origin) {
             return None;
         }
-        Some(Box::new(self.ask_driver(ask, false, Some(origin))))
+        Some(Box::new(self.ask_driver(ask, false, Some(claim))))
     }
 
     /// The driver orbital's dispatch of the verb `ask` maps to, in a frame of its own keyed by the ask.
@@ -1142,8 +1128,20 @@ mod ensure_retry_tests {
         assert_eq!(retry.len(), 1, "the next run asks a failed ensure again");
         assert!(kernel.pending_store_seeds().is_empty(), "a second run while that retry is in flight does not ask it again");
         let (origin, ask) = retry.into_iter().next().expect("retry");
-        kernel.seed_landed(&ask, &IoAnswer::Wrote(Err("cannot connect".into())), &origin);
+        kernel.seed_landed(&ask, &IoAnswer::Wrote(Err("cannot connect".into())), origin);
         assert_eq!(kernel.pending_store_seeds().len(), 1, "once the retry lands, the next run asks it again (EXEC-STORE-6)");
+    }
+
+    #[test]
+    fn a_run_that_ends_before_its_retries_land_gives_them_back() {
+        let kernel = kernel();
+        kernel.store_seeds.lock().push_back(ensure("seed-1"));
+        kernel.io.set_index_failure("Ticket", Some("cannot connect".into()));
+        let held = kernel.pending_store_seeds();
+        assert_eq!(held.len(), 1, "control: the run claims the retry");
+        assert!(kernel.pending_store_seeds().is_empty(), "control: the claim holds while that run lives");
+        drop(held);
+        assert_eq!(kernel.pending_store_seeds().len(), 1, "a run that ended without an answer kept the retry claimed for good");
     }
 }
 

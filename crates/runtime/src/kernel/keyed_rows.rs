@@ -147,17 +147,6 @@ impl RuntimeKernel {
         }
     }
 
-    /// [`Self::release_ask`] of a keyless call, which no host names. A program step's key names the viewer it worked
-    /// for, or nobody.
-    pub(crate) fn release_keyless(&self, session: Option<&str>, trait_name: &str, row: &str, program: bool) {
-        let named = super::resumable::site_call_key(session, trait_name, row, "");
-        let held = self.records.all_deferred().iter().any(|(owner, ask)| owner == trait_name && ask.key == named);
-        match program && !held {
-            true => self.release_ask(&super::resumable::site_call_key(None, trait_name, row, "")),
-            false => self.release_ask(&named),
-        }
-    }
-
     /// [`Self::release_ask`] for a completion refused before its step; a refused item leaves its stream open.
     pub(crate) fn release_refused(&self, site: &crate::resumable::CallSite, host_key: &str, event: &str) {
         if site.emit.on_message.as_deref() != Some(event) {
@@ -183,6 +172,12 @@ impl RuntimeKernel {
         self.records.all_deferred().iter().any(|(owner, ask)| owner == trait_name && names_ask(&ask.key, host_key) && addresses(ask.posted_to.as_ref(), trait_name))
             || (crate::resumable::host_call_parts(host_key).is_some_and(|([_, asker, _], _)| asker == trait_name)
                 && self.session_lives.ask_identities.read().get(host_key).is_some_and(|asked| addresses(asked.posted_to(), trait_name)))
+    }
+
+    /// The key of every recorded ask, keyless ones included.
+    #[cfg(test)]
+    pub(crate) fn deferred_keys(&self) -> Vec<String> {
+        self.records.all_deferred().into_iter().map(|(_, ask)| ask.key).collect()
     }
 
     /// The position the next deferred ask will take; asks recorded from here on are [`Self::pending_asks_since`] it.
@@ -717,6 +712,10 @@ impl crate::kernel::Turn<'_> {
     /// call: its row is not quiet and its session is owed work while it stands.
     pub(super) fn note_deferred_ask(&self, key: Option<&str>, emit: Option<&FetchEmit>) {
         let call = self.step_io().take_deferred_call();
+        // Once per ask, not once per replay of the step that made it.
+        if self.step_io().answered_again() {
+            return;
+        }
         let host_key = self.step_io().host_key(key.unwrap_or_default());
         let streams = |operator: &str| orbital_core_base::os::OsOp::from_name(operator).is_some_and(orbital_core_base::os::OsOp::is_stream);
         // A `call-service` with live messages still ends in one answer: it is a call, not a stream.
@@ -1047,29 +1046,6 @@ mod session_end_tests {
         let _program = turn.enter_program_step(true);
         turn.settle_deferred_asks("Fetch", "row-1", "DONE", &payload);
         assert!(kernel.pending_asks().is_empty());
-    }
-
-    #[test]
-    fn a_keyless_program_ask_is_ended_whether_its_key_names_the_asker_or_nobody() {
-        let kernel = kernel();
-        let session = kernel.host_turn(Some("ana")).session_key().expect("a session is entered");
-        for (named, program, left) in [(Some("ana"), true, false), (None, true, false), (None, false, true)] {
-            let ask = DeferredAsk {
-                key: crate::resumable::host_call_key(named, "Fetch", "row-1", ""),
-                stream: false,
-                routes: vec!["DONE".to_string()],
-                failure: None,
-                call: crate::resumable::DeferredCall { operator: "call-service".to_string(), args: Vec::new() },
-                seq: 0,
-                program,
-                posted_to: None,
-            };
-            let holder = if named.is_some() { session.clone() } else { SessionKey::Program };
-            kernel.records.push_deferred_ask(&holder, ("Fetch".to_string(), "row-1".to_string()), ask);
-            kernel.release_keyless(Some("ana"), "Fetch", "row-1", program);
-            kernel.settle_host_work();
-            assert_eq!(!kernel.records.all_deferred().is_empty(), left, "named {named:?}, program {program}");
-        }
     }
 
     fn turn_of(kernel: &RuntimeKernel, process: ProcessId) -> crate::kernel::Turn<'_> {
