@@ -1296,7 +1296,19 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Validate-preventable: no.
 - **G-ORBITAL-CORE-798** [architectural] — A row given to a viewer is judged in places that cannot wait for a store, so an `@held` membership a store driver keeps is never answered there and the row is withheld from a member too (EXEC-STORE-4). Owner: orbital-core runtime. The asker's own copies of a saved row were cured on 2026-12-28: the saving step judges and may wait (`kernel/drawing.rs` `saves_refused`; seen on a real server, 464 refusals on a chat page). Left, by reading, nothing run: (1) a `per` row of its own process on a driver-kept entity read under `@held`: the seal of the answer and the page opening judge it in place (`kernel/view_record.rs` `frame_writes`, `cut_hidden_rows`, `withhold_hidden`), so its frames, states and emits are withheld; (2) the push of a watched row waits for its verdicts, then `watched_drawing` / `redrawn` judge its payload and `let`s again in place (`kernel/drawing.rs`, `kernel/live.rs`), so a member gets no drawing. No std or behaviors program has such a row (text scan 2026-12-28). Fix: the stepping run judges what it leaves, as it does its saves, and the opening of a page collects its rows and judges them in one read that may wait. Prevention: `step_tests/exec_store_held_driver.rs` with a `per` trait over a driver-kept entity; a type that lets only a run that can wait make a verdict. Severity: medium. Root cause: one-off. Pillar: 1. Evidence: finding. Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-812` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
+- **G-ORBITAL-CORE-812** [architectural] — The walk that draws a page ahead (EXEC-RENDER-12, `kernel/awaited.rs`) follows `do`/`if`/`when`/`let`/`set`/`emit` with code of its own beside the step's (`step_effects.rs`, `cascade.rs`); only guards share the kernel's function, and one test compares one program's drawing with the real step's. Owner: orbital-core runtime. Symptom: a change to the step's effect rules can make the waiting drawing differ from the page. Fix: one walk of an arm's effects with two visitors. Prevention rung: a comparison over the shipped programs.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-813** [owner-decision] — A page whose first load is a read that is not `fetch` (`call-service`, http, `credential-status`) shows nothing ahead: no declaration says that such a call only reads, so it cannot be told from one that changes something (EXEC-RENDER-12). Owner: orbital-core base (operator and integration contracts). Symptom: the studio library and hosting pages stay empty until the answer comes. Prevention rung: none.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+Next code: `G-ORBITAL-CORE-814` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
 
 - **G-ORBITAL-CORE-801** [architectural] — A press passed on to browser listeners posts its server leg only after the browser cascade has ended. Owner: orbital-core runtime (`kernel/client_leg.rs` `finish_begun_client_dispatch`, inside `reply.when_ready`). By reading, 2026-12-28, with the change of that day: a server trait draws a button, a server listener saves, a `[client]` listener also listens; if the browser listener's cascade parks, the save waits until it resumes, and if the cascade answers a dispatch error no leg is built and the save is never posted. No browser step that does either was found. Prevention rung: (3) a port test with a parking and a failing browser listener.
   Pillar: 2. Severity: medium.
