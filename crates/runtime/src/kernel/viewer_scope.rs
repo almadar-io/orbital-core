@@ -545,6 +545,12 @@ impl RuntimeKernel {
         self.sessions.ended_sessions.read().contains_key(session) || self.session_lives.end_asked(session) || self.session_lives.scratch_dropped(session)
     }
 
+    /// [`Self::session_ended`] without an end that was only asked for: what a dispatch already running does in the session
+    /// still counts.
+    pub(crate) fn session_is_over(&self, session: &str) -> bool {
+        self.sessions.ended_sessions.read().contains_key(session) || self.session_lives.scratch_dropped(session)
+    }
+
     /// Whether `session` is one the kernel made for an outside call that named none (EXEC-SEED-5).
     pub(crate) fn is_scratch_session(&self, session: &str) -> bool {
         orbital_core_base::session_key::SessionKey::viewer(session).is_ok_and(|key| self.records.is_scratch(&key))
@@ -557,6 +563,7 @@ impl RuntimeKernel {
 
     /// Open an ended `session` again: a mount that carries the client's own copy rebuilds it.
     pub fn revive_session(&self, session: &str) {
+        self.session_lives.forget_end(session);
         self.sessions.ended_sessions.write().remove(session);
     }
 

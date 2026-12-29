@@ -1179,7 +1179,7 @@ fn a_guests_sched_queues_never_lists_its_openers_processes() {
     let (own, theirs) = (here_processes(&entity["own"]), here_processes(&entity["theirs"]));
     // `Walker` is a boot trait, so its owner, the guest's program, holds the viewer's message.
     assert_eq!(theirs, ["program"], "the guest's queues list its own waiting message and nothing of its opener: {entity}");
-    assert_eq!(own, ["session:opener-viewer"], "control: the opener's queues list its own waiting message and nothing of its guest: {entity}");
+    assert_eq!(own, ["session-trait:Opener@opener-viewer"], "control: the opener's queues list its own waiting message and nothing of its guest: {entity}");
 }
 
 #[test]

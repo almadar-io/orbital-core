@@ -79,6 +79,7 @@ pub(super) struct ArmedTable {
 impl ArmedTable {
     /// Arms `row` of `tick` at `due`; a row fires once per instant, so one that already fired at `due` is disarmed.
     pub(super) fn arm(&self, process: ProcessId, life: u64, trait_name: &str, tick: DeadlineKey, row: DeadlineRow, due: f64) {
+        let process = process.into_record();
         let mut guard = self.held.lock();
         let armed = &mut *guard;
         let slot: TickKey = (trait_name.into(), tick);
@@ -112,6 +113,7 @@ impl ArmedTable {
     }
 
     pub(super) fn disarm(&self, process: ProcessRef<'_>, trait_name: &str, tick: DeadlineKey, row: DeadlineRow) {
+        let process = process.record();
         let mut guard = self.held.lock();
         let armed = &mut *guard;
         let Some(deadlines) = armed.of.get_mut(&process) else { return };
@@ -124,15 +126,16 @@ impl ArmedTable {
 
     /// Whether the process has a row armed or remembers one it fired.
     pub(super) fn holds(&self, process: &ProcessRef<'_>) -> bool {
-        self.held.lock().of.get(process).is_some_and(|deadlines| !deadlines.fired.is_empty() || deadlines.rows.values().any(|rows| !rows.is_empty()))
+        self.held.lock().of.get(&process.record()).is_some_and(|deadlines| !deadlines.fired.is_empty() || deadlines.rows.values().any(|rows| !rows.is_empty()))
     }
 
     /// The process ends: everything it armed goes.
     pub(super) fn forget(&self, process: &ProcessRef<'_>, life: u64) {
-        forget_before(&mut self.held.lock(), process, life + 1);
+        forget_before(&mut self.held.lock(), &process.record(), life + 1);
     }
 
     pub(super) fn forget_traits(&self, process: ProcessRef<'_>, traits: &[String]) {
+        let process = process.record();
         let mut guard = self.held.lock();
         let armed = &mut *guard;
         let Some(deadlines) = armed.of.get_mut(&process) else { return };
@@ -147,6 +150,7 @@ impl ArmedTable {
 
     /// Forgets the armed instants and the fired ones of `trait_name`'s `row`.
     pub(super) fn forget_row(&self, process: ProcessRef<'_>, trait_name: &str, row: &str) {
+        let process = process.record();
         let mut guard = self.held.lock();
         let armed = &mut *guard;
         let Some(deadlines) = armed.of.get_mut(&process) else { return };

@@ -517,6 +517,16 @@ impl SessionLives {
         self.dropped_scratch.lock().contains_key(session)
     }
 
+    /// `session` is opened again: the end that was over is not its next one's.
+    pub(super) fn forget_end(&self, session: &str) {
+        self.ended_at.lock().remove(session);
+    }
+
+    /// Whether `session` has ended and its end has taken what its record held.
+    pub(super) fn end_is_over(&self, session: &str) -> bool {
+        self.ended_at.lock().contains_key(session)
+    }
+
     /// End `session`, every path alike (EXEC-DIST-9): the guests it opened, its view record, its instances, frames and
     /// timers, its mount ledger entry, the entity row of each keyed row no other session holds (EXEC-STEP-1b), and
     /// the host's work for it. `mark`: leave the ended mark a later request is refused by; a scratch id is never

@@ -498,12 +498,9 @@ fn held_schema() -> OrbitalSchema {
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "busy" }],
                       "transitions": [
                           { "from": "idle", "to": "busy", "event": "CALL", "effects": [["call-service", "slow", "work", {}, { "key": "job", "emit": { "success": "DONE" } }]] },
-                          { "from": "busy", "to": "idle", "event": "DONE", "effects": [] }
-                      ] } },
-                { "name": "Slow", "linkedEntity": "Job",
-                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asked" }],
-                      "transitions": [
-                          { "from": "idle", "to": "asked", "event": "SLOW", "effects": [["call-service", "slow", "work", {}]] }
+                          { "from": "busy", "to": "idle", "event": "DONE", "effects": [] },
+                          { "from": "idle", "to": "idle", "event": "SLOW", "effects": [["call-service", "slow", "work", {}]] },
+                          { "from": "busy", "to": "busy", "event": "SLOW", "effects": [["call-service", "slow", "work", {}]] }
                       ] } }
             ]
         }]
@@ -522,7 +519,7 @@ fn answer_calls(requests: Vec<orbital_core_runtime::resumable::PendingRequest>) 
 fn control_an_unkeyed_parked_ask_holds_its_process_until_its_dispatch_commits() {
     within("unkeyed hold control", || {
         let server = mounted(held_schema());
-        let (flight, requests) = awaiting_call(server.start("Main", in_tab("SLOW", "Slow")).unwrap());
+        let (flight, requests) = awaiting_call(server.start("Main", judge("SLOW")).unwrap());
         let ServerProgress::Queued { ticket } = server.start("Main", judge("CALL")).unwrap() else {
             panic!("a dispatch entered while an unkeyed ask held its process");
         };
@@ -540,7 +537,7 @@ fn a_keyed_calls_answer_waits_its_turn_behind_a_dispatch_that_holds_the_process(
     within("keyed answer behind the process holder", || {
         let server = mounted(held_schema());
         let (keyed_flight, keyed_requests) = awaiting_call(server.start("Main", judge("CALL")).unwrap());
-        let (slow_flight, slow_requests) = awaiting_call(server.start("Main", in_tab("SLOW", "Slow")).unwrap());
+        let (slow_flight, slow_requests) = awaiting_call(server.start("Main", judge("SLOW")).unwrap());
         let ServerProgress::Queued { ticket } = server.resume(keyed_flight, answer_calls(keyed_requests)).unwrap() else {
             panic!("the keyed answer ran while an unkeyed ask held the process");
         };
@@ -558,7 +555,7 @@ fn a_keyed_call_leaves_the_process_free_for_an_unkeyed_dispatch() {
     within("keyed call frees the process", || {
         let server = mounted(held_schema());
         awaiting_call(server.start("Main", judge("CALL")).unwrap());
-        awaiting_call(server.start("Main", in_tab("SLOW", "Slow")).unwrap());
+        awaiting_call(server.start("Main", judge("SLOW")).unwrap());
     });
 }
 

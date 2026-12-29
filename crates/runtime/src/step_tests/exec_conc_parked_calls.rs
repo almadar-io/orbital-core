@@ -805,23 +805,23 @@ fn a_unit_calling_another_unit_parks_and_resumes_through_its_mailbox() {
     let called_at = |ran: &[RecordedEntry]| ran.iter().position(|e| e.message() == RecordedMessage::Call);
     until("the asking turn and the callee's turn are recorded", || {
         let ran = schedule.recorded();
-        position(&ran, RecordedMessage::Dispatch, "session:caller").is_some() && called_at(&ran).is_some()
+        position(&ran, RecordedMessage::Dispatch, "session-trait:View@caller").is_some() && called_at(&ran).is_some()
     });
     let (sent, other) = begin_call(&served.kernel, "other", "READ", json!({})).recv_timeout(BOUND).expect("another viewer was not answered while the caller was parked");
     assert!(sent);
     other.expect("the other viewer's dispatch succeeded");
-    until("the other turn is recorded", || position(&schedule.recorded(), RecordedMessage::Dispatch, "session:other").is_some());
+    until("the other turn is recorded", || position(&schedule.recorded(), RecordedMessage::Dispatch, "session-trait:View@other").is_some());
     served.hold.open();
     let (sent, result) = call.recv_timeout(BOUND).expect("the caller resumed");
     assert!(sent);
     let outcomes = result.expect("the call succeeded");
     assert!(call_steps(&outcomes).iter().any(|(t, event, ..)| t == "Line" && event == "HOLDW"), "{:?}", call_steps(&outcomes));
-    until("the caller's resume is recorded", || position(&schedule.recorded(), RecordedMessage::Continue, "session:caller").is_some());
+    until("the caller's resume is recorded", || position(&schedule.recorded(), RecordedMessage::Continue, "session-trait:View@caller").is_some());
     let ran = schedule.recorded();
-    let asked = position(&ran, RecordedMessage::Dispatch, "session:caller").unwrap_or_else(|| panic!("the asking turn: {ran:?}"));
+    let asked = position(&ran, RecordedMessage::Dispatch, "session-trait:View@caller").unwrap_or_else(|| panic!("the asking turn: {ran:?}"));
     let called = called_at(&ran).unwrap_or_else(|| panic!("the callee's turn: {ran:?}"));
-    let between = position(&ran, RecordedMessage::Dispatch, "session:other").unwrap_or_else(|| panic!("the other turn: {ran:?}"));
-    let resumed = position(&ran, RecordedMessage::Continue, "session:caller").unwrap_or_else(|| panic!("the resume: {ran:?}"));
+    let between = position(&ran, RecordedMessage::Dispatch, "session-trait:View@other").unwrap_or_else(|| panic!("the other turn: {ran:?}"));
+    let resumed = position(&ran, RecordedMessage::Continue, "session-trait:View@caller").unwrap_or_else(|| panic!("the resume: {ran:?}"));
     // The callee may end before the asking turn is recorded: only the resume has a fixed place.
     assert!(asked < resumed && called < resumed && between < resumed, "{ran:?}");
     no_call_left(&served.kernel, "the parked caller resumed");

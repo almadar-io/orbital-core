@@ -421,8 +421,9 @@ impl OwnerPool {
         if let Some(at) = proc.messages().position(OwnerMessage::judges) {
             return Some(at);
         }
-        proc.messages().position(|message| {
-            self.admits_under_hold(proc, message)
+        proc.messages().enumerate().position(|(at, message)| {
+            (matches!(message, OwnerMessage::Continue(..) | OwnerMessage::Call(..)) || message.for_ask().is_some_and(|ask| proc.answering.contains(ask)) || !proc.behind_open_end(at))
+                && self.admits_under_hold(proc, message)
                 && match message {
                     OwnerMessage::Completion(completion) => facts.is_none_or(|facts| facts.of(completion) == Some(false)),
                     // Host work waiting for its process runs after an end of its session already sent, which a mount it

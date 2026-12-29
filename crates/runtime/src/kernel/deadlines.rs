@@ -1047,7 +1047,7 @@ impl crate::kernel::Turn<'_> {
         let watch = self.kernel().armed_watch();
         for (def, state_entity, entity_id) in touched {
             let Some(owner) = self.row_process(&def.name, &state_entity) else { continue };
-            let _owner = match owner.viewer_id() {
+            let _owner = match owner.of_session().map(|session| &**session) {
                 Some(session) => self.enter_session(session),
                 None => self.enter_program_session(),
             };

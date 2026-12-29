@@ -779,8 +779,15 @@ impl crate::kernel::Turn<'_> {
     /// one refreshed to `wrote` with the saved row. An instance `refused` that row keeps no frame of it and is handed
     /// to `wrote` with none (EXEC-DIST-21).
     pub(super) fn sibling_writes(&self, outcomes: &[(String, ProcessEventResult)], of: impl Fn(&str, &str) -> bool, refused_to: impl Fn(&str, &str, &Value, Option<bool>) -> bool, mut wrote: impl FnMut(&str, &str, Option<&Value>)) {
+        let own = self.session_key().filter(|session| session.viewer_id().is_some());
         for SavedUpdate { writer, row_key, entity_type, saved, refused: by_step } in self.saved_updates(outcomes) {
             let Some(id): Option<Value> = saved.as_object().and_then(|row| row.get("id")).cloned() else { continue };
+            // Another trait of this session has saved the row since: its copy goes out with its own answer.
+            if let (Some(session), Some(id)) = (&own, id.as_str()) {
+                if self.kernel().records.saved_since(session, (entity_type, row_key, id), saved) {
+                    continue;
+                }
+            }
             let defs = self.program().trait_definitions.clone();
             for (sibling, def) in defs.iter() {
                 if def.linked_entity.as_deref() != Some(entity_type) || self.kernel().program_wide(sibling) {
@@ -833,12 +840,13 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Copy `saved` into `trait_name`'s frame of `row_key`, or drop that frame when `refused`; false when the frame holds
-    /// another row.
+    /// another row, or its record knows a later save of this one.
     fn refresh_frame(&self, trait_name: &str, entity_type: &str, row_key: &str, id: &Value, saved: &Value, refused: bool) -> bool {
         let mut slot: (String, String) = (String::new(), String::new());
         super::frames::frame_slot_into(&mut slot, trait_name, entity_type, row_key, self.kernel().entity_is_shared(entity_type));
         let (key, eid) = (&slot.0, &slot.1);
-        self.with_frames_mut(trait_name, row_key, |frames| {
+        let later = |record: &super::dispatch_scope::ProcessState| id.as_str().is_some_and(|id| record.saved_later((entity_type, row_key, id), saved));
+        self.with_frames_unless(trait_name, row_key, later, |frames| {
             let mut next = match frames.get_at(key, eid) {
                 Some(held) if held.get("id").is_some_and(|held_id| held_id != id) => return false,
                 Some(held) => held.clone(),
@@ -854,6 +862,7 @@ impl crate::kernel::Turn<'_> {
             frames.insert_at(key, eid, next);
             true
         })
+        .unwrap_or(false)
     }
 
     fn holds_row_instance(&self, trait_name: &str, row: &str) -> bool {

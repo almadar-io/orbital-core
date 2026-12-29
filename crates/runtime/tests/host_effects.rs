@@ -3517,6 +3517,11 @@ mod kernel_effects {
     }
 
     fn server(grants: Json) -> EmbeddedServer {
+        server_with(grants, false)
+    }
+
+    /// With `one_process`, `Job` is `[shared]`: its three traits are one process, with one worklist.
+    fn server_with(grants: Json, one_process: bool) -> EmbeddedServer {
         let mut transitions: Vec<Json> = host_ops()
             .into_iter()
             .map(|(event, mut effect)| {
@@ -3583,7 +3588,7 @@ mod kernel_effects {
             "osGrants": grants,
             "typeContractVersion": 1, "orbitals": [{
                 "name": "Main",
-                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "entity": { "name": "Job", "shared": one_process, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [
                     { "name": "Host", "linkedEntity": "Job", "emits": [{ "event": "E1" }, { "event": "E2" }, { "event": "OWN" }, { "event": "OWNED" },
                             { "event": "BADEMIT", "payloadSchema": [{ "name": "n", "type": "number" }] }],
@@ -3749,7 +3754,8 @@ mod kernel_effects {
 
     #[test]
     fn introspection_answers_the_worklist_frame_and_stamp_of_the_step() {
-        let first = server(FULL());
+        // A worklist is one process's: the listeners see each other's pending delivery only as one process.
+        let first = server_with(FULL(), true);
         let (response, _) = drive(&first, request("GO_PLAIN", &ValueMap::default()), |request| panic!("asked the host: {request:?}"));
         let seen = response.emitted_events.iter().find(|e| e.event == "SEEN").expect("the listener reported");
         let payload = seen.payload.as_ref().expect("a report carries a payload");
@@ -3773,7 +3779,7 @@ mod kernel_effects {
         );
         let journal = stamp.get("journal").and_then(Value::as_int).expect("journal position");
         assert!(journal >= 0);
-        let (again, _) = drive(&server(FULL()), request("GO_PLAIN", &ValueMap::default()), |request| panic!("asked the host: {request:?}"));
+        let (again, _) = drive(&server_with(FULL(), true), request("GO_PLAIN", &ValueMap::default()), |request| panic!("asked the host: {request:?}"));
         let again = again.emitted_events.iter().find(|e| e.event == "SEEN").and_then(|e| e.payload.as_ref()).and_then(|p| p.get("stamp")).and_then(|s| s.get("journal")).and_then(Value::as_int);
         assert_eq!(again, Some(journal), "the same dispatch on a fresh kernel reaches the same journal position");
         assert!(stamp.get("dispatch").and_then(Value::as_int).is_some());

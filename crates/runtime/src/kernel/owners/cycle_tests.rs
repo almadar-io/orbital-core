@@ -86,6 +86,16 @@ fn viewer() -> ProcessId {
     ProcessId::viewer("v")
 }
 
+/// Session `v`'s `Own`, the process [`session_dispatch`] is mail for.
+fn own() -> ProcessId {
+    ProcessId::part("v", "Own")
+}
+
+/// Session `v`'s `Beat`, the process whose turn reads.
+fn beat() -> ProcessId {
+    ProcessId::part("v", "Beat")
+}
+
 fn frame(key: &str) -> ProcessId {
     ProcessId::store_call(key)
 }
@@ -135,7 +145,7 @@ fn mailbox(pool: &OwnerPool, process: ProcessId, serves: Option<&str>, firing: O
 
 /// The turn of `mailbox`'s message, in the session its process is.
 fn turn_in<'k>(kernel: &'k RuntimeKernel, mailbox: Mailbox) -> crate::kernel::Turn<'k> {
-    let ProcessId::Session(session) = &mailbox.process else { return kernel.mailbox_turn(mailbox) };
+    let (ProcessId::Session(session) | ProcessId::Part(session, _)) = &mailbox.process else { return kernel.mailbox_turn(mailbox) };
     let in_session = kernel.host_turn(Some(&**session));
     kernel.mailbox_turn(mailbox).carrying(in_session)
 }
@@ -420,7 +430,7 @@ fn work_of_the_leader_at_a_caller_of_the_follower(same_read: bool, blocked: bool
         let driver = ProcessId::driver("Rows");
         hold_mailbox(&pool, &driver);
         let call = Arc::new(crate::kernel::process::CallChain::of(u64::MAX, line("k1")));
-        let mut asking = mailbox(&pool, viewer(), None, None);
+        let mut asking = mailbox(&pool, beat(), None, None);
         let tags = Arc::get_mut(&mut asking).expect("unshared");
         tags.origin = tags.origin.also(Work::Call(Arc::clone(&call)));
         let follower = {
@@ -560,14 +570,14 @@ fn guest_dispatch_from_frame(sender: &'static str) -> Reached {
         let kernel = keyed_rows();
         kernel.viewer_owner("v").expect("a served program has session kernels");
         let pool = Arc::clone(kernel.owner_pool());
-        hold_mailbox(&pool, &viewer());
-        pool.procs.with(&viewer(), |proc| proc.held = 1);
-        waits_on_frame(&pool, &viewer(), "f");
+        hold_mailbox(&pool, &own());
+        pool.procs.with(&own(), |proc| proc.held = 1);
+        waits_on_frame(&pool, &own(), "f");
         let turn = kernel.host_turn(Some("v")).in_message(Some(mailbox(&pool, frame(sender), None, None)));
         let reply = turn.post_dispatch(session_dispatch(), PostTo::Guest { calls_back: false });
-        judged(&pool, &viewer());
+        judged(&pool, &own());
         let told = reply_told(reply);
-        Reached { queued: queue_len(&pool, &viewer()), told }
+        Reached { queued: queue_len(&pool, &own()), told }
     })
 }
 
@@ -658,12 +668,12 @@ fn control_a_completion_route_dispatch_of_another_frames_work_is_queued() {
     assert!(told.contains("nothing is runnable"), "not queued: {told}");
 }
 
-/// Session `v`'s call to row `k1`, its run parked: the kernel, the run and the record of its sender.
+/// The call session `v`'s `Own` makes to row `k1`, its run parked: the kernel, the run and the record of its sender.
 fn call_from_v(kernel: &RuntimeKernel) -> (crate::kernel::Turn<'_>, DispatchContinuation) {
     let pool = kernel.owner_pool();
-    hold_mailbox(pool, &viewer());
+    hold_mailbox(pool, &own());
     hold_mailbox(pool, &line("k1"));
-    let turn = kernel.mailbox_turn(mailbox(pool, viewer(), None, None));
+    let turn = kernel.mailbox_turn(mailbox(pool, own(), None, None));
     let sent = call_row(&turn, "k1").expect("the call is sent and its sender parks");
     (turn, sent)
 }
@@ -671,9 +681,9 @@ fn call_from_v(kernel: &RuntimeKernel) -> (crate::kernel::Turn<'_>, DispatchCont
 fn post_to_v(kernel: &RuntimeKernel, from: Mailbox, sender: Sender) -> Reached {
     let turn = kernel.host_turn(Some("v")).in_message(Some(from));
     let reply = turn.post_dispatch(session_dispatch().sent_by(sender, &Origin::root()), PostTo::Viewer);
-    judged(kernel.owner_pool(), &viewer());
+    judged(kernel.owner_pool(), &own());
     let told = reply_told(reply);
-    Reached { queued: queue_len(kernel.owner_pool(), &viewer()), told }
+    Reached { queued: queue_len(kernel.owner_pool(), &own()), told }
 }
 
 /// What session `v`, parked on its call, is sent by the callee's work on that call, or by an unrelated turn of the callee.
@@ -684,7 +694,7 @@ fn post_to_a_parked_caller(by_the_call: bool, sender: Sender) -> Reached {
         let pool = Arc::clone(kernel.owner_pool());
         let (turn, mut sent) = call_from_v(&kernel);
         let (called, _call) = taken(&pool, &line("k1"));
-        sent.held = Some(Box::new(pool.hold(viewer())));
+        sent.held = Some(Box::new(pool.hold(own())));
         kernel.park_turn(&turn, parked_turn(sent));
         assert_eq!(kernel.parked_call_count(), 1, "the caller did not park");
         let from = if by_the_call { called } else { mailbox(&pool, line("k1"), None, None) };
@@ -701,16 +711,16 @@ fn guest_work_post_to_a_parked_caller(answered: fn(crate::kernel::Answering) -> 
         let pool = Arc::clone(kernel.owner_pool());
         let (turn, mut sent) = call_from_v(&kernel);
         let (called, _call) = taken(&pool, &line("k1"));
-        sent.held = Some(Box::new(pool.hold(viewer())));
+        sent.held = Some(Box::new(pool.hold(own())));
         kernel.park_turn(&turn, parked_turn(sent));
         let ask = super::super::process_drive::AskId::of_parked(ProcessId::viewer("probe"));
         let _entry = pool.note_asking(&kernel.mailbox_turn(called), &ProcessId::viewer("probe"), ask.clone(), None);
         let answering = answered(crate::kernel::Answering::of(ask, 1, Some(pool.id()), true));
         let posting = kernel.host_turn(Some("v")).answering(&answering);
         let reply = posting.post_dispatch(session_dispatch(), PostTo::Guest { calls_back: false });
-        judged(&pool, &viewer());
+        judged(&pool, &own());
         let told = reply_told(reply);
-        Reached { queued: queue_len(&pool, &viewer()), told }
+        Reached { queued: queue_len(&pool, &own()), told }
     })
 }
 
@@ -747,15 +757,15 @@ fn unwaited_post_serving(serves: &'static str) -> Reached {
         let kernel = keyed_rows();
         kernel.viewer_owner("v").expect("a served program has session kernels");
         let pool = Arc::clone(kernel.owner_pool());
-        hold_mailbox(&pool, &viewer());
-        pool.procs.with(&viewer(), |proc| proc.held = 1);
-        waits_on_frame(&pool, &viewer(), "f");
+        hold_mailbox(&pool, &own());
+        pool.procs.with(&own(), |proc| proc.held = 1);
+        waits_on_frame(&pool, &own(), "f");
         let turn = kernel.host_turn(Some("v")).in_message(Some(mailbox(&pool, line("k1"), None, None)));
         let dispatch = session_dispatch().sent_by(Sender::DoesNotWait, &Origin::root().also(frame_work(serves)));
         let reply = turn.post_dispatch(dispatch, PostTo::Viewer);
-        judged(&pool, &viewer());
+        judged(&pool, &own());
         let told = reply_told(reply);
-        Reached { queued: queue_len(&pool, &viewer()), told }
+        Reached { queued: queue_len(&pool, &own()), told }
     })
 }
 
@@ -777,7 +787,7 @@ fn post_to_a_host_waiting_caller(by_the_call: bool) -> Reached {
         let pool = Arc::clone(kernel.owner_pool());
         let (_turn, sent) = call_from_v(&kernel);
         let (called, _call) = taken(&pool, &line("k1"));
-        let session = pool.hold(viewer());
+        let session = pool.hold(own());
         let _wait = pool.wait_holding(&sent, Some(&session), &Origin::root());
         let from = if by_the_call { called } else { mailbox(&pool, line("k1"), None, None) };
         post_to_v(&kernel, from, Sender::Waits)
@@ -1274,7 +1284,7 @@ fn reach_of_a_row_held_on_a_following_read(serves_leader: bool) -> String {
         hold_mailbox(&pool, &driver);
         let follower = {
             let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
-            match turn_in(&kernel, mailbox(&pool, viewer(), None, None)).start_dispatch("Beat", None, "READ", Value::Null, None, None) {
+            match turn_in(&kernel, mailbox(&pool, beat(), None, None)).start_dispatch("Beat", None, "READ", Value::Null, None, None) {
                 Ok(Progress::Await { continuation, .. }) => continuation,
                 other => panic!("the read did not park on its store call: {other:?}"),
             }
@@ -1325,7 +1335,7 @@ fn follows_a_read_that_waits(own: bool) -> bool {
         frame_call.chain().expect("the read is open").publish(u64::MAX, vec![frame_work(waited)].into());
         let second = {
             let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
-            match turn_in(&kernel, mailbox(&pool, viewer(), Some("outer"), None)).start_dispatch("Beat", None, "READ", Value::Null, None, None) {
+            match turn_in(&kernel, mailbox(&pool, beat(), Some("outer"), None)).start_dispatch("Beat", None, "READ", Value::Null, None, None) {
                 Ok(Progress::Await { continuation, .. }) => continuation,
                 other => panic!("the read did not park on its store call: {other:?}"),
             }
@@ -1378,7 +1388,7 @@ fn work_upstream_of_the_leader_is_refused_at_a_holder_of_its_follower(brought: &
         frame_call.chain().expect("the read is open").publish(u64::MAX, vec![frame_work("upstream")].into());
         let follower = {
             let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
-            match turn_in(&kernel, mailbox(&pool, viewer(), None, None)).start_dispatch("Beat", None, "READ", Value::Null, None, None) {
+            match turn_in(&kernel, mailbox(&pool, beat(), None, None)).start_dispatch("Beat", None, "READ", Value::Null, None, None) {
                 Ok(Progress::Await { continuation, .. }) => continuation,
                 other => panic!("the read did not park on its store call: {other:?}"),
             }

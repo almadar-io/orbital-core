@@ -1428,7 +1428,7 @@
 
     #[test]
     fn control_a_viewers_event_to_a_route_page_trait_is_stepped_in_the_viewers_process() {
-        assert_eq!(stepped_by("Tab"), (ProcessId::viewer("ana"), true));
+        assert_eq!(stepped_by("Tab"), (ProcessId::part("ana", "Tab"), true));
     }
 
     /// Where `ana`'s session trait `K` had `trait_name`'s `GO` stepped by `kernel/submit "self"`: whether the program
@@ -1479,7 +1479,7 @@
         let kernel = placed();
         let turn = kernel.message_turn(ProcessId::Program).detached();
         let owner = turn.unit_owner_in("Tab", None, false, Some("ana")).unwrap();
-        assert!(matches!(owner, UnitOwner::Send(_, to) if to == ProcessId::viewer("ana")));
+        assert!(matches!(owner, UnitOwner::Send(_, to) if to == ProcessId::part("ana", "Tab")));
     }
 
     #[test]
@@ -1554,7 +1554,7 @@
     #[test]
     fn control_a_viewers_turn_reads_its_own_instances_state_from_its_session() {
         let one = crate::process_result::RUNTIME_SINGLETON;
-        assert_eq!(placed().host_turn(Some("ana")).row_process("Tab", one), Some(ProcessId::viewer("ana")));
+        assert_eq!(placed().host_turn(Some("ana")).row_process("Tab", one), Some(ProcessId::part("ana", "Tab")));
     }
 
     /// `owner_of_instance` of each `(trait, row, thread session, expected)` line.
@@ -1604,9 +1604,8 @@
     #[test]
     fn instance_record_of_route_boot_and_per_boot_traits() {
         let one = crate::process_result::RUNTIME_SINGLETON;
-        let ana = ProcessId::viewer("ana");
         assert_instance_records(&placed(), &[
-            ("Tab", one, Some("ana"), ana.clone()),
+            ("Tab", one, Some("ana"), ProcessId::part("ana", "Tab")),
             ("Tab", one, None, ProcessId::Program),
             ("Line", one, Some("ana"), ProcessId::Program),
             ("Line", one, None, ProcessId::Program),
@@ -1621,7 +1620,6 @@
     #[test]
     fn instance_record_of_route_per_and_endpoint_traits() {
         let one = crate::process_result::RUNTIME_SINGLETON;
-        let ana = ProcessId::viewer("ana");
         assert_instance_records(&declared(), &[
             // EXEC-DIST-9 (owner 2026-12-27): a route page's `per` row is one process per key, shared by sessions.
             ("Routed", "k1", Some("ana"), ProcessId::row("Routed", "k1")),
@@ -1629,7 +1627,7 @@
             ("Routed", one, Some("ana"), ProcessId::Program),
             // A route page and an endpoint page: not endpoint only, so as the route one.
             ("Both", "k1", Some("ana"), ProcessId::row("Both", "k1")),
-            ("Poll", one, Some("ana"), ana),
+            ("Poll", one, Some("ana"), ProcessId::part("ana", "Poll")),
             ("Poll", one, None, ProcessId::Program),
             ("Hook", "k1", Some("ana"), ProcessId::row("Hook", "k1")),
             ("Hook", "k1", None, ProcessId::row("Hook", "k1")),
@@ -1639,15 +1637,14 @@
     #[test]
     fn instance_record_of_stated_step_owners() {
         let one = crate::process_result::RUNTIME_SINGLETON;
-        let ana = ProcessId::viewer("ana");
         assert_instance_records(&declared(), &[
             ("Owned", one, Some("ana"), ProcessId::Program),
             ("OwnedKeyed", "k1", Some("ana"), ProcessId::row("OwnedKeyed", "k1")),
             ("OwnedKeyed", one, Some("ana"), ProcessId::Program),
-            ("Viewed", one, Some("ana"), ana.clone()),
+            ("Viewed", one, Some("ana"), ProcessId::part("ana", "Viewed")),
             ("Viewed", one, None, ProcessId::Program),
             ("ViewedKeyed", "k1", Some("ana"), ProcessId::row("ViewedKeyed", "k1")),
-            ("ViewedKeyed", one, Some("ana"), ana),
+            ("ViewedKeyed", one, Some("ana"), ProcessId::part("ana", "ViewedKeyed")),
             ("Rowed", one, Some("ana"), ProcessId::Program),
         ]);
     }
@@ -1675,7 +1672,7 @@
 
     #[test]
     fn control_a_visitors_ask_on_a_session_placed_instance_completes_in_the_visitors_session() {
-        assert_eq!(receiver_of("Tab"), ProcessId::viewer("scratch-0"));
+        assert_eq!(receiver_of("Tab"), ProcessId::part("scratch-0", "Tab"));
     }
 
     #[test]
@@ -2438,7 +2435,7 @@
         let served = deferring(tick_store_program());
         let pool = Arc::clone(served.kernel.owner_pool());
         held_mailbox(&pool, &ProcessId::Program);
-        held_mailbox(&pool, &ProcessId::viewer("ana"));
+        held_mailbox(&pool, &ProcessId::part("ana", "Beat"));
         let site = crate::resumable::CallSite { orbital: None, trait_name: "Beat".into(), follow_on: false, entity_id: crate::process_result::RUNTIME_SINGLETON.into(), emit: Default::default() };
         for session in [Some("ana"), None] {
             let key = crate::resumable::host_call_key(session, "Beat", "", "k");
@@ -2446,7 +2443,7 @@
             let _ = served.sink.begin_dispatch().answer(&|_: &crate::resumable::IoRequest| crate::resumable::IoAnswer::ServiceDeferred, &call);
             served.sink.complete(&site, &key, Ok(Value::Null));
         }
-        let mut sent = queued_contexts(&pool, &ProcessId::viewer("ana"));
+        let mut sent = queued_contexts(&pool, &ProcessId::part("ana", "Beat"));
         sent.extend(queued_contexts(&pool, &ProcessId::Program));
         assert_eq!(sent.len(), 2);
         for (context, session) in sent.iter().zip([Some("ana"), None]) {
@@ -2455,7 +2452,7 @@
             assert_eq!(now, None, "{session:?}: a boundary names no instant");
         }
         empty_mailbox(&pool, &ProcessId::Program);
-        empty_mailbox(&pool, &ProcessId::viewer("ana"));
+        empty_mailbox(&pool, &ProcessId::part("ana", "Beat"));
     }
 
     /// Row `k1` waits on a host ask that the thread answering it sends work for; `posted` puts that work's rest in the

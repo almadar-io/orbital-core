@@ -225,7 +225,7 @@ fn arrive(kernel: &Arc<RuntimeKernel>, arrival: &[&str], together: bool) {
 }
 
 fn session_order(entries: &[RecordedEntry]) -> Vec<(String, RecordedMessage, Option<String>, Option<String>)> {
-    entries.iter().filter(|e| e.process.starts_with("session:")).map(|e| (e.process.clone(), e.message(), e.trait_name().map(str::to_string), e.event().map(str::to_string))).collect()
+    entries.iter().filter(|e| e.process.starts_with("session")).map(|e| (e.process.clone(), e.message(), e.trait_name().map(str::to_string), e.event().map(str::to_string))).collect()
 }
 
 fn noted(kernel: &Arc<RuntimeKernel>, session: &str) -> Json {
@@ -266,7 +266,7 @@ fn replayed_by_following(entries: &[RecordedEntry], arrival: &[&str]) -> (Arc<Ru
 fn sched_recorded_two_interleaved_sessions_replay_in_the_recorded_order() {
     let (a, entries) = recorded_by_operator(&["s1", "s2", "s1", "s2"]);
     let first = session_order(&entries);
-    assert_eq!(first.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["session:s1", "session:s2", "session:s1", "session:s2"], "{entries:?}");
+    assert_eq!(first.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["session-trait:View@s1", "session-trait:View@s2", "session-trait:View@s1", "session-trait:View@s2"], "{entries:?}");
     let (b, ran) = replayed_by_following(&entries, &["s2", "s1", "s2", "s1"]);
     assert_eq!(session_order(&ran), first, "the followed kernel ran its sessions' messages in another order than the recorded one");
     for session in ["s1", "s2"] {
@@ -278,7 +278,7 @@ fn sched_recorded_two_interleaved_sessions_replay_in_the_recorded_order() {
 fn control_sched_recorded_single_process_order_is_its_own_arrival_order() {
     let (a, entries) = recorded_by_operator(&["s1", "s1"]);
     let first = session_order(&entries);
-    assert_eq!(first.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["session:s1", "session:s1"], "{entries:?}");
+    assert_eq!(first.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["session-trait:View@s1", "session-trait:View@s1"], "{entries:?}");
     let (b, ran) = replayed_by_following(&entries, &["s1", "s1"]);
     assert_eq!(session_order(&ran), first);
     assert_eq!(noted(&b, "s1"), noted(&a, "s1"));
@@ -294,7 +294,7 @@ fn control_sched_recorded_unfollowed_picker_keeps_arrival_order() {
     kernel.follow_schedule(schedule.clone(), "program");
     arrive(&kernel, &["s2", "s1", "s2"], false);
     let order: Vec<_> = session_order(&schedule.recorded()).into_iter().map(|e| e.0).collect();
-    assert_eq!(order, ["session:s2", "session:s1", "session:s2"]);
+    assert_eq!(order, ["session-trait:View@s2", "session-trait:View@s1", "session-trait:View@s2"]);
 }
 
 #[test]

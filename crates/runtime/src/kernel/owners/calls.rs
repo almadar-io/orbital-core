@@ -273,7 +273,10 @@ impl RuntimeKernel {
         }
         let session = thread_session.filter(|_| unplaced || self.a_sessions_instance(trait_name, row));
         let key = crate::kernel::dispatch_scope::table_key(session)?;
-        Some(read(ProcessRef::of(&key)))
+        Some(match ProcessRef::of(&key) {
+            ProcessRef::Session(session) if !unplaced => read(ProcessRef::Part(session, &self.row_owner(trait_name))),
+            record => read(record),
+        })
     }
 
     /// The process that owns `trait_name`'s instance on `row`: a held store call's frame, else a scheduled row's own,
@@ -284,7 +287,7 @@ impl RuntimeKernel {
             return ProcessId::store_call(row);
         }
         match session {
-            Some(session) if self.a_sessions_instance(trait_name, row) => ProcessId::viewer(session),
+            Some(session) if self.a_sessions_instance(trait_name, row) => ProcessId::Part(Arc::from(session), self.row_owner(trait_name)),
             _ => self.owner_of_site(trait_name, row),
         }
     }
@@ -293,7 +296,7 @@ impl RuntimeKernel {
     /// when [`Self::owner_of_instance`] names one of the viewer's, else the viewer's session, which calls the owner.
     pub(crate) fn viewer_process(&self, instance: Option<(&str, &str)>, viewer: &str) -> ProcessId {
         match instance.map(|(trait_name, row)| self.owner_of_instance(trait_name, row, Some(viewer))) {
-            Some(owner @ ProcessId::Session(_)) => owner,
+            Some(owner @ ProcessId::Part(..)) => owner,
             _ => ProcessId::viewer(viewer),
         }
     }
@@ -351,6 +354,14 @@ impl crate::kernel::Turn<'_> {
         }
         if store_call_work {
             return self.crossing(pool, trait_name, row, owner, parks, true);
+        }
+        // A session's trait is a process of its own: its own message steps it, whatever scheduler its session's other
+        // traits share with it.
+        if matches!(owner, ProcessId::Part(..)) {
+            if self.running_in_pool().is_some_and(|running| running == owner) {
+                return Ok(UnitOwner::Here);
+            }
+            return self.crossing(pool, trait_name, row, owner, parks, false);
         }
         if pool.place_of(&owner) != here {
             return self.crossing(pool, trait_name, row, owner, parks, false);

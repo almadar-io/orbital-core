@@ -225,7 +225,7 @@ impl OwnerPool {
         turn.parked_ns = super::scheduler::clock_ns();
         let on = Self::waited(&turn.continuation);
         let origin = turn.origin.clone();
-        let owed = turn.continuation.run.step_viewer().filter(|session| who.viewer_id() != Some(session.as_ref())).and_then(|session| self.procs.owed(session));
+        let owed = turn.continuation.run.step_viewer().filter(|session| who.viewer_id() != Some(session.as_ref())).and_then(|session| self.procs.owed_by(session, &who));
         let id = self.next_wait();
         origin.note_parked(id, &on);
         let parked = ParkedTurn { id, turn, owed, hold, for_ask };
@@ -448,7 +448,11 @@ impl crate::kernel::Turn<'_> {
     /// `session`'s turn, kept while its dispatch parks on a call (P5-4): its turn ends, so the mailbox goes on.
     pub(crate) fn hold_session_turn(&self, session: Option<&str>) -> Option<SessionCallTurn> {
         let (Some(session), Some(_)) = (session, self.owner_index()) else { return None };
-        Some(self.kernel().owners.hold(self.kernel().viewer_process(None, session)))
+        let held = match self.running_in_pool() {
+            Some(running @ ProcessId::Part(..)) => running,
+            _ => self.kernel().viewer_process(None, session),
+        };
+        Some(self.kernel().owners.hold(held))
     }
 
     pub(crate) fn hold_parked_owner(&self, session: Option<&str>) -> Option<SessionCallTurn> {

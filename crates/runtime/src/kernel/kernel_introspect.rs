@@ -427,6 +427,7 @@ impl ProcRow {
         let kind = match id {
             super::process::ProcessId::Program => "program",
             super::process::ProcessId::Session(_) => "session",
+            super::process::ProcessId::Part(..) => "session-trait",
             super::process::ProcessId::Row(..) => "row",
             super::process::ProcessId::StoreCall(_) => "store-call",
             super::process::ProcessId::Driver(_) => "store-driver",
@@ -842,8 +843,10 @@ impl StepKernel {
             let own: OwnStep = Box::new(move |turn: &crate::kernel::Turn<'_>| {
                 // EXEC-BOUND-9: the step is its instance's owner's; only the owner's own turn runs it here.
                 let session = turn.thread_session();
-                let here = match turn.unit_owner_in(&trait_name, entity_id.as_deref(), true, session.as_deref()) {
-                    Ok(owner) => matches!(owner, super::owners::UnitOwner::Here),
+                // The step of another trait of this session is that session's message; the program's and a row's is their own.
+                let (here, posted_in) = match turn.unit_owner_in(&trait_name, entity_id.as_deref(), true, session.as_deref()) {
+                    Ok(super::owners::UnitOwner::Here) => (true, None),
+                    Ok(super::owners::UnitOwner::Call(_, owner) | super::owners::UnitOwner::Send(_, owner)) => (false, owner.of_session().map(|session| session.to_string())),
                     Err(error) => return Isolated::Answered(Err(format!("{op}: {error}"))),
                 };
                 let target = (trait_name.clone(), entity_id.clone().unwrap_or_else(|| crate::process_result::RUNTIME_SINGLETON.to_string()));
@@ -915,7 +918,7 @@ impl StepKernel {
                             Err(answer) => OwnNext::Done(answer.map_err(submit_failure)),
                         }
                     });
-                    own_kernel.program_turn_of(operation).post_own_at(None, Some((&target.0, &target.1)), step_name, start, done);
+                    own_kernel.program_turn_of(operation).post_own_at(posted_in, Some((&target.0, &target.1)), step_name, start, done);
                 })))
             });
             let unrun = Box::new(move |done: StepDone| done(Err(format!("{op}: a step of \"self\" is a leg of the asking dispatch"))));
@@ -2782,7 +2785,7 @@ impl crate::kernel::Turn<'_> {
         let commands = list.iter().map(|command| ClockCommand::read(&command)).collect::<Result<Vec<_>, String>>().map_err(|message| invalid(&message))?;
         let step = self.step_kernel();
         let session = match step.proc_actor("clock/submit") {
-            Ok((_, super::process::ProcessId::Session(viewer))) => Some(viewer.to_string()),
+            Ok((_, super::process::ProcessId::Session(viewer) | super::process::ProcessId::Part(viewer, _))) => Some(viewer.to_string()),
             _ => None,
         };
         let mut posted = false;
@@ -2880,7 +2883,7 @@ impl crate::kernel::Turn<'_> {
             })
             .collect::<std::collections::VecDeque<_>>();
         let session = match &asker {
-            super::process::ProcessId::Session(viewer) => Some(viewer.to_string()),
+            super::process::ProcessId::Session(viewer) | super::process::ProcessId::Part(viewer, _) => Some(viewer.to_string()),
             _ => None,
         };
         let chain = ProcChain { answers: Vec::with_capacity(rest.len()), rest, failed: None, held: Vec::new(), asker };
@@ -2969,7 +2972,7 @@ impl crate::kernel::Turn<'_> {
             // Deferred work has no asking dispatch left to be a leg of: it is a new entry of the asker's mailbox.
             let (kernel, asker) = self.step_kernel().proc_actor("kernel/submit").map_err(|message| invalid(&message))?;
             let session = match asker {
-                super::process::ProcessId::Session(viewer) => Some(viewer.to_string()),
+                super::process::ProcessId::Session(viewer) | super::process::ProcessId::Part(viewer, _) => Some(viewer.to_string()),
                 _ => None,
             };
             let operation = self.thread_op();

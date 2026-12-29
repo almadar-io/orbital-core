@@ -82,9 +82,13 @@ struct Served {
 }
 
 fn served() -> Served {
+    served_on(program())
+}
+
+fn served_on(schema: OrbitalSchema) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::support::threads_config());
-    kernel.register_schema(program()).unwrap();
+    kernel.register_schema(schema).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
         store,
@@ -281,7 +285,7 @@ fn a_session_parked_on_an_unkeyed_ask_holds_only_itself_so_ten_others_on_its_ker
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
 }
 
-// Control: the parked session's own next message waits in its mailbox (selective receive) until the dispatch goes on, then
+// Control: the parked trait's own next message waits in its mailbox (selective receive) until the dispatch goes on, then
 // runs.
 #[test]
 fn control_the_parked_sessions_own_next_message_waits_for_it() {
@@ -289,23 +293,45 @@ fn control_the_parked_sessions_own_next_message_waits_for_it() {
     let viewers = viewers_with(&served.kernel, "own", 1);
     let held = hold(&served, &viewers[0]);
     let started: Arc<Mutex<Vec<String>>> = Arc::default();
-    let next = begin(&served.kernel, &viewers[0], "SECOND", serde_json::Value::Null, &started);
+    let next = begin_on(&served.kernel, &viewers[0], "Probe", "ENV_OK", serde_json::Value::Null, &started);
     until("the message is queued", || table(&served.kernel, "viewerDispatchesQueued") == 1);
     assert!(next.recv_timeout(Duration::from_millis(300)).is_err(), "the parked session's own message ran while it was parked");
     assert!(started.lock().unwrap().is_empty());
     release(&served, held);
-    assert_eq!(new_state(&ended(&next, "the session's own next message"), "Chain"), "early");
+    assert_eq!(new_state(&ended(&next, "the trait's own next message"), "Probe"), "idle");
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
 }
 
-// S9 red test (owner 2026-12-02): two sessions placed on one session kernel step at the same time. Both stop inside their
-// first unit under a controlled schedule, the same kernel's two stops at once; they ran one after the other while the
-// kernel took one dispatch at a time.
+/// The session kernel `viewer`'s `Chain` runs its units on, read off a schedule running free: each trait of a session is a
+/// process placed on its own, so the session's place does not say it.
+fn chain_place(viewer: &str) -> String {
+    let served = served();
+    let schedule = Schedule::new();
+    schedule.run_free();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    ended(&begin(&served.kernel, viewer, "SECOND", serde_json::Value::Null, &Arc::default()), viewer);
+    let passed = schedule.passed();
+    passed.iter().find(|point| point.starts_with("scheduler-") && point.ends_with(":unit-begin")).unwrap_or_else(|| panic!("{viewer}'s chain ran no unit: {passed:?}")).clone()
+}
+
+/// Two viewers whose `Chain` processes are placed on one session kernel.
+fn two_viewers_on_one_chain_kernel() -> Vec<String> {
+    let mut placed = std::collections::HashMap::new();
+    for viewer in (0..512).map(|i| format!("pair-{i}")) {
+        if let Some(first) = placed.insert(chain_place(&viewer), viewer.clone()) {
+            return vec![first, viewer];
+        }
+    }
+    panic!("no two chains share a session kernel");
+}
+
+// S9 red test (owner 2026-12-02): two sessions' processes placed on one session kernel step at the same time. Both stop
+// inside their first unit under a controlled schedule, the same kernel's two stops at once; they ran one after the other
+// while the kernel took one dispatch at a time.
 #[test]
 fn two_sessions_on_one_kernel_step_at_the_same_time() {
+    let viewers = two_viewers_on_one_chain_kernel();
     let served = served();
-    let viewers = viewers_with(&served.kernel, "pair", 2);
-    assert_eq!(viewers.len(), 2);
     let schedule = Schedule::new();
     served.kernel.follow_schedule(schedule.clone(), "program");
     let started: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -383,4 +409,107 @@ fn a_long_chain_yields_to_another_session_on_its_kernel_and_holds_back_only_its_
     assert!(own[1..=last_continue].iter().any(|what| what == "dispatch"), "the other session's dispatch did not start between the chain's turns: {own:?}");
     assert_eq!(own[last_continue + 1..].iter().filter(|what| *what == "dispatch").count(), 1, "the chain's own next message started before its chain ended: {own:?}");
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
+}
+
+/// Two traits of one page, each asking its host and telling the other in one step.
+fn siblings() -> OrbitalSchema {
+    let side = |me: &str, other: &str| json!({ "name": me, "linkedEntity": "Job", "emits": [{ "event": format!("PING_{me}") }],
+        "listens": [{ "event": format!("PING_{other}"), "triggers": "HEARD", "source": { "kind": "trait", "trait": other } }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "ASK", "effects": [["os/getenv", format!("PROBE_{me}"), { "emit": { "success": "OK", "failure": "BAD" } }], ["emit", format!("PING_{me}"), {}]] },
+            { "from": "idle", "to": "idle", "event": "OK" }, { "from": "idle", "to": "idle", "event": "BAD" },
+            { "from": "idle", "to": "idle", "event": "HEARD" }] } });
+    from_json_value(&json!({ "name": "siblings", "typeContractVersion": 1, "orbitals": [{ "name": "Work",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [side("A", "B"), side("B", "A")], "pages": [] }] })).unwrap()
+}
+
+fn asked(names: &[&'static str]) {
+    let served = served_on(siblings());
+    let before = table(&served.kernel, "parksOnHostAsks");
+    let begun: Vec<_> = names.iter().map(|n| begin_on(&served.kernel, "v", n, "ASK", serde_json::Value::Null, &Arc::default())).collect();
+    until("every trait parked", || table(&served.kernel, "parksOnHostAsks") >= before + names.len() as u64);
+    served.gate.open();
+    for (name, begun) in names.iter().zip(&begun) {
+        ended(begun, name);
+    }
+    until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
+}
+
+// EXEC-CONC-14: a call reaches a sibling that is itself parked, so neither waits for the other for ever.
+#[test]
+fn two_parked_siblings_that_emit_to_each_other_both_end() { asked(&["A", "B"]); }
+
+#[test]
+fn control_one_parked_sibling_emitting_to_an_idle_one_ends() { asked(&["A"]); }
+
+/// `Slow` asks its host before it saves the row `Fast` saves too; `View` shows that row.
+fn savers() -> OrbitalSchema {
+    let event = |name: &str| json!({ "key": name, "name": name });
+    let step = |event: &str, effects: serde_json::Value| json!({ "from": "idle", "to": "idle", "event": event, "effects": effects });
+    let machine = |events: serde_json::Value, transitions: serde_json::Value| json!({ "states": [{ "name": "idle", "isInitial": true }], "events": events, "transitions": transitions });
+    let save = |title: &str| json!(["persist", "update", "Note", { "id": "n1", "title": title }]);
+    from_json_value(&json!({ "name": "savers", "typeContractVersion": 1, "orbitals": [{
+        "name": "Work",
+        "entity": { "name": "Note", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
+            "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+        "traits": [
+            { "name": "Slow", "linkedEntity": "Note", "stateMachine": machine(json!([event("SLOW"), event("ENV_OK"), event("ENV_BAD")]), json!([
+                step("SLOW", json!([["os/getenv", "PROBE", { "emit": { "success": "ENV_OK", "failure": "ENV_BAD" } }], save("slow")])), step("ENV_OK", json!([])), step("ENV_BAD", json!([]))])) },
+            { "name": "Fast", "linkedEntity": "Note", "stateMachine": machine(json!([event("FAST")]), json!([step("FAST", json!([save("fast")]))])) },
+            { "name": "View", "linkedEntity": "Note", "emits": [{ "event": "SAW" }], "stateMachine": machine(json!([event("SEED"), event("SHOW")]), json!([
+                step("SEED", json!([["persist", "create", "Note", { "id": "n1", "title": "new" }]])), step("SHOW", json!([["emit", "SAW", { "title": "@entity.title" }]]))])) }],
+        "pages": [] }] }))
+    .unwrap()
+}
+
+/// `late`: the answer to `Fast`'s request goes out after the one to `Slow`'s.
+fn shown_after(slow: bool, late: bool) -> String {
+    let served = served_on(savers());
+    let started = Arc::new(Mutex::new(Vec::new()));
+    ended(&begin_on(&served.kernel, "ana", "View", "SEED", json!({}), &started), "the row's seed");
+    let waiting = slow.then(|| {
+        let begun = begin_on(&served.kernel, "ana", "Slow", "SLOW", json!({}), &started);
+        served.gate.await_asked();
+        begun
+    });
+    // The answer to the page: where a row a trait saved reaches its siblings.
+    let answer = |outcomes: DispatchOutcomes, of: &str, event: &str| {
+        let _ = served.kernel.host_turn(Some("ana")).response_for(&outcomes, of, event);
+    };
+    let fast = ended(&begin_on(&served.kernel, "ana", "Fast", "FAST", json!({}), &started), "the other trait's save");
+    let mut fast = Some(fast);
+    if !late {
+        answer(fast.take().unwrap(), "Fast", "FAST");
+    }
+    if let Some(begun) = waiting {
+        served.gate.open();
+        answer(ended(&begun, "the save that waited on its host"), "Slow", "SLOW");
+    }
+    if let Some(fast) = fast {
+        answer(fast, "Fast", "FAST");
+    }
+    let shown = ended(&begin_on(&served.kernel, "ana", "View", "SHOW", json!({}), &started), "the view");
+    let titles = shown.iter().flat_map(|(_, result)| result.effect_results.iter()).filter_map(|result| match &result.effect {
+        orbital_core_base::effect_types::Effect::Emit { event, payload } if event == "SAW" => value_to_json(payload)["title"].as_str().map(str::to_string),
+        _ => None,
+    });
+    titles.collect::<Vec<_>>().join(",")
+}
+
+// EXEC-CONC-10: of two traits of one session that save one row, the row stays as the store answered last, whichever
+// step began first.
+#[test]
+fn the_save_the_store_answered_last_is_what_a_sibling_shows_though_its_step_began_first() {
+    assert_eq!(shown_after(true, false), "slow");
+}
+
+#[test]
+fn an_earlier_save_answered_to_the_page_last_does_not_replace_the_later_one() {
+    assert_eq!(shown_after(true, true), "slow");
+}
+
+#[test]
+fn control_a_sibling_shows_the_only_save() {
+    assert_eq!(shown_after(false, true), "fast");
 }

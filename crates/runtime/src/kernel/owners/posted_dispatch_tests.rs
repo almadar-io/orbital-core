@@ -289,6 +289,122 @@
         drop(asking);
     }
 
+    // EXEC-DIST-9: a page opening is open from its send to its end, and only it holds back the page's later events: other
+    // work of the session's own process holds back no trait's.
+    #[test]
+    fn a_page_opening_marks_its_sessions_process_from_its_send_to_its_end() {
+        let kernel = mounting_desk_on(true);
+        let stream = kernel.open_session_stream("ana");
+        let opens = || kernel.owners.procs.with(&ProcessId::viewer("ana"), |proc| proc.opens_a_page()).unwrap_or(false);
+        assert!(!opens());
+        let reply = kernel.post_route_mount(&kernel.host_turn(Some("ana")), desk_mount(Some("/desk")), None, None, super::super::viewer_dispatch::PostTo::Viewer);
+        assert!(opens(), "a page opening waiting in its session's mailbox is not read as open");
+        reply.wait().expect("the mount runs");
+        kernel.settle_host_work();
+        assert!(!opens(), "a page opening that ended is still read as open");
+        drop(stream);
+    }
+
+    #[test]
+    fn control_other_work_of_the_session_opens_no_page() {
+        let kernel = mounting_desk_on(true);
+        let stream = kernel.open_session_stream("ana");
+        let ana = ProcessId::viewer("ana");
+        kernel.post_process_run(ana.clone(), Box::new(|_| {}));
+        assert_eq!(kernel.owners.procs.with(&ana, |proc| (proc.busy(), proc.opens_a_page())), Some((true, false)));
+        kernel.settle_host_work();
+        drop(stream);
+    }
+
+    // EXEC-DIST-9: an end takes what its session's record holds before anything else may take the record away.
+    #[test]
+    fn a_hold_let_go_while_its_sessions_end_still_runs_leaves_the_record_to_the_end() {
+        let kernel = mounting_desk_on(true);
+        let first = kernel.open_session_stream("ana");
+        let owed = kernel.owners.procs.owed("ana");
+        kernel.session_lives.free("ana");
+        drop(first);
+        kernel.settle_host_work();
+        let ana = orbital_core_base::session_key::SessionKey::viewer("ana").unwrap();
+        let holds = || kernel.records.holds(super::super::process::ProcessRef::of(&ana));
+        kernel.records.write(&ana, |_| {});
+        // The end's own mark, not yet the one it leaves when it has taken the record.
+        kernel.session_lives.forget_end("ana");
+        let late = kernel.owners.procs.owed_by("ana", &ProcessId::part("ana", "Desk"));
+        kernel.owners.let_go(owed);
+        kernel.owners.let_go(late);
+        assert!(holds(), "a record was taken away under the end that harvests it");
+    }
+
+    #[test]
+    fn control_a_hold_let_go_after_its_sessions_end_takes_the_late_record_away() {
+        let kernel = mounting_desk_on(true);
+        let first = kernel.open_session_stream("ana");
+        let owed = kernel.owners.procs.owed("ana");
+        kernel.session_lives.free("ana");
+        drop(first);
+        kernel.settle_host_work();
+        let ana = orbital_core_base::session_key::SessionKey::viewer("ana").unwrap();
+        kernel.records.write(&ana, |_| {});
+        kernel.owners.let_go(owed);
+        assert!(!kernel.records.holds(super::super::process::ProcessRef::of(&ana)), "work that outlived the end left a record nobody ends");
+    }
+
+    // EXEC-DIST-9: an asked end does not wait for a turn parked on an ask that leaves its process free: it abandons it.
+    #[test]
+    fn a_hold_of_a_turn_parked_beside_its_process_keeps_no_asked_end_waiting() {
+        let kernel = mounting_desk_on(true);
+        let stream = kernel.open_session_stream("ana");
+        let (ana, desk) = (ProcessId::viewer("ana"), ProcessId::part("ana", "Desk"));
+        let works = || kernel.owners.procs.traits_at_work(&ana);
+        let mut owed = kernel.owners.procs.owed_by("ana", &desk);
+        assert!(works(), "control: work of the session's trait is counted");
+        let (sent, heard) = std::sync::mpsc::channel();
+        kernel.begin_drop(&ana, Box::new(move |answer| sent.send(answer.is_err()).unwrap()));
+        kernel.settle_host_work();
+        assert_eq!(heard.try_recv(), Ok(true), "a session was dropped under its own trait's work");
+        kernel.owners.owed_parks(&mut owed);
+        assert!(!works() && kernel.session_owes("ana"), "the parked turn holds the end, or no longer keeps the session");
+        kernel.owners.owed_runs(&mut owed, &desk);
+        assert!(works(), "the rest of the turn is not waited for");
+        kernel.owners.let_go(owed);
+        assert!(!works());
+        drop(stream);
+    }
+
+    /// Whether `Page` stepped a delivery that reached its process after its session's end was asked for and while other
+    /// work of the session still ran: a message of its own (`posted`), or part of a dispatch already running.
+    fn stepped_behind_an_asked_end(posted: bool) -> bool {
+        let kernel = mounting_desk_on(true);
+        let stream = kernel.open_session_stream("ana");
+        let (ana, page) = (ProcessId::viewer("ana"), ProcessId::part("ana", "Page"));
+        let open = kernel.owners.procs.owed_by("ana", &ProcessId::part("ana", "Seeder"));
+        drop(stream);
+        kernel.end_session_then("ana", Box::new(|_| {}));
+        let context = crate::kernel::viewer_dispatch::RunContext::at_boundary(Some(Arc::from("ana")));
+        let sent = SentUnit { posted, ..SentUnit::posted_to("Page", None, "INIT", Value::Null, Value::Null, Arc::new(context)) };
+        kernel.owners.mail(page.clone(), OwnerMessage::Deliver(Box::new(sent)));
+        kernel.settle_host_work();
+        assert!(!kernel.session_is_over("ana"), "the end ran under work that began before it");
+        let stepped = kernel.records.read_or_empty(page.borrowed(), |record| record.states.instances().any(|state| state.trait_name == "Page"));
+        kernel.owners.let_go(open);
+        kernel.settle_host_work();
+        assert!(kernel.session_is_over("ana"), "the asked end never ran");
+        assert!(!kernel.owners.procs.traits_at_work(&ana));
+        stepped
+    }
+
+    // EXEC-DIST-9: a trait that keeps posting to itself holds up no asked end: only what a running dispatch does goes on.
+    #[test]
+    fn a_post_behind_an_asked_end_is_dropped() {
+        assert!(!stepped_behind_an_asked_end(true));
+    }
+
+    #[test]
+    fn control_a_delivery_of_a_dispatch_already_running_still_steps_behind_an_asked_end() {
+        assert!(stepped_behind_an_asked_end(false));
+    }
+
     // Control: a session no request set up has no process that outlives its message.
     #[test]
     fn control_the_mailbox_of_a_session_never_set_up_is_forgotten_once_it_holds_nothing() {

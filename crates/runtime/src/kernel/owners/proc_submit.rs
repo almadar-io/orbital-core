@@ -27,7 +27,7 @@ impl ProcFailure {
 
 /// Whether anything but the submit holds keeps `proc` (the turn in hand is the caller's to judge).
 fn has_work(proc: &Proc) -> bool {
-    !proc.queue.is_empty() || proc.asking > 0 || proc.starting > 0 || !proc.instances.is_empty() || proc.held > proc.holds_made || proc.host_parks.iter().any(|park| !park.ended)
+    !proc.queue.is_empty() || proc.asking > 0 || proc.starting > 0 || !proc.instances.is_empty() || proc.held > proc.holds_made || proc.host_parks.iter().any(|park| !park.ended) || proc.traits_at_work()
 }
 
 fn in_flight(id: &ProcessId) -> ProcFailure {
@@ -165,7 +165,7 @@ impl RuntimeKernel {
                         (Some(Box::new((item.trait_name.clone(), row.to_string()))), Arc::new(crate::kernel::viewer_dispatch::RunContext::detached().with_op(op)), monitor.clone())
                     }
                     ProcessId::Program if self.program_wide(trait_name) => (None, Arc::new(crate::kernel::viewer_dispatch::RunContext::detached().with_op(op)), monitor.clone()),
-                    ProcessId::Session(session) if !self.program_wide(trait_name) => {
+                    ProcessId::Session(session) | ProcessId::Part(session, _) if !self.program_wide(trait_name) => {
                         let context = crate::kernel::viewer_dispatch::RunContext::detached().with_op(op).resumed_as(Some(Arc::clone(session)), None, false, false, true);
                         (None, Arc::new(context), monitor.clone())
                     }
@@ -176,7 +176,7 @@ impl RuntimeKernel {
                     item.row = Some(at.1.clone());
                     item.listen_key = None;
                 }
-                let sent = SentUnit { item, at, steps: 0, memory: Default::default(), context, ticket: None };
+                let sent = SentUnit { item, at, steps: 0, memory: Default::default(), context, ticket: None, posted: true };
                 self.owners.mail(to, OwnerMessage::Deliver(Box::new(sent)));
             }
         }
@@ -204,13 +204,18 @@ impl RuntimeKernel {
                 continue;
             }
             let context = Arc::new(crate::kernel::viewer_dispatch::RunContext::detached().with_op(op));
-            let sent = SentUnit { item, at: None, steps: 0, memory: Default::default(), context, ticket: None };
+            let sent = SentUnit { item, at: None, steps: 0, memory: Default::default(), context, ticket: None, posted: true };
             self.owners.mail(ProcessId::Program, OwnerMessage::Deliver(Box::new(sent)));
         }
     }
 
     /// Whether this kernel holds the process `id` names: its program, a mailbox in the pool or a record.
     fn proc_exists(&self, id: &ProcessId) -> bool {
+        if let ProcessId::Part(session, owner) = id {
+            let program = self.program();
+            let declared = program.trait_definitions.keys().any(|name| self.owner_class(name) == super::OwnerClass::Session && self.row_owner(name) == *owner);
+            return declared && self.proc_exists(&ProcessId::Session(Arc::clone(session)));
+        }
         matches!(id, ProcessId::Program) || self.owners.procs.with(id, |_| ()).is_some() || self.records.holds(id.borrowed())
     }
 
@@ -225,6 +230,9 @@ impl RuntimeKernel {
     fn may_drop(&self, id: &ProcessId) -> Result<(), ProcFailure> {
         if matches!(id, ProcessId::Program) {
             return Err(ProcFailure::new("invalid", "the program's process lives as long as the program"));
+        }
+        if let ProcessId::Part(session, _) = id {
+            return Err(ProcFailure::new("invalid", format!("{} lives as long as its session: drop session:{session}", id.spelled())));
         }
         self.proc_missing(id)
     }
@@ -254,7 +262,8 @@ impl RuntimeKernel {
     /// The drop, run as `id`'s own message: refused when mail or work reached the process behind it. `done` hears either,
     /// once: a session's only after its end has finished.
     pub(super) fn drop_now(self: &Arc<Self>, id: &ProcessId, done: Box<dyn FnOnce(Result<(), ProcFailure>) + Send>) {
-        match self.owners.procs.with(id, |proc| release_for_drop(id, proc)).unwrap_or_else(|| Ok((Vec::new(), Vec::new()))) {
+        let at_rest = || if self.owners.procs.traits_at_work(id) { Err(in_flight(id)) } else { Ok((Vec::new(), Vec::new())) };
+        match self.owners.procs.with(id, |proc| release_for_drop(id, proc)).unwrap_or_else(at_rest) {
             Ok((monitors, released)) => {
                 self.owners.wake_each(&released);
                 self.dropped(id, monitors, done)
@@ -331,9 +340,14 @@ impl RuntimeKernel {
                         let delivery = crate::effects::response::delivery_record_value(event, payload, poster);
                         SentUnit::posted_to(name, None, event, payload.clone(), delivery, detached())
                     }
-                    ProcessId::Session(session) => {
+                    ProcessId::Session(session) | ProcessId::Part(session, _) => {
                         let name = need_trait()?;
                         declared(name)?;
+                        if let ProcessId::Part(_, owner) = id {
+                            if self.row_owner(name) != *owner {
+                                return Err(ProcFailure::new("invalid", format!("post: {} is not `{name}`'s process", id.spelled())));
+                            }
+                        }
                         let delivery = crate::effects::response::delivery_record_value(event, payload, poster);
                         let context = crate::kernel::viewer_dispatch::RunContext::detached().resumed_as(Some(Arc::clone(session)), None, false, false, true).with_op(op);
                         SentUnit::posted_to(name, None, event, payload.clone(), delivery, Arc::new(context))
@@ -380,6 +394,9 @@ impl RuntimeKernel {
                 pool.rest(id);
                 pool.wake_after_turn(id, released);
                 Ok(Value::object(ValueMap::default()))
+            }
+            ProcCommand::Monitor { id: id @ ProcessId::Part(session, _) } => {
+                Err(ProcFailure::new("invalid", format!("{} ends with its session: monitor session:{session}", id.spelled())))
             }
             ProcCommand::Monitor { id } => {
                 self.proc_missing(id)?;
@@ -729,5 +746,34 @@ mod tests {
     #[test]
     fn control_a_proc_command_naming_a_row_is_read() {
         assert_eq!(commands_naming("Line#r9"), (true, true));
+    }
+
+    /// `ana`'s session with `Tab` mounted, whose state her record holds.
+    fn with_a_sessions_trait() -> (Arc<RuntimeKernel>, ProcessId) {
+        let kernel = with_sessions();
+        kernel.register_schema(orbital_core_base::json_value::from_json_value(&serde_json::json!({ "name": "p", "typeContractVersion": 1, "orbitals": [{ "name": "O",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Tab", "linkedEntity": "E", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Tab" }] }] }] })).unwrap()).unwrap();
+        kernel.records.write_states_with(&ProcessId::viewer("ana"), |_| {});
+        (kernel, ProcessId::part("ana", "Tab"))
+    }
+
+    // Pillar 1: a session's trait keeps its state in the session's record, so its process is never dropped apart from it.
+    #[test]
+    fn a_sessions_trait_is_not_dropped_apart_from_its_session() {
+        let (kernel, tab) = with_a_sessions_trait();
+        let (sent, heard) = mpsc::channel();
+        kernel.begin_drop(&tab, Box::new(move |answer| sent.send(answer).unwrap()));
+        assert_eq!(heard.recv().unwrap().unwrap_err().kind, "invalid");
+        assert!(kernel.records.holds(ProcessId::viewer("ana").borrowed()), "the session lost its record");
+        assert_eq!(kernel.proc_missing(&ProcessId::part("ana", "Nobody")).unwrap_err().kind, "not-found");
+    }
+
+    #[test]
+    fn control_a_session_is_dropped_with_its_traits() {
+        let (kernel, _) = with_a_sessions_trait();
+        drop_and_settle(&kernel, ProcessId::viewer("ana"));
+        assert!(!kernel.records.holds(ProcessId::viewer("ana").borrowed()));
     }
 }

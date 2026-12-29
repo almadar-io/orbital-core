@@ -772,7 +772,7 @@ impl crate::kernel::Turn<'_> {
         self.admit_entry()?;
         let Some(process) = self.row_process(trait_name, row) else { return Ok(()) };
         // An ended session's asks go with its end, and a message to it is dropped unrun.
-        let session = process.viewer_id().map(str::to_string);
+        let session = process.of_session().map(|session| session.to_string());
         let ended = |kernel: &RuntimeKernel| session.as_deref().is_some_and(|session| kernel.session_ended(session));
         if ended(self.kernel()) {
             return Ok(());

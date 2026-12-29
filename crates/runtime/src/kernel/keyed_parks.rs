@@ -71,10 +71,11 @@ pub(super) struct OpenKeys {
 
 impl OpenKeys {
     fn open(&self, process: &ProcessId, key: &str) {
-        *self.held.lock().entry(process.clone()).or_default().entry(key.to_string()).or_insert(0) += 1;
+        *self.held.lock().entry(process.clone().into_record()).or_default().entry(key.to_string()).or_insert(0) += 1;
     }
 
     fn close(&self, process: ProcessRef<'_>, key: &str) {
+        let process = process.record();
         let mut held = self.held.lock();
         let Some(keys) = held.get_mut(&process) else { return };
         if let Some(count) = keys.get_mut(key) {
@@ -89,7 +90,7 @@ impl OpenKeys {
     }
 
     fn holds(&self, process: ProcessRef<'_>, key: &str) -> bool {
-        self.held.lock().get(&process).is_some_and(|keys| keys.contains_key(key))
+        self.held.lock().get(&process.record()).is_some_and(|keys| keys.contains_key(key))
     }
 
     fn count(&self) -> usize {
@@ -98,7 +99,7 @@ impl OpenKeys {
 
     /// The process `process` names ended: its keys go with it.
     pub(super) fn forget(&self, process: &ProcessRef<'_>) {
-        self.held.lock().remove(process);
+        self.held.lock().remove(&process.record());
     }
 }
 
@@ -128,7 +129,7 @@ impl Drop for RowNotice {
 
 /// Whether `process` has a record: a reserved viewer id names none.
 fn has_record(process: &ProcessId) -> bool {
-    !matches!(process, ProcessId::Session(viewer) if viewer.is_empty() || &**viewer == PROGRAM_WIRE)
+    !matches!(process, ProcessId::Session(viewer) | ProcessId::Part(viewer, _) if viewer.is_empty() || &**viewer == PROGRAM_WIRE)
 }
 
 impl RuntimeKernel {

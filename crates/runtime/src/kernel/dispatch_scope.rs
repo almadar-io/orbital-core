@@ -117,7 +117,7 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn instance_holder(&self, trait_name: &str, row: &str) -> Option<Holder> {
         self.with_row_process(trait_name, row, |process| match process {
             ProcessRef::Program => Some(Holder::Session(SessionKey::Program)),
-            ProcessRef::Session(viewer) => table_key(Some(viewer)).map(Holder::Session),
+            ProcessRef::Session(viewer) | ProcessRef::Part(viewer, _) => table_key(Some(viewer)).map(Holder::Session),
             ProcessRef::Row(..) if self.kernel().a_scheduled_row(trait_name, row) => Some(Holder::Row(self.kernel().row_owner(trait_name))),
             // An unplaced keyed row's frames stay where the writers that name no instance put them (the client fold).
             ProcessRef::Row(..) => self.session_key().map(Holder::Session),
@@ -197,7 +197,10 @@ pub(super) struct ProcessState {
     /// Trait -> the payload its composer last composed it with: what its own `@callsitePayload` reads.
     pub(super) composed: HashMap<String, Composed>,
     /// Mem ids a step of this process minted and did not commit, kept for its replay.
-    pub(super) mem_spare: std::collections::VecDeque<i64>,
+    pub(super) mem_spare: HashMap<String, std::collections::VecDeque<i64>>,
+    /// Each row as the store last answered a save this session's work made, by `(entity, instance row, id)`: a copy of
+    /// an earlier answer never replaces it.
+    pub(super) saved_rows: HashMap<(String, String, String), Value>,
     /// A store call's life; empty for every other process.
     pub(super) frame: FrameLife,
     /// The trait instances this process owns, by `(trait, row)`: no session is part of a key, the record is the owner.
@@ -359,6 +362,7 @@ impl ProcessRecords {
     /// Brings the fact index in line with `record`, which the caller holds the lock of; the index is touched only when a
     /// fact appeared or went.
     fn reindex(&self, key: ProcessRef<'_>, record: &mut ProcessState) {
+        let key = key.record();
         let now = if record.deferred_asks.is_empty() { 0 } else { HOLDS_ASKS }
             | if record.states.instances().next().is_some() { HOLDS_INSTANCES } else { 0 };
         if now == record.indexed {
@@ -435,7 +439,7 @@ impl ProcessRecords {
     }
 
     fn slot(&self, key: &ProcessRef<'_>) -> Option<Slot> {
-        self.records.read().get(key).cloned()
+        self.records.read().get(&key.record()).cloned()
     }
 
     fn slot_or_insert(&self, key: &ProcessId) -> Slot {
@@ -443,11 +447,13 @@ impl ProcessRecords {
             return slot;
         }
         let made = || Arc::new(ProcessSlot { state: RwLock::new(ProcessState { life: self.lives.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, ..Default::default() }), ..Default::default() });
-        self.records.write().entry(key.clone()).or_insert_with(made).clone()
+        let own = key.borrowed().record().owned().unwrap_or_else(|| key.clone());
+        self.records.write().entry(own).or_insert_with(made).clone()
     }
 
     /// Takes the record `key` names out of the table when `spent` holds of it, decided under the record's lock.
     fn remove_if(&self, key: ProcessRef<'_>, spent: impl Fn(&ProcessState) -> bool) {
+        let key = key.record();
         if !self.read_at(key, &spent).unwrap_or(false) {
             return;
         }
@@ -510,6 +516,11 @@ impl ProcessRecords {
 
     pub(super) fn request_locale(&self, session: &str) -> Option<Arc<str>> {
         self.published_at(ProcessRef::Session(session))?.request_locale.clone()
+    }
+
+    /// Takes away the record work that outlived `session`'s end wrote for it, whatever it holds: the end harvested its own.
+    pub(super) fn drop_ended(&self, session: &SessionKey, still_ended: impl Fn() -> bool) {
+        self.remove_if(ProcessRef::of(session), |_| still_ended());
     }
 
     /// Takes away a record a late write made for an ended session. One still holding what the end harvests stays.
@@ -637,6 +648,7 @@ impl ProcessRecords {
 
     /// `f` over the record of the process `key` names, made when it has none; a record already there builds no id.
     fn write_at<R>(&self, key: ProcessRef<'_>, f: impl FnOnce(&mut ProcessState) -> R) -> R {
+        let key = key.record();
         if let Some(slot) = self.slot(&key) {
             let mut record = slot.state.write();
             if !record.gone {
@@ -647,7 +659,7 @@ impl ProcessRecords {
         }
         let id = match key {
             ProcessRef::Program => ProcessId::Program,
-            ProcessRef::Session(viewer) => ProcessId::viewer(viewer),
+            ProcessRef::Session(viewer) | ProcessRef::Part(viewer, _) => ProcessId::viewer(viewer),
             ProcessRef::Row(owner, row) => ProcessId::row(owner, row),
             ProcessRef::StoreCall(frame) => ProcessId::store_call(frame),
             ProcessRef::Driver(name) => ProcessId::driver(name),
@@ -732,17 +744,30 @@ impl ProcessRecords {
 
     /// Takes the ids an uncommitted step minted, from the record of `process`.
     pub(super) fn take_mem_spare(&self, process: ProcessRef<'_>) -> std::collections::VecDeque<i64> {
-        self.write_existing(process, |record| std::mem::take(&mut record.mem_spare)).unwrap_or_default()
+        self.write_existing(process, |record| record.mem_spare.remove(process.part())).flatten().unwrap_or_default()
     }
 
     /// Clears the spare ids of the record of `process`, when it has one.
     pub(super) fn clear_mem_spare(&self, process: ProcessRef<'_>) {
-        self.write_existing(process, |record| record.mem_spare.clear());
+        self.write_existing(process, |record| record.mem_spare.remove(process.part()));
     }
 
     /// Keeps `spare` as the spare ids of `process`.
     pub(super) fn set_mem_spare(&self, process: &ProcessId, spare: std::collections::VecDeque<i64>) {
-        self.write_key(process, |record| record.mem_spare = spare);
+        self.write_key(process, |record| record.mem_spare.insert(process.borrowed().part().to_string(), spare));
+    }
+
+    /// Notes `saved` as the store's answer to a save of row `id` of `entity` by an instance on `row` that works for
+    /// `session`, in the order the answers are taken in.
+    pub(super) fn note_saved(&self, session: &SessionKey, (entity, row, id): (&str, &str, &str), saved: &Value) {
+        self.write_existing(ProcessRef::of(session), |record| {
+            record.saved_rows.insert((entity.to_string(), row.to_string(), id.to_string()), saved.clone());
+        });
+    }
+
+    /// Whether `session`'s work took in an answer to a later save of that row than the one that answered `saved`.
+    pub(super) fn saved_since(&self, session: &SessionKey, of: (&str, &str, &str), saved: &Value) -> bool {
+        self.read(session, |record| record.saved_later(of, saved)).unwrap_or(false)
     }
 
     /// Notes `now` as what the repaint of `trait_name`'s `entity_id` last saw in `session`; whether it differs from before.
@@ -766,6 +791,11 @@ impl ProcessRecords {
     /// `f` over the frame table of the record of `key`, made when it has none.
     pub(super) fn write_frames_with<'a, R>(&self, key: impl Into<ProcessRef<'a>>, f: impl FnOnce(&mut super::frame_table::FrameTable) -> R) -> R {
         self.write_at(key.into(), |record| f(&mut record.frames))
+    }
+
+    /// [`Self::write_frames_with`] unless `stale` says so of the record, read under the same lock.
+    pub(super) fn write_frames_unless<'a, R>(&self, key: impl Into<ProcessRef<'a>>, stale: impl FnOnce(&ProcessState) -> bool, f: impl FnOnce(&mut super::frame_table::FrameTable) -> R) -> Option<R> {
+        self.write_at(key.into(), |record| (!stale(record)).then(|| f(&mut record.frames)))
     }
 
     /// `f` over the states of the record of `key`, made when it has none, to change `trait_name`'s instance `row`.
@@ -1093,6 +1123,7 @@ impl ProcessRecords {
 
     /// The exit of the process `key` names: its record goes with every table it holds, and is answered.
     pub(super) fn drop_process(&self, key: ProcessRef<'_>) -> Option<ProcessState> {
+        let key = key.record();
         // Before the record is looked up: a process may hold a key and have no record.
         self.open_keys.forget(&key);
         // The table is let go before the record is waited for: a process still in its step holds up no other.
@@ -1120,7 +1151,7 @@ impl ProcessRecords {
 
     /// Whether the process `key` names has a record.
     pub(super) fn holds(&self, key: ProcessRef<'_>) -> bool {
-        self.records.read().contains_key(&key)
+        self.records.read().contains_key(&key.record())
     }
 
     /// `trait_name`'s instance `row` as the process `process` names holds it, copied; `None` when it holds none.
@@ -1450,6 +1481,15 @@ impl ProcessRecords {
 }
 
 impl ProcessState {
+    /// Whether this session's work took in an answer to a later save of row `id` than the one that answered `saved`.
+    pub(super) fn saved_later(&self, (entity, row, id): (&str, &str, &str), saved: &Value) -> bool {
+        if self.saved_rows.is_empty() {
+            return false;
+        }
+        let Some(last) = self.saved_rows.get(&(entity.to_string(), row.to_string(), id.to_string())) else { return false };
+        last.as_object().zip(saved.as_object()).is_some_and(|(last, saved)| last.iter().any(|(field, value)| saved.get(field.as_str()).is_some_and(|copied| !copied.equals_sharing(value))))
+    }
+
     /// Whether the record holds no table and no instance: a keyed row's process ends with the last thing it held.
     pub(super) fn is_idle(&self) -> bool {
         self.holds_no_work() && self.states.instances().next().is_none() && self.renders.held() == 0 && self.render_mail.is_empty()

@@ -104,6 +104,18 @@ impl EntitySourceHandler {
         }
     }
 
+    /// The store answered a save with `saved`: noted once, as the answer is taken in, for the session the step works for.
+    fn note_saved_row(&self, entity_type: &str, saved: &Value) {
+        if self.io.answered_again() {
+            return;
+        }
+        let Some(id) = saved.as_object().and_then(|row| row.get("id")).and_then(Value::as_str) else { return };
+        let Some((session, row)) = self.io.works_for() else { return };
+        if let Ok(session) = orbital_core_base::session_key::SessionKey::viewer(&session) {
+            self.records.note_saved(&session, (entity_type, &row, id), saved);
+        }
+    }
+
     /// A store may apply a write and still answer an error. A withheld ask asked nothing yet.
     fn note_asked_write(&self, entity_type: &str, failed: bool) {
         if !failed || !self.io.ask_withheld() {
@@ -152,6 +164,9 @@ impl PersistenceHandler for EntitySourceHandler {
         }
         let written = self.source.write(entity_type, id, data);
         self.note_asked_write(entity_type, written.is_err());
+        if let Ok(saved) = &written {
+            self.note_saved_row(entity_type, saved);
+        }
         written
     }
     fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
@@ -177,7 +192,12 @@ impl PersistenceHandler for EntitySourceHandler {
         }
         let written = self.source.write_where(op);
         match &written {
-            Some(Ok(outcome)) if outcome.applied() => self.note_write(op.entity_type()),
+            Some(Ok(outcome)) if outcome.applied() => {
+                self.note_write(op.entity_type());
+                if let RowWriteOutcome::Updated { row, .. } = outcome {
+                    self.note_saved_row(op.entity_type(), row);
+                }
+            }
             Some(Err(_)) => self.note_asked_write(op.entity_type(), true),
             _ => {}
         }
@@ -200,6 +220,9 @@ impl PersistenceHandler for EntitySourceHandler {
                 for (op, outcome) in batch.ops.iter().zip(outcomes) {
                     if outcome.applied() {
                         self.note_write(op.entity_type());
+                    }
+                    if let RowWriteOutcome::Updated { row, .. } = outcome {
+                        self.note_saved_row(op.entity_type(), row);
                     }
                 }
             }

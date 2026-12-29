@@ -394,7 +394,8 @@ impl OwnerPool {
     /// same critical section as the read, and wakes it when its last hold goes; a key read as open is closed by the hold
     /// that opened it, which wakes the key's receiver ([`super::keyed_parks::KeyedHold`]).
     fn read_completion_facts(&self, reader: &ProcessId, facts: &mut CompletionFacts, runner: &Arc<dyn OwnerRunner>, unread: Vec<(ProcessId, String)>) {
-        let session_waits = |session: &str| self.procs.with(&ProcessId::viewer(session), |holder| holder.held_for(reader)).unwrap_or(false);
+        // A session's trait waits behind its own turns only; its session holding a mount holds up no other trait's answer.
+        let session_waits = |session: &str| !matches!(reader, ProcessId::Part(..)) && self.procs.with(&ProcessId::viewer(session), |holder| holder.held_for(reader)).unwrap_or(false);
         let program = self.program.upgrade();
         for (receiver, key) in unread {
             let waits = program.as_ref().is_some_and(|program| program.keyed_open(&receiver, &key)) || runner.completion_waits(&key, &session_waits);
@@ -518,6 +519,9 @@ impl OwnerPool {
                 OwnerMessage::Continue(turn, _) => turn.abandoned || next.session().is_some_and(|session| kernel.sessions.ended_sessions.read().contains_key(session)),
                 // The end of a dispatch already run: its session's end drops it only once that end has happened.
                 OwnerMessage::Answer { .. } => next.session().is_some_and(|session| kernel.sessions.ended_sessions.read().contains_key(session)),
+                // What a dispatch already running calls or sends is part of it, and it ends whole.
+                OwnerMessage::Call(..) => next.session().is_some_and(|session| kernel.session_is_over(session)),
+                OwnerMessage::Deliver(sent) if matches!(id, ProcessId::Part(..)) && !sent.posted => next.session().is_some_and(|session| kernel.session_is_over(session)),
                 _ => next.session().is_some_and(|session| kernel.session_ended(session)),
             };
             if dropped {
@@ -874,7 +878,7 @@ impl crate::kernel::Turn<'_> {
         use orbital_core_base::session_key::SessionKey;
         self.own_mailbox().is_none_or(|mailbox| match (&mailbox.process, owner) {
             (ProcessId::Program, SessionKey::Program) => true,
-            (ProcessId::Session(session), SessionKey::Viewer(viewer)) => &**session == viewer.as_str(),
+            (ProcessId::Session(session) | ProcessId::Part(session, _), SessionKey::Viewer(viewer)) => &**session == viewer.as_str(),
             _ => false,
         })
     }
@@ -919,7 +923,7 @@ impl crate::kernel::Turn<'_> {
 
     /// The process a turn of this kernel's mailbox that parks on a call holds until its rest runs (P-058 L1): its session
     /// on a session kernel (none without one), else the program or the row whose message it runs.
-    pub(super) fn running_in_pool(&self) -> Option<ProcessId> {
+    pub(in crate::kernel) fn running_in_pool(&self) -> Option<ProcessId> {
         self.own_mailbox().map(|mailbox| mailbox.process.clone())
     }
 

@@ -15,6 +15,9 @@ pub(crate) enum ProcessId {
     Program,
     /// One viewer's session.
     Session(Arc<str>),
+    /// One trait of one viewer's session, by `(session, trait)`; the traits bound to one `[shared]` entity are one process,
+    /// named by the entity (EXEC-CONC-15).
+    Part(Arc<str>, Arc<str>),
     /// One instance `(trait, row)` of a keyed trait.
     Row(Arc<str>, Arc<str>),
     /// One store ask: the driver instances held under its key, run on the row kernel the key chose (EXEC-STORE-4).
@@ -28,6 +31,7 @@ pub(crate) enum ProcessId {
 pub(crate) enum ProcessRef<'a> {
     Program,
     Session(&'a str),
+    Part(&'a str, &'a str),
     Row(&'a str, &'a str),
     StoreCall(&'a str),
     Driver(&'a str),
@@ -47,8 +51,20 @@ impl Equivalent<ProcessId> for ProcessRef<'_> {
 }
 
 impl ProcessId {
+    /// The process whose record holds what this one keeps ([`ProcessRef::record`]).
+    pub(super) fn into_record(self) -> ProcessId {
+        match self {
+            ProcessId::Part(session, _) => ProcessId::Session(session),
+            own => own,
+        }
+    }
+
     pub(crate) fn viewer(id: &str) -> Self {
         ProcessId::Session(Arc::from(id))
+    }
+
+    pub(crate) fn part(session: &str, owner: &str) -> Self {
+        ProcessId::Part(Arc::from(session), Arc::from(owner))
     }
 
     pub(crate) fn row(owner: &str, row: &str) -> Self {
@@ -67,6 +83,7 @@ impl ProcessId {
         match self {
             ProcessId::Program => ProcessRef::Program,
             ProcessId::Session(viewer) => ProcessRef::Session(viewer),
+            ProcessId::Part(session, owner) => ProcessRef::Part(session, owner),
             ProcessId::Row(owner, row) => ProcessRef::Row(owner, row),
             ProcessId::StoreCall(key) => ProcessRef::StoreCall(key),
             ProcessId::Driver(name) => ProcessRef::Driver(name),
@@ -89,6 +106,14 @@ impl ProcessId {
         }
     }
 
+    /// The session this process is, or is a trait of; `None` for every other process.
+    pub(super) fn of_session(&self) -> Option<&Arc<str>> {
+        match self {
+            ProcessId::Session(id) | ProcessId::Part(id, _) => Some(id),
+            _ => None,
+        }
+    }
+
     /// The viewer's id as shared; `None` for every process that is not a viewer's session.
     pub(super) fn viewer_arc(&self) -> Option<&Arc<str>> {
         match self {
@@ -97,21 +122,22 @@ impl ProcessId {
         }
     }
 
-    /// The session this process is: the program's or a viewer's; `None` for a keyed row, a store call and a reserved id.
+    /// The session this process is, or is a trait of: the program's or a viewer's; `None` for a keyed row, a store call and a reserved id.
     pub(super) fn session(&self) -> Option<SessionKey> {
         match self {
             ProcessId::Program => Some(SessionKey::Program),
-            ProcessId::Session(id) => SessionKey::viewer_shared(Arc::clone(id)).ok(),
+            ProcessId::Session(id) | ProcessId::Part(id, _) => SessionKey::viewer_shared(Arc::clone(id)).ok(),
             ProcessId::Row(..) | ProcessId::StoreCall(_) | ProcessId::Driver(_) => None,
         }
     }
 
-    /// The process as the `.lolo` kernel spells an owner: `program`, `session:<viewer>`, `<trait>#<row>` (a `[shared]`
+    /// The process as the `.lolo` kernel spells an owner: `program`, `session:<viewer>`, `session-trait:<trait>@<viewer>`, `<trait>#<row>` (a `[shared]`
     /// entity's row: `<entity>#<row>`), `store-call:<key>`, `store-driver:<orbital>`.
     pub(crate) fn spelled(&self) -> String {
         match self {
             ProcessId::Program => "program".to_string(),
             ProcessId::Session(viewer) => format!("session:{viewer}"),
+            ProcessId::Part(session, owner) => format!("session-trait:{owner}@{session}"),
             ProcessId::Row(owner, row) => format!("{owner}#{row}"),
             ProcessId::StoreCall(key) => format!("store-call:{key}"),
             ProcessId::Driver(name) => format!("store-driver:{name}"),
@@ -126,6 +152,9 @@ impl ProcessId {
         if let Some(viewer) = spelled.strip_prefix("session:") {
             return (!viewer.is_empty()).then(|| ProcessId::viewer(viewer));
         }
+        if let Some((owner, viewer)) = spelled.strip_prefix("session-trait:").and_then(|named| named.split_once('@')) {
+            return (!viewer.is_empty() && !owner.is_empty()).then(|| ProcessId::part(viewer, owner));
+        }
         if let Some(key) = spelled.strip_prefix("store-call:") {
             return (!key.is_empty()).then(|| ProcessId::store_call(key));
         }
@@ -138,6 +167,22 @@ impl ProcessId {
 }
 
 impl<'a> ProcessRef<'a> {
+    /// The session's trait this is; empty for a process whose record is its own.
+    pub(super) fn part(self) -> &'a str {
+        match self {
+            ProcessRef::Part(_, owner) => owner,
+            _ => "",
+        }
+    }
+
+    /// The process whose record holds what this one keeps: a session's traits keep theirs in the session's.
+    pub(super) fn record(self) -> ProcessRef<'a> {
+        match self {
+            ProcessRef::Part(session, _) => ProcessRef::Session(session),
+            own => own,
+        }
+    }
+
     pub(super) fn of(session: &'a SessionKey) -> Self {
         match session {
             SessionKey::Program => ProcessRef::Program,
@@ -151,6 +196,7 @@ impl<'a> ProcessRef<'a> {
         match *self {
             ProcessRef::Program => Some(ProcessId::Program),
             ProcessRef::Session(id) => SessionKey::viewer(id).ok().map(|session| ProcessId::from(&session)),
+            ProcessRef::Part(session, owner) => SessionKey::viewer(session).is_ok().then(|| ProcessId::part(session, owner)),
             ProcessRef::Row(owner, row) => Some(ProcessId::row(owner, row)),
             ProcessRef::StoreCall(key) => Some(ProcessId::store_call(key)),
             ProcessRef::Driver(name) => Some(ProcessId::driver(name)),

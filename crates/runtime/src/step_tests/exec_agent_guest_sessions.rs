@@ -6816,7 +6816,7 @@ mod served_guest {
         let opened = schedule["opened"].as_u64().unwrap_or_default() as usize;
         let ran = schedule["got"].as_array().cloned().unwrap_or_default();
         let sent: Vec<_> = ran.iter().filter(|point| point["kind"] == "dispatch").skip(opened).map(|point| point["process"].clone()).collect();
-        assert_eq!(sent, [json!("session:s1"), json!("session:s2")], "{schedule}");
+        assert_eq!(sent, [json!("session-trait:Src@s1"), json!("session-trait:Src@s2")], "{schedule}");
     }
 
     #[test]
@@ -6871,9 +6871,9 @@ mod served_guest {
     #[test]
     fn a_committed_step_naming_a_session_is_that_sessions_message() {
         let kernel = owner_turns_opener();
-        let before = runs_of(&kernel, "dispatch", "session:s1");
+        let before = runs_of(&kernel, "dispatch", "session-trait:Src@s1");
         submitted(&kernel, "STEP_S1");
-        assert_eq!(runs_of(&kernel, "dispatch", "session:s1"), before + 1);
+        assert_eq!(runs_of(&kernel, "dispatch", "session-trait:Src@s1"), before + 1);
     }
 
     #[test]

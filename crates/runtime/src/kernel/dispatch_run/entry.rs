@@ -218,7 +218,7 @@ impl RuntimeKernel {
                         Err(error) => return outer.send(Err(error)),
                         Ok(announced) => announced,
                     };
-                    let session = match &resend.to { crate::kernel::process::ProcessId::Session(id) => Some(id.clone()), _ => None };
+                    let session = match &resend.to { crate::kernel::process::ProcessId::Session(id) | crate::kernel::process::ProcessId::Part(id, _) => Some(id.clone()), _ => None };
                     announce_lineage.post_when_settled(kernel, session, op, Box::new(move |_| {
                         drop(window);
                         let mut dispatch = ViewerDispatch::new(client_id, lineage, seeding).in_locale(locale.as_deref());

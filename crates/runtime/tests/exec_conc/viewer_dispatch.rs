@@ -352,13 +352,13 @@ fn dispatch_of(process: &str) -> RecordedEntry {
 // kernel replays.
 #[test]
 fn two_sessions_dispatches_under_a_free_picker_record_their_processes_in_run_order() {
-    assert_eq!(recorded_dispatches(&["a", "b"]), [dispatch_of("session:a"), dispatch_of("session:b")]);
+    assert_eq!(recorded_dispatches(&["a", "b"]), [dispatch_of("session-trait:Chain@a"), dispatch_of("session-trait:Chain@b")]);
 }
 
 // Control: one session's one dispatch records one entry.
 #[test]
 fn control_one_sessions_one_dispatch_records_one_entry() {
-    assert_eq!(recorded_dispatches(&["a"]), [dispatch_of("session:a")]);
+    assert_eq!(recorded_dispatches(&["a"]), [dispatch_of("session-trait:Chain@a")]);
 }
 
 fn looked(outcomes: &DispatchOutcomes) -> Option<String> {
@@ -372,8 +372,8 @@ fn looked(outcomes: &DispatchOutcomes) -> Option<String> {
 }
 
 // P5-3 with Q1: a viewer's dispatch waiting on its store driver's reply gives its session kernel up: another viewer's
-// dispatch on the same kernel answers meanwhile, while the waiting viewer's own second dispatch stays queued until the
-// first has ended. When the driver's ask completes, both end and the tables return to zero.
+// dispatch on the same kernel answers meanwhile, while the waiting trait's own second dispatch stays queued until the
+// first has ended (both to `Desk`: one trait, one process). When the driver's ask completes, both end and the tables return to zero.
 #[test]
 fn a_dispatch_waiting_on_its_store_lets_another_session_on_its_kernel_run_and_keeps_its_own_queued() {
     let served = served(store_program());
@@ -382,7 +382,7 @@ fn a_dispatch_waiting_on_its_store_lets_another_session_on_its_kernel_run_and_ke
     let look = begin(&served.kernel, waiter, "Desk", "LOOK", serde_json::Value::Null);
     until("the store driver deferred its keyed ask", || !served.asked.lock().unwrap().is_empty());
     until("the look waits on its store call", || table(&served.kernel, "sessionsWaitingOnCalls") == 1);
-    let again = begin(&served.kernel, waiter, "Outer", "TOUCH", serde_json::Value::Null);
+    let again = begin(&served.kernel, waiter, "Desk", "SEEN", serde_json::Value::Null);
     until("the waiting viewer's second dispatch is queued", || table(&served.kernel, "viewerDispatchesQueued") == 1);
     let other = begin(&served.kernel, other_viewer, "Outer", "TOUCH", serde_json::Value::Null);
     ended(&other, "the other viewer's touch");
@@ -395,6 +395,83 @@ fn a_dispatch_waiting_on_its_store_lets_another_session_on_its_kernel_run_and_ke
     ended(&again, "the waiting viewer's second dispatch");
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
 }
+
+/// `Desk`'s look, waiting on its store driver's reply, and the viewer that asked it.
+fn a_look_waiting_on_its_store() -> (Served, String, Receiver<Begun>) {
+    let served = served(store_program());
+    let viewer = viewers_with(&served.kernel, "tab-a", 1).remove(0);
+    let look = begin(&served.kernel, &viewer, "Desk", "LOOK", serde_json::Value::Null);
+    until("the store driver deferred its keyed ask", || !served.asked.lock().unwrap().is_empty());
+    until("the look waits on its store call", || table(&served.kernel, "sessionsWaitingOnCalls") == 1);
+    (served, viewer, look)
+}
+
+fn answer_the_store(served: &Served) {
+    let (key, site) = served.asked.lock().unwrap()[0].clone();
+    let sink = Arc::clone(&served.sink);
+    std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))))).join().unwrap();
+}
+
+// Owner 2026-12-28 (pillar 1): a trait instance is a process with its own queue, so a trait that waits on its store holds
+// back only its own next message, never another trait of the same viewer's page.
+#[test]
+fn a_trait_waiting_on_its_store_lets_the_same_viewers_other_trait_run() {
+    let (served, viewer, look) = a_look_waiting_on_its_store();
+    let touch = begin(&served.kernel, &viewer, "Outer", "TOUCH", serde_json::Value::Null);
+    let ran_meanwhile = touch.recv_timeout(Duration::from_secs(5)).is_ok();
+    assert!(look.try_recv().is_err(), "the look ended before its store answered");
+    answer_the_store(&served);
+    ended(&look, "the look");
+    assert!(ran_meanwhile, "the other trait waited behind the look's table read");
+}
+
+// Control: the waiting trait's own next message keeps its place behind it.
+#[test]
+fn control_a_trait_waiting_on_its_store_keeps_its_own_next_message_queued() {
+    let (served, viewer, look) = a_look_waiting_on_its_store();
+    let again = begin(&served.kernel, &viewer, "Desk", "LOOK", serde_json::Value::Null);
+    until("the trait's second message is queued", || table(&served.kernel, "viewerDispatchesQueued") == 1);
+    assert!(again.recv_timeout(Duration::from_millis(300)).is_err(), "the trait's second message ran inside its first");
+    answer_the_store(&served);
+    ended(&look, "the look");
+}
+
+/// What `Reader` saw of one row before and after `Writer`, its sibling on the page, heard it in the same dispatch.
+fn two_writers(writes: bool) -> Vec<String> {
+    let row = |title: &str| json!({ "id": "t1", "title": title });
+    let t = |event: &str, effects: serde_json::Value| json!({ "from": "idle", "to": "idle", "event": event, "effects": effects });
+    let fetch = |then: &str| json!(["fetch", "Ticket", { "id": "t1", "emit": { "success": then } }]);
+    let saw = json!([["emit", "SAW", { "title": "@payload.data.title" }]]);
+    let write = if writes { json!(["persist", "update", "Ticket", row("b")]) } else { json!(["emit", "NOOP", {}]) };
+    let from = |e: &str, to: &str, who: &str| json!([{ "event": e, "triggers": to, "source": { "kind": "trait", "trait": who } }]);
+    let program = from_json_value(&json!({ "name": "two-writers", "typeContractVersion": 1, "orbitals": [{ "name": "Work",
+        "entity": { "name": "Ticket", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
+            "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+        "traits": [
+            { "name": "Reader", "linkedEntity": "Ticket", "emits": [{ "event": "PING" }, { "event": "SAW" }], "listens": from("DONE", "DONE", "Writer"),
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  t("SEED", json!([["persist", "create", "Ticket", row("a")]])),
+                  t("LOOK", json!([fetch("FIRST"), ["emit", "PING", {}]])),
+                  t("FIRST", saw.clone()), t("DONE", json!([fetch("AGAIN")])), t("AGAIN", saw) ] } },
+            { "name": "Writer", "linkedEntity": "Ticket", "emits": [{ "event": "DONE" }, { "event": "NOOP" }], "listens": from("PING", "PING", "Reader"),
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [ t("PING", json!([write, ["emit", "DONE", {}]])) ] } }],
+        "pages": [] }] })).unwrap();
+    let served = served(program);
+    ended(&begin(&served.kernel, "v", "Reader", "SEED", serde_json::Value::Null), "seed");
+    ended(&begin(&served.kernel, "v", "Reader", "LOOK", serde_json::Value::Null), "look").iter()
+        .flat_map(|(_, r)| r.effect_results.iter())
+        .filter_map(|er| match &er.effect {
+            Effect::Emit { event, payload } if event == "SAW" => serde_json::to_value(payload).ok()?["title"].as_str().map(str::to_string),
+            _ => None,
+        }).collect()
+}
+
+// A row a sibling wrote is read anew by the trait whose dispatch called it.
+#[test]
+fn a_trait_reads_what_its_sibling_wrote_in_the_same_dispatch() { assert_eq!(two_writers(true), ["a", "b"]); }
+
+#[test]
+fn control_a_sibling_that_writes_nothing_leaves_the_read_as_it_was() { assert_eq!(two_writers(false), ["a", "a"]); }
 
 type Recorded = Vec<(String, RecordedMessage, Option<String>, Option<String>)>;
 
@@ -456,7 +533,8 @@ fn control_a_mount_with_no_route_records_none() {
     assert_eq!(keys, [Some("seeds".to_string())]);
 }
 
-// A dispatch delivered to each of several traits names no one of them: its entry records the event.
+// A dispatch delivered to each of several traits names no one of them: the session takes it, records its event and calls
+// each trait's process.
 #[test]
 fn a_dispatch_to_each_of_several_traits_records_its_event() {
     let (served, schedule) = free_followed();
@@ -469,8 +547,16 @@ fn a_dispatch_to_each_of_several_traits_records_its_event() {
     });
     assert_eq!(heard.recv_timeout(BOUND), Ok(Ok(())));
     until("the dispatch is recorded", || !schedule.recorded().is_empty());
-    let events: Vec<(RecordedMessage, Option<String>)> = schedule.recorded().into_iter().map(|entry| (entry.message(), entry.event().map(str::to_string))).collect();
-    assert_eq!(events, [(RecordedMessage::Dispatch, Some("SECOND".to_string()))]);
+    let events: Vec<(String, RecordedMessage, Option<String>)> = schedule.recorded().into_iter().map(|entry| { let (message, event) = (entry.message(), entry.event().map(str::to_string)); (entry.process, message, event) }).collect();
+    let second = Some("SECOND".to_string());
+    assert_eq!(
+        events,
+        [
+            ("session:a".to_string(), RecordedMessage::Dispatch, second.clone()),
+            ("session-trait:Chain@a".to_string(), RecordedMessage::Call, second),
+            ("session:a".to_string(), RecordedMessage::Continue, None),
+        ]
+    );
 }
 
 // G-CROSS-993 (Track D's ask): a route a trait listens on records its announce as `$MOUNT`, then its seeds.
@@ -481,6 +567,8 @@ fn a_route_with_a_mount_listener_records_its_announce_then_its_seeds() {
         recorded_mount(Some("/home"), true),
         [
             ("session:a".to_string(), RecordedMessage::Dispatch, Some("$MOUNT".to_string()), home.clone()),
+            ("session-trait:Arrive@a".to_string(), RecordedMessage::Call, Some("SEEN".to_string()), None),
+            ("session:a".to_string(), RecordedMessage::Continue, None, None),
             ("session:a".to_string(), RecordedMessage::Dispatch, None, home),
         ]
     );
@@ -517,7 +605,7 @@ fn an_answered_dispatch_records_only_its_input() {
     send().then_posted(Arc::clone(&served.kernel), Some("a".to_string()), Box::new(move |landed| told.send(landed.is_ok()).expect("the test listens")));
     assert_eq!(heard.recv_timeout(std::time::Duration::from_secs(30)), Ok(true));
     send().wait().expect("the second dispatch runs");
-    let dispatch = ("session:a".to_string(), RecordedMessage::Dispatch);
+    let dispatch = ("session-trait:Chain@a".to_string(), RecordedMessage::Dispatch);
     until("both dispatches are recorded", || recorded_of(&schedule).iter().filter(|entry| **entry == dispatch).count() == 2);
     assert_eq!(recorded_of(&schedule), [dispatch.clone(), dispatch]);
 }

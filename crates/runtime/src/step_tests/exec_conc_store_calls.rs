@@ -43,7 +43,8 @@ fn program() -> OrbitalSchema {
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "LOOK", "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
                   { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["emit", "LOOKED", { "outcome": "seen" }]] },
-                  { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["emit", "LOOKED", { "outcome": ["str/concat", "unseen: ", "@payload.error"] }]] }] } },
+                  { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["emit", "LOOKED", { "outcome": ["str/concat", "unseen: ", "@payload.error"] }]] },
+                  { "from": "idle", "to": "idle", "event": "TOUCH" }] } },
             { "name": "Outer", "linkedEntity": "Job",
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "ASK", "effects": [["call-service", "gate", "wait", {}]] },
@@ -544,13 +545,13 @@ fn table(served: &Served, name: &str) -> u64 {
         .unwrap() as u64
 }
 
-/// `Outer`'s `TOUCH` in `session` on a thread of its own: its end.
+/// `Desk`'s `TOUCH` in `session` on a thread of its own: its end.
 fn touch_on_a_thread(served: &Served, session: String) -> Receiver<Result<(), String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let kernel = Arc::clone(&served.kernel);
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some(&session));
-        let _ = tx.send(crate::support::door::run(&turn, "Outer", None, "TOUCH", Value::Null).map(|_| ()).map_err(|e| e.to_string()));
+        let _ = tx.send(crate::support::door::run(&turn, "Desk", None, "TOUCH", Value::Null).map(|_| ()).map_err(|e| e.to_string()));
     });
     rx
 }
@@ -563,7 +564,7 @@ fn neighbour_of_tab_a(served: &Served) -> String {
 }
 
 // EXEC-CONC-13 (owner 2026-11-30, Q1: a process in a call handles nothing else): while a session's dispatch waits on a
-// call to another owner, a second dispatch of the same session does not step until the first has ended.
+// call to another owner, a second dispatch of the same session's trait does not step until the first has ended.
 #[test]
 fn a_sessions_second_dispatch_waits_while_its_first_waits_on_a_call() {
     let served = served();

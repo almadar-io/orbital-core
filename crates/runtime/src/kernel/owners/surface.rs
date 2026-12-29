@@ -420,7 +420,7 @@ impl RuntimeKernel {
     /// The sessions waiting on a call, and the dispatches waiting for such a session's turn.
     pub(crate) fn session_call_counts(&self) -> (usize, usize) {
         let mut held = 0;
-        self.owners.procs.each(|id, proc| held += usize::from(id.is_session() && proc.held > 0));
+        self.owners.procs.each(|id, proc| held += usize::from(id.of_session().is_some() && proc.held > 0));
         (held, 0)
     }
 

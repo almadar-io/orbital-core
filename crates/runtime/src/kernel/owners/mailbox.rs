@@ -21,6 +21,8 @@ pub(crate) struct SentUnit {
     pub(in crate::kernel) context: Arc<super::viewer_dispatch::RunContext>,
     /// The sender's delivery chain, open from the send until the receiver's run ends (EXEC-INBOUND-1).
     pub(in crate::kernel) ticket: Option<super::mount_barrier::LineageTicket>,
+    /// A message of its own, no part of the dispatch that sent it: a `proc/submit` post or a notice of the kernel's.
+    pub(in crate::kernel) posted: bool,
 }
 
 impl SentUnit {
@@ -59,7 +61,7 @@ impl SentUnit {
             mapping_failed: None,
         };
         let at = row.map(|row| Box::new((trait_name.to_string(), row.to_string())));
-        SentUnit { item, at, steps: 0, memory: Default::default(), context, ticket: None }
+        SentUnit { item, at, steps: 0, memory: Default::default(), context, ticket: None, posted: true }
     }
 
     /// A delivery of `trait_name` held at `row`, sent by no run, for a test of what a mailbox lets run.
@@ -85,7 +87,7 @@ impl SentUnit {
             seeded: None,
             mapping_failed: None,
         };
-        SentUnit { item, at: Some(Box::new((trait_name.to_string(), row.to_string()))), steps: 0, memory: Default::default(), context: Arc::default(), ticket: None }
+        SentUnit { item, at: Some(Box::new((trait_name.to_string(), row.to_string()))), steps: 0, memory: Default::default(), context: Arc::default(), ticket: None, posted: true }
     }
 }
 
@@ -182,7 +184,7 @@ impl OwnerMessage {
         }
         let declared_class = matches!(
             (program.owner_classes.get(trait_name), to),
-            (Some(OwnerClass::Shared), ProcessId::Program) | (Some(OwnerClass::Session), ProcessId::Session(_)) | (Some(OwnerClass::Row), ProcessId::Row(..))
+            (Some(OwnerClass::Shared), ProcessId::Program) | (Some(OwnerClass::Session), ProcessId::Part(..)) | (Some(OwnerClass::Row), ProcessId::Row(..))
         );
         match program.owner_lines.get(trait_name).filter(|_| declared_class) {
             Some(line) => named(line.kind, line.page.as_deref()),
@@ -430,18 +432,57 @@ pub(super) const RANK_LAST: u8 = 1;
 /// mailbox owed work stays in the table, so a mount that revives the session finds it. A hold is let go by
 /// [`OwnerPool::let_go`], which looks whether the session is quiet; one dropped any other way (its kernel is gone) only
 /// lowers the count. Never dropped under its own session's mailbox lock.
-pub(in crate::kernel) struct Owed(Arc<Slot>);
+pub(in crate::kernel) struct Owed {
+    slot: Arc<Slot>,
+    /// Whether the work is one of the session's own traits' ([`ProcessId::Part`]): the session's end waits for it.
+    part: bool,
+}
 
 impl Owed {
     fn is_for(&self, session: &str) -> bool {
-        self.0.session.as_deref() == Some(session)
+        self.slot.session.as_deref() == Some(session)
+    }
+}
+
+impl OwnerPool {
+    /// `owed` is the hold of a turn parked on an ask that does not hold its process: the session's end abandons it, so
+    /// it does not wait for it. [`Self::owed_runs`] once its rest goes back to the mailbox.
+    pub(super) fn owed_parks(&self, owed: &mut Option<Owed>) {
+        let Some(owed) = owed.as_mut().filter(|owed| owed.part) else { return };
+        owed.part = false;
+        let ends = {
+            let mut proc = owed.slot.proc.lock();
+            proc.parts -= 1;
+            proc.parts == 0 && proc.end_waits().is_some()
+        };
+        if let Some(session) = owed.slot.session.as_deref().filter(|_| ends) {
+            if let Some(kernel) = self.kernel() {
+                kernel.owner_pool().wake_process(&ProcessId::viewer(session));
+            }
+        }
+    }
+
+    /// `owed` is work of `by` again: a session's end waits for that of its own traits.
+    pub(super) fn owed_runs(&self, owed: &mut Option<Owed>, by: &ProcessId) {
+        let ProcessId::Part(session, _) = by else { return };
+        if let Some(owed) = owed.as_mut().filter(|owed| !owed.part && owed.is_for(session)) {
+            owed.part = true;
+            owed.slot.proc.lock().parts += 1;
+        }
     }
 }
 
 impl Drop for Owed {
     fn drop(&mut self) {
-        self.0.proc.lock().owed -= 1;
+        let mut proc = self.slot.proc.lock();
+        proc.owed -= 1;
+        proc.parts -= usize::from(self.part);
     }
+}
+
+/// A page opening not yet over ([`Proc::open_page`]).
+pub(in crate::kernel) struct PageOpening {
+    _mark: Arc<()>,
 }
 
 /// One message in a mailbox, and the hold it keeps on the session it works for when the mailbox is another process's.
@@ -502,6 +543,10 @@ pub(super) struct Proc {
     pub(super) kept: bool,
     /// The [`Owed`] holds that live on it: work owed to a session outside this mailbox. It stays in the table while any does.
     owed: usize,
+    /// How many of `owed` are work of the session's own traits.
+    parts: usize,
+    /// Shared with every page opening of the session that is not over; made by the first.
+    opening: Option<Arc<()>>,
     /// Every stream of the session has dropped, so its end is wanted once it is owed nothing (EXEC-DIST-9). Set under the
     /// session-lives lock beside the fact it mirrors.
     end_wanted: bool,
@@ -536,13 +581,13 @@ pub(super) struct Slot {
 
 impl Proc {
     fn new() -> Self {
-        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), held: 0, hold_waiters: None, parked: Vec::new(), host_parks: Vec::new(), dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0, kept: false, owed: 0, end_wanted: false, quiet_asked: false, looked: false, frame: None, driver: None }
+        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), held: 0, hold_waiters: None, parked: Vec::new(), host_parks: Vec::new(), dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0, kept: false, owed: 0, parts: 0, opening: None, end_wanted: false, quiet_asked: false, looked: false, frame: None, driver: None }
     }
 
     /// Empty a kept mailbox that holds and runs nothing, to what a mailbox made anew holds. Its wake count moves on, so a
     /// reader that looked before sees its facts are stale; a runnable still holding its rank cell reads the last rank.
     fn empty(&mut self) {
-        let Proc { queue, ahead, opener_mail, queued, pass_sent_ns, rank, held, hold_waiters, parked, host_parks, dead: _, instances, waits, seq, answering, asking, starting, created, monitors, holds_made, wakes, kept: _, owed: _, end_wanted: _, quiet_asked, looked, frame, driver } = self;
+        let Proc { queue, ahead, opener_mail, queued, pass_sent_ns, rank, held, hold_waiters, parked, host_parks, dead: _, instances, waits, seq, answering, asking, starting, created, monitors, holds_made, wakes, kept: _, owed: _, parts: _, opening: _, end_wanted: _, quiet_asked, looked, frame, driver } = self;
         *frame = None;
         *driver = None;
         *quiet_asked = false;
@@ -618,6 +663,32 @@ impl Proc {
         self.held > 0 || self.asking > 0
     }
 
+    /// The mark a page opening of the session whose mailbox this is carries from its send until its run ends.
+    pub(super) fn open_page(&mut self) -> PageOpening {
+        PageOpening { _mark: Arc::clone(self.opening.get_or_insert_with(Default::default)) }
+    }
+
+    /// Whether a page opening of the session waits, runs or is parked.
+    pub(super) fn opens_a_page(&self) -> bool {
+        self.opening.as_ref().is_some_and(|mark| Arc::strong_count(mark) > 1)
+    }
+
+    /// Whether a trait of the session whose mailbox this is has work queued, running or parked.
+    pub(super) fn traits_at_work(&self) -> bool {
+        self.parts > 0
+    }
+
+    /// Where the session's asked end waits in this mailbox, if it does.
+    pub(super) fn end_waits(&self) -> Option<usize> {
+        self.messages().position(|message| matches!(message, OwnerMessage::EndSession { if_quiet: false, .. }))
+    }
+
+    /// Whether `at` stands at or behind the session's end while work of the session's own traits still runs: the end takes
+    /// its turn after them, and what came after it after it (EXEC-DIST-9).
+    pub(super) fn behind_open_end(&self, at: usize) -> bool {
+        self.parts > 0 && self.end_waits().is_some_and(|end| at >= end)
+    }
+
     /// Whether the end of a dropped dispatch waits here to run: until it has, the process still stands in that dispatch.
     pub(super) fn dropped_run_waits(&self) -> bool {
         self.messages().any(|message| matches!(message, OwnerMessage::HostRun { kind: MessageKind::Resume, .. }))
@@ -669,8 +740,13 @@ impl Slot {
 
     /// A kept mailbox, made before its process's first message: vacant until one arrives.
     fn kept(id: &ProcessId) -> Arc<Slot> {
+        Slot::resting(id, true)
+    }
+
+    /// A mailbox holding nothing yet, vacant until a message arrives.
+    fn resting(id: &ProcessId, kept: bool) -> Arc<Slot> {
         let mut proc = Proc::new();
-        proc.kept = true;
+        proc.kept = kept;
         Arc::new(Slot { proc: orbital_core_base::sync::Mutex::new(proc), vacant: std::sync::atomic::AtomicBool::new(true), session: id.viewer_id().map(Box::from) })
     }
 
@@ -752,6 +828,11 @@ impl Proc {
 impl Procs {
     pub(super) fn slot(&self, id: &ProcessId) -> Option<Arc<Slot>> {
         self.map.read().get(id).cloned()
+    }
+
+    /// Whether a trait of session `id` has work queued, running or parked, though the session's own mailbox is at rest.
+    pub(super) fn traits_at_work(&self, id: &ProcessId) -> bool {
+        self.slot(id).is_some_and(|slot| slot.proc.lock().traits_at_work())
     }
 
     /// Whether `id` has a mailbox that holds or runs something, or is not a kept one.
@@ -897,14 +978,31 @@ impl Procs {
 
     /// A hold on `session` for work owed to it outside its own mailbox. `None` for a session with no record in the table:
     /// no door made it, so nothing asks whether it is quiet.
+    #[cfg(test)]
     pub(in crate::kernel) fn owed(&self, session: &str) -> Option<Owed> {
+        self.owed_by(session, &ProcessId::Program)
+    }
+
+    /// [`Self::owes`]'s hold on `session` for work in the mailbox or a turn of `by`, another process.
+    pub(in crate::kernel) fn owed_by(&self, session: &str, by: &ProcessId) -> Option<Owed> {
+        let part = matches!(by, ProcessId::Part(own, _) if **own == *session);
         loop {
-            let slot = self.map.read().get(&super::process::ProcessRef::Session(session)).cloned()?;
+            let found = self.map.read().get(&super::process::ProcessRef::Session(session)).cloned();
+            // A session no door set up still ends after its own traits: their first work makes its mailbox.
+            let slot = match found {
+                Some(slot) => slot,
+                None if part => {
+                    let id = ProcessId::viewer(session);
+                    Arc::clone(self.map.write().entry(id.clone()).or_insert_with(|| Slot::resting(&id, false)))
+                }
+                None => return None,
+            };
             let mut proc = slot.proc.lock();
             if !proc.dead {
                 proc.owed += 1;
+                proc.parts += usize::from(part);
                 drop(proc);
-                return Some(Owed(slot));
+                return Some(Owed { slot, part });
             }
             drop(proc);
             self.forget(&ProcessId::viewer(session), &slot);
@@ -976,7 +1074,7 @@ impl OwnerPool {
         match process {
             ProcessId::Program => self.program_work.clone(),
             ProcessId::StoreCall(frame) => Origin::root().also(Work::Frame(Arc::clone(frame))),
-            ProcessId::Session(_) | ProcessId::Row(..) | ProcessId::Driver(_) => Origin::root(),
+            ProcessId::Session(_) | ProcessId::Part(..) | ProcessId::Row(..) | ProcessId::Driver(_) => Origin::root(),
         }
     }
 
@@ -992,6 +1090,12 @@ impl OwnerPool {
         match id {
             ProcessId::Program => None,
             ProcessId::Session(session) => Some(self.session_scheduler(session)),
+            ProcessId::Part(session, owner) => {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                session.hash(&mut hasher);
+                owner.hash(&mut hasher);
+                Some((hasher.finish() % self.sessions as u64) as usize)
+            }
             ProcessId::StoreCall(frame) => Some(self.store_call_scheduler(frame)),
             ProcessId::Driver(name) => Some(self.store_call_scheduler(name)),
             ProcessId::Row(owner, row) => {
@@ -1038,6 +1142,12 @@ impl OwnerPool {
         self.sessions + (hasher.finish() % (self.place_ids.len() - self.sessions) as u64) as usize
     }
 
+    /// The process of `session` that owns `trait_name`'s instance `row`: the trait's own, else the session's, which calls the
+    /// owner ([`RuntimeKernel::viewer_process`]).
+    pub(super) fn owner_in(&self, session: &str, trait_name: &str, row: &str) -> ProcessId {
+        self.kernel().map_or_else(|| ProcessId::viewer(session), |kernel| kernel.viewer_process(Some((trait_name, row)), session))
+    }
+
     /// The process `message`, sent to the kernel `to`, is mail for.
     pub(super) fn process_of(&self, to: Option<usize>, message: &OwnerMessage) -> ProcessId {
         let row = |trait_name: &str, row: &str| self.row_id(trait_name, row);
@@ -1053,11 +1163,11 @@ impl OwnerPool {
             OwnerMessage::Pass(_) | OwnerMessage::Driver(_) | OwnerMessage::CallEnded => ProcessId::Program,
             OwnerMessage::EndSession { session, .. } => ProcessId::viewer(session),
             OwnerMessage::Tick { trait_name, rows, context, .. } => match context.session() {
-                Some(session) => ProcessId::viewer(session),
+                Some(session) => self.owner_in(session, trait_name, rows.first().map_or(crate::process_result::RUNTIME_SINGLETON, |(_, row)| row.as_str())),
                 None => row(trait_name, rows.first().map_or("", |(_, row)| row.as_str())),
             },
             OwnerMessage::Deliver(sent) => match (sent.context.session_held(), on_session) {
-                (Some(session), true) => ProcessId::viewer(session),
+                (Some(session), true) => self.owner_in(session, sent.trait_name(), sent.row()),
                 _ => match &sent.at {
                     Some(at) => row(&at.0, &at.1),
                     None => row(sent.trait_name(), sent.row()),
@@ -1137,19 +1247,32 @@ impl OwnerPool {
     /// work leaves a dropped session waiting for an unrelated pass.
     pub(in crate::kernel) fn let_go(&self, owed: Option<Owed>) {
         let Some(owed) = owed else { return };
-        let slot = Arc::clone(&owed.0);
+        let slot = Arc::clone(&owed.slot);
+        let part = owed.part;
         drop(owed);
-        let (last, wanted, kept) = {
+        let (last, wanted, kept, ends) = {
             let proc = slot.proc.lock();
-            (proc.owed == 0, proc.end_wanted, proc.kept)
+            (proc.owed == 0, proc.end_wanted, proc.kept, part && proc.parts == 0 && proc.end_waits().is_some())
         };
-        let Some(session) = slot.session.as_deref().filter(|_| last) else { return };
+        let Some(session) = slot.session.as_deref() else { return };
+        if ends {
+            if let Some(kernel) = self.kernel() {
+                kernel.owner_pool().wake_process(&ProcessId::viewer(session));
+            }
+        }
+        if !last {
+            return;
+        }
         if wanted {
             if let Some(kernel) = self.kernel() {
                 kernel.session_lives.owed_work_ended(session);
             }
         }
         if !kept {
+            // Work of the session that began before its end and ran past it may have written its record anew.
+            if let (Some(kernel), Ok(key)) = (self.kernel().filter(|kernel| kernel.session_lives.end_is_over(session)), orbital_core_base::session_key::SessionKey::viewer(session)) {
+                kernel.records.drop_ended(&key, || kernel.sessions.ended_sessions.read().contains_key(session));
+            }
             // Its session ended while it was owed work: nothing else looks at it again.
             let _ = self.procs.retire(&ProcessId::viewer(session));
         }
@@ -1235,10 +1358,14 @@ impl OwnerPool {
     pub(super) fn deposit_owed(self: &Arc<Self>, id: &ProcessId, message: OwnerMessage, how: Deposit, held: Option<Owed>) -> Result<bool, Box<(OwnerMessage, Turned)>> {
         // What the message keeps in this mailbox: nothing in its session's own, whose mail is read off it
         // ([`Procs::owes`]); the hold handed on when that is for the same session; else one of its own.
-        let named = message.requesting_session().filter(|session| id.viewer_id() != Some(session.as_ref()));
+        let called = match (id, &message) {
+            (ProcessId::Part(session, _), OwnerMessage::Call(..)) => Some(session),
+            _ => None,
+        };
+        let named = message.requesting_session().or(called).filter(|session| id.viewer_id() != Some(session.as_ref()));
         let (owed, spare) = match (held, named) {
             (Some(held), Some(session)) if held.is_for(session) => (Some(held), None),
-            (held, Some(session)) => (self.procs.owed(session), held),
+            (held, Some(session)) => (self.procs.owed_by(session, id), held),
             (held, None) => (None, held),
         };
         let mut owed = owed;

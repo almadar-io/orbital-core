@@ -348,7 +348,7 @@ impl OwnerPool {
 
     /// Whether `session`'s own process still has work of `tick` queued or parked.
     fn session_tick_open(&self, session: &str, tick: &(String, String)) -> bool {
-        let process = ProcessId::viewer(session);
+        let process = self.owner_in(session, &tick.0, crate::process_result::RUNTIME_SINGLETON);
         let work = Work::Tick(tick.0.clone(), tick.1.clone());
         self.procs.with(&process, |proc| proc.messages().any(|message| message.origin().part_of(&work)) || proc.parked.iter().any(|parked| !parked.turn.abandoned && parked.turn.origin.part_of(&work))).unwrap_or(false)
     }
@@ -601,7 +601,7 @@ impl RuntimeKernel {
             pool.firing_moved(step);
             // The firing may already be closed: the runnable beats themselves are what this drain owes.
             let work = Work::Tick(key.0.clone(), key.1.clone());
-            let runnable = |session: &str| pool.procs.with(&ProcessId::viewer(session), |proc| proc.parked.is_empty() && proc.messages().any(|message| message.origin().part_of(&work))).unwrap_or(false);
+            let runnable = |session: &str| pool.procs.with(&pool.owner_in(session, trait_name, crate::process_result::RUNTIME_SINGLETON), |proc| proc.parked.is_empty() && proc.messages().any(|message| message.origin().part_of(&work))).unwrap_or(false);
             super::scheduler::drain_if_outside_turn(pool, || {
                 !sessions.iter().filter_map(|session| session.viewer_id()).any(runnable) && {
                     let book = pool.due_ticks.book.lock();
@@ -726,7 +726,7 @@ impl crate::kernel::Turn<'_> {
                 Some(_) => self.envelope_in(Some(Arc::clone(&session))),
                 None => self.root_envelope_in(Some(Arc::clone(&session))),
             };
-            pool.mail_tick(ProcessId::viewer(&session), OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: tick.to_string(), rows, due: join.is_some(), mail, join, context });
+            pool.mail_tick(pool.owner_in(&session, trait_name, rows.first().map_or(crate::process_result::RUNTIME_SINGLETON, |(_, row)| row.as_str())), OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: tick.to_string(), rows, due: join.is_some(), mail, join, context });
             return Vec::new();
         }
         if !self.kernel().scheduled_rows(trait_name) {

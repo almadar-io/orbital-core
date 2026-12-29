@@ -2096,8 +2096,8 @@ mod tests {
 
     #[test]
     fn control_a_viewers_session_trait_completion_goes_to_that_viewer() {
-        let (sink, kernel) = served_sink();
-        assert_eq!(receiver_booked_for(&sink, requester(Some("tab-a"), None), page_site()), kernel.viewer_owner("tab-a"));
+        let (sink, _kernel) = served_sink();
+        assert_eq!(receiver_booked_for(&sink, requester(Some("tab-a"), None), page_site()), Some(crate::kernel::process::ProcessId::part("tab-a", "RowsPage")));
     }
 
     fn recv_ask(key: &str) -> IoRequest {
@@ -2228,7 +2228,7 @@ mod tests {
     // program-wide instance, so its completion is the program's whoever asked.
     #[test]
     fn a_completion_mailed_while_its_ask_is_being_answered_resolves_to_the_instances_owner() {
-        let (sink, kernel) = served_sink();
+        let (sink, _kernel) = served_sink();
         let viewer = Requester { client_id: Some("tab".to_string()), ..requester(Some("tab-a"), None) };
         let scope = sink.scope(Arc::new(viewer));
         let seen = std::cell::RefCell::new(None);
@@ -2240,7 +2240,7 @@ mod tests {
             &recv_ask_at("k", Some(page_site())),
         );
         let during = seen.into_inner().expect("the host answered").expect("an owner resolved");
-        assert_eq!(Some(during), kernel.viewer_owner("tab-a"));
+        assert_eq!(Some(during), Some(crate::kernel::process::ProcessId::part("tab-a", "RowsPage")));
         assert_eq!(receiver_booked_for(&sink, requester(Some("tab-a"), None), rows_site()), Some(crate::kernel::process::ProcessId::Program));
     }
 
@@ -2277,12 +2277,12 @@ mod tests {
 
     #[test]
     fn a_booking_stores_the_receiver_its_site_and_viewer_name_and_a_rebooking_replaces_it() {
-        let (sink, kernel) = served_sink();
+        let (sink, _kernel) = served_sink();
         let viewer = Requester { client_id: Some("tab".to_string()), ..requester(Some("tab-a"), None) };
         let scope = sink.scope(Arc::new(viewer));
         let _ = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(page_site())));
         let first = sink.requesters.lock().get("k").map(|(requester, _, _)| requester.receiver.clone()).expect("the ask is booked");
-        assert_eq!(first, kernel.viewer_owner("tab-a"));
+        assert_eq!(first, Some(crate::kernel::process::ProcessId::part("tab-a", "RowsPage")));
         let program = sink.scope(Arc::new(Requester::default()));
         let _ = program.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(page_site())));
         let second = sink.requesters.lock().get("k").map(|(requester, _, _)| requester.receiver.clone()).expect("the ask is booked");
@@ -3869,12 +3869,12 @@ mod tests {
         use crate::kernel::process::ProcessId;
         let (sink, kernel, ran) = lone_sink();
         book(&sink, "k1", &site(None, None), Some("ana"));
-        let hold = kernel.hold_keys(vec![(ProcessId::viewer("ana"), "k1".to_string())]);
+        let hold = kernel.hold_keys(vec![(ProcessId::part("ana", "Sup"), "k1".to_string())]);
         complete_on_a_thread(&sink, "k1", "DONE").join().expect("k1");
         assert!(ran.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "the completion waits while any record holds its key");
         drop(hold);
         assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("DONE"));
-        assert!(!kernel.keyed_open(&ProcessId::viewer("ana"), "k1"));
+        assert!(!kernel.keyed_open(&ProcessId::part("ana", "Sup"), "k1"));
     }
 
     #[test]
@@ -3897,7 +3897,7 @@ mod tests {
         use crate::kernel::process::ProcessId;
         let (_sink, kernel, _ran) = lone_sink();
         let site = site(None, None);
-        assert_eq!(kernel.completion_receiver_for(Some(&site), None, &crate::kernel::viewer_dispatch::RunContext::at_boundary(Some(Arc::from("ana")))), ProcessId::viewer("ana"));
+        assert_eq!(kernel.completion_receiver_for(Some(&site), None, &crate::kernel::viewer_dispatch::RunContext::at_boundary(Some(Arc::from("ana")))), ProcessId::part("ana", "Sup"));
         assert_eq!(kernel.completion_receiver_for(Some(&site), None, &crate::kernel::viewer_dispatch::RunContext::at_boundary(None)), ProcessId::Program);
     }
 

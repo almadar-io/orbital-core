@@ -121,7 +121,7 @@ impl RuntimeKernel {
         self.records.each(|process, record| {
             let kind = match process {
                 super::process::ProcessId::Program => "program",
-                super::process::ProcessId::Session(_) => "session",
+                super::process::ProcessId::Session(_) | super::process::ProcessId::Part(..) => "session",
                 super::process::ProcessId::Row(..) => "row",
                 super::process::ProcessId::StoreCall(_) if record.frame.open => "frame",
                 super::process::ProcessId::StoreCall(_) => "retiredFrame",

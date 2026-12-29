@@ -65,6 +65,13 @@ pub enum DispatchNameRef<'a> {
     Kernel(KernelEntry),
 }
 
+impl DispatchNameRef<'_> {
+    /// Whether the dispatch opens a page: its announcement, its route's mount or its seeds.
+    pub(super) fn opens_a_page(self) -> bool {
+        matches!(self, DispatchNameRef::Announce { .. } | DispatchNameRef::Mount { .. } | DispatchNameRef::Seeds)
+    }
+}
+
 impl DispatchName {
     fn borrowed(&self) -> DispatchNameRef<'_> {
         match self {
@@ -244,13 +251,15 @@ pub struct ViewerDispatch {
     pub(crate) held_back: Option<super::mount_barrier::HeldBack>,
     /// Held from the send until the run ends, so the lineage counts a queued dispatch as work still to come.
     pub(crate) _ticket: Option<super::mount_barrier::LineageTicket>,
+    /// A page opening's mark on its session's process, held as the ticket is.
+    pub(super) _opening: Option<super::owners::PageOpening>,
 }
 
 impl ViewerDispatch {
     /// `start`, for the tab `client_id` in the route mount `lineage` (EXEC-SEED-7).
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, start: DispatchStart) -> Self {
         let _ticket = lineage.as_ref().map(|l| l.ticket());
-        ViewerDispatch { client_id, lineage, start, target: None, for_ask: None, origin: super::process::Origin::root(), sender: super::process::Sender::Waits, asked_by_host: None, scope: None, locale: None, completes_ask: false, held_back: None, _ticket }
+        ViewerDispatch { client_id, lineage, start, target: None, for_ask: None, origin: super::process::Origin::root(), sender: super::process::Sender::Waits, asked_by_host: None, scope: None, locale: None, completes_ask: false, held_back: None, _ticket, _opening: None }
     }
 
     /// This dispatch sent by `sender`, a step that is part of `works`.

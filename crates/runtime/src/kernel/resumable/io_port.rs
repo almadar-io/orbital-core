@@ -261,6 +261,14 @@ impl IoPort {
         self.step.as_ref()
     }
 
+    /// The session the step this view asks for works for, and the row of the instance it steps.
+    pub(crate) fn works_for(&self) -> Option<(Arc<str>, String)> {
+        let step = self.step.as_ref()?;
+        let session = step.asker().session().map(Arc::from)?;
+        let (_, row) = step.0.scratch.owner.lock().clone()?;
+        Some((session, row))
+    }
+
     /// The call facts of the step this view asks for, or of an ask outside any step.
     pub(super) fn scratch(&self) -> ScratchRef<'_> {
         match (&self.step, &self.run) {
@@ -1067,6 +1075,20 @@ impl IoPort {
     /// Whether the step's latest ask was answered to an earlier run of this step too.
     pub(crate) fn answered_again(&self) -> bool {
         self.ledger().is_some_and(|ledger| ledger.last_ask == LastAsk::Again)
+    }
+
+    /// The rows the dispatch has read so far, for a unit of it that another process steps.
+    pub(crate) fn lent_reads(&self) -> Reads {
+        self.ledger().map(|ledger| ledger.reads.clone()).unwrap_or_default()
+    }
+
+    /// The rows the dispatch has read, as the unit they were lent to left them: what it wrote is forgotten here too, and a
+    /// replay of this step starts from them.
+    pub(crate) fn take_back_reads(&self, reads: Reads) {
+        if let Some(mut ledger) = self.ledger() {
+            ledger.reads_at_start = reads.clone();
+            ledger.reads = reads;
+        }
     }
 
     /// The kernel wrote `entity_type`: what the dispatch read of it is no longer what the host holds.

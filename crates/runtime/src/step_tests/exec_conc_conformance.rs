@@ -139,7 +139,7 @@ fn exec_conc_2_each_answer_that_waited_for_its_process_reads_its_own_dispatch_st
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
     let mut program = serde_json::to_value(held_schema()).unwrap();
     let traits = &mut program["orbitals"][0]["traits"];
-    traits[0]["stateMachine"]["transitions"][0]["effects"] = serde_json::json!([["call-service", "svc", "work", {}], ["emit", "ASKED", {}]]);
+    traits[1]["stateMachine"]["transitions"][2]["effects"] = serde_json::json!([["call-service", "svc", "work", {}], ["emit", "ASKED", {}]]);
     traits[1]["stateMachine"]["transitions"][0]["effects"] = serde_json::json!([["emit", "ONE", {}]]);
     traits[1]["stateMachine"]["transitions"][1]["effects"] = serde_json::json!([["emit", "TWO", {}]]);
     let server = EmbeddedServer::new(from_json_value(&program).unwrap(), crate::support::SCHEDULER).unwrap();
@@ -148,7 +148,7 @@ fn exec_conc_2_each_answer_that_waited_for_its_process_reads_its_own_dispatch_st
         let items: serde_json::Value = from_json_str(&server.dispatch_stream_json().unwrap()).unwrap();
         items.as_array().unwrap().iter().filter_map(|item| item["data"]["event"].as_str().map(str::to_string)).collect()
     };
-    let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
+    let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Counter")).unwrap() else {
         panic!("the unkeyed call parks its dispatch");
     };
     let ServerProgress::Queued { ticket: first } = server.start("Main", targeted("TOUCH", "Counter")).unwrap() else {
@@ -184,7 +184,8 @@ fn held_schema() -> orbital_core_base::schema::types::OrbitalSchema {
                       "states": [{ "name": "zero", "isInitial": true }, { "name": "one" }, { "name": "two" }],
                       "transitions": [
                           { "from": "zero", "to": "one", "event": "TOUCH" },
-                          { "from": "one", "to": "two", "event": "TOUCH" }
+                          { "from": "one", "to": "two", "event": "TOUCH" },
+                          { "from": "zero", "to": "zero", "event": "ASK", "effects": [["call-service", "svc", "work", {}]] }
                       ]
                   } }
             ]
@@ -224,7 +225,7 @@ fn exec_conc_2_the_kernel_queues_a_request_behind_a_dispatch_parked_on_an_unkeye
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
     let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", SESSION);
-    let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
+    let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Counter")).unwrap() else {
         panic!("the unkeyed call parks its dispatch");
     };
     assert!(server.holds_process(flight), "an unkeyed ask holds its process");
@@ -262,7 +263,7 @@ fn exec_conc_2_control_an_abandoned_dispatch_frees_its_process_for_the_queue() {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
     let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", SESSION);
-    let ServerProgress::Await { flight, .. } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
+    let ServerProgress::Await { flight, .. } = server.start("Main", targeted("ASK", "Counter")).unwrap() else {
         panic!("the unkeyed call parks its dispatch");
     };
     let ServerProgress::Queued { ticket } = server.start("Main", targeted("TOUCH", "Counter")).unwrap() else {
@@ -279,7 +280,7 @@ fn exec_conc_2_a_request_made_under_the_dispatch_that_holds_its_process_is_refus
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
     let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", SESSION);
-    let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
+    let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Counter")).unwrap() else {
         panic!("the unkeyed call parks its dispatch");
     };
     let reentry = orbital_core_runtime::effects::response::EventRequest { asked_under: Some(flight), ..targeted("TOUCH", "Counter") };
@@ -296,7 +297,7 @@ fn exec_conc_2_control_the_same_request_with_no_asking_dispatch_queues_and_once_
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
     let server = EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap();
     crate::support::mount_session(&server, "Main", SESSION);
-    let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
+    let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Counter")).unwrap() else {
         panic!("the unkeyed call parks its dispatch");
     };
     assert!(matches!(server.start("Main", targeted("TOUCH", "Counter")).unwrap(), ServerProgress::Queued { .. }), "an outside request waits");
@@ -327,7 +328,7 @@ mod host_port {
     fn a_host_on_the_port_answers_asks_and_takes_queued_replies_without_sequencing_anything() {
         let mut port = HostPort::new(EmbeddedServer::new(held_schema(), crate::support::SCHEDULER).unwrap());
         crate::support::mount_session(port.server(), "Main", SESSION);
-        let asker = port.post(request("ASK", "Asker"), 0);
+        let asker = port.post(request("ASK", "Counter"), 0);
         let touch = port.post(request("TOUCH", "Counter"), 0);
         let out = drain(&mut port);
         let [PortOut::Asks { ticket, flight, .. }, PortOut::NextWake { .. }, PortOut::NextWake { .. }] = out.as_slice() else {

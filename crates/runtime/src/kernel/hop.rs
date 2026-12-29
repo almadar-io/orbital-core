@@ -199,7 +199,7 @@ impl HopProcess {
     pub(crate) fn of(process: &ProcessId) -> Self {
         match process {
             ProcessId::Program => HopProcess { kind: HopProcessKind::Program, ordinal: 0 },
-            ProcessId::Session(session) => Self::session(session),
+            ProcessId::Session(session) | ProcessId::Part(session, _) => Self::session(session),
             ProcessId::Row(..) => HopProcess { kind: HopProcessKind::Row, ordinal: mark(&process.spelled()) },
             ProcessId::StoreCall(_) => HopProcess { kind: HopProcessKind::StoreCall, ordinal: mark(&process.spelled()) },
             ProcessId::Driver(_) => HopProcess { kind: HopProcessKind::StoreDriver, ordinal: mark(&process.spelled()) },

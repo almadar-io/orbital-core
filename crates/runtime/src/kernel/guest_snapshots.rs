@@ -120,7 +120,7 @@ impl RuntimeKernel {
     fn ended_before_restore(&self, key: &ProcessId, was_live: bool) -> bool {
         match key {
             ProcessId::Program => false,
-            ProcessId::Session(id) => self.session_ended(id) || !self.records.holds(key.borrowed()),
+            ProcessId::Session(id) | ProcessId::Part(id, _) => self.session_ended(id) || !self.records.holds(key.borrowed()),
             // A store driver holds no record.
             ProcessId::Driver(_) => false,
             ProcessId::StoreCall(..) => !self.records.holds(key.borrowed()),

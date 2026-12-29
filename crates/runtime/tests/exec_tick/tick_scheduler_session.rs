@@ -207,9 +207,18 @@ fn an_asked_firing_answers_after_every_sessions_beat_ran() {
     let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
     server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
+    let schedule = Schedule::new();
+    server.kernel().follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
     let (sent, result) = server.kernel().fire_due_tick("Ticker", "beat", None);
     assert_eq!(sent, DueTickSent::Sent);
     result.expect("a sent tick is answered").expect("the tick ran");
+    let recorded = server.kernel().recorded_schedule();
+    let mut beaten: Vec<&str> = recorded.iter().filter(|entry| entry.message() == RecordedMessage::Tick).map(|entry| entry.process.as_str()).collect();
+    beaten.sort_unstable();
+    assert_eq!(beaten, ["session-trait:Ticker@tab-1", "session-trait:Ticker@tab-2"], "every session's beat ran before the answer");
+    // The beat's emit to `Stage`, another process, is a send: it runs after.
+    server.kernel().settle_host_work();
     assert_eq!(stage_in(&server, Some("tab-1")), "seen");
     assert_eq!(stage_in(&server, Some("tab-2")), "seen");
 }
@@ -517,6 +526,7 @@ fn beat_went_through_the_program(server: &EmbeddedServer) -> bool {
 fn a_session_traits_beat_is_no_message_of_the_program() {
     let server = EmbeddedServer::new(schema(), crate::support::SCHEDULER).unwrap();
     assert!(!beat_went_through_the_program(&server));
+    server.kernel().settle_host_work();
     assert_eq!(stage_in(&server, Some("tab-1")), "seen");
 }
 

@@ -130,6 +130,14 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
+    /// [`Self::with_frames_mut`], or `None` with nothing written when the record holding them says `stale`.
+    pub(super) fn with_frames_unless<R>(&self, trait_name: &str, row: &str, stale: impl FnOnce(&super::dispatch_scope::ProcessState) -> bool, f: impl FnOnce(&mut frame_table::FrameTable) -> R) -> Option<R> {
+        match self.instance_holder(trait_name, row) {
+            Some(holder) => self.kernel().records.write_frames_unless(holder.at(row), stale, f),
+            None => Some(f(&mut frame_table::FrameTable::default())),
+        }
+    }
+
     /// `f` over this thread's session's frame table, for a read that names no one instance.
     pub(super) fn with_session_frames<R>(&self, f: impl FnOnce(&frame_table::FrameTable) -> R) -> R {
         self.read_frames_at(self.session_key(), f)
@@ -634,7 +642,7 @@ mod tests {
         let kernel = kernel();
         kernel.serve_here();
         anas_row_is_gone(&kernel);
-        let ana = ProcessId::viewer("ana");
+        let ana = ProcessId::part("ana", "Holder");
         kernel.proc_command(&ProcCommand::Hold { id: ana.clone() }, &ProcessId::Program).expect("held");
         let (reset, was_reset) = std::sync::mpsc::channel();
         let host = {
@@ -661,7 +669,7 @@ mod tests {
         let kernel = kernel();
         kernel.serve_here();
         anas_row_is_gone(&kernel);
-        let ana = ProcessId::viewer("ana");
+        let ana = ProcessId::part("ana", "Holder");
         kernel.proc_command(&ProcCommand::Hold { id: ana.clone() }, &ProcessId::Program).expect("held");
         for row in ["r2", "r3"] {
             let trait_def = kernel.program().trait_definitions["Holder"].clone();

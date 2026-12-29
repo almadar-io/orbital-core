@@ -4,6 +4,7 @@ use super::*;
 use crate::kernel::cascade::SteppedEvent;
 use crate::kernel::dispatch_scope::Holder;
 use crate::kernel::keyed_rows::RowDrop;
+use crate::kernel::resumable::Reads;
 use crate::kernel::PostedSeed;
 use crate::kernel::hop::{DeclaredByRef, DeclaredKind, HopFacts, HopKind, HopOutcome, HopProcess, HopReason};
 
@@ -160,10 +161,13 @@ impl RuntimeKernel {
     }
 
     /// What a call's reply gives the unit that popped the delivery: the sender's memory comes back with it.
-    fn called_reply(replied: Result<CalledReply, Fault>, memory: &mut DispatchMemory) -> (Result<UnitReply, UnitFailed>, Vec<String>) {
+    fn called_reply(replied: Result<CalledReply, Fault>, memory: &mut DispatchMemory, io: &IoPort) -> (Result<UnitReply, UnitFailed>, Vec<String>) {
         match replied {
-            Ok(CalledReply { reply, memory: lent, removed }) => {
+            Ok(CalledReply { reply, memory: lent, removed, reads }) => {
                 *memory = lent;
+                if let Some(reads) = reads {
+                    io.take_back_reads(reads);
+                }
                 (reply, removed)
             }
             Err(fault) => (Err(UnitFailed { fault, requeue: None }), Vec::new()),
@@ -174,7 +178,8 @@ impl RuntimeKernel {
     /// on this kernel, its asks answered by `runner` in the caller's host scope, and answer `call` with what
     /// it did.
     pub(crate) fn run_called_unit(self: &Arc<Self>, message: &crate::kernel::Turn<'_>, turn: &crate::kernel::Turn<'_>, unit: CalledUnit, call: super::owners::OwnerCall, runner: &Arc<dyn super::owners::OwnerRunner>) {
-        let CalledUnit { unit, creates, chain_steps, chain_memory, queued, sender_row, context, token } = unit;
+        let CalledUnit { unit, creates, chain_steps, chain_memory, queued, sender_row, context, token, reads } = unit;
+        let lent = reads.is_some();
         let identity = context.identity().cloned().unwrap_or_else(|| turn.starting_identity(context.asker().or(context.session_held())));
         let (now, program, seam, host) = (context.now().unwrap_or_else(|| turn.stamp_now()), context.program_step(), context.seam(), context.host().cloned());
         let replied: Arc<orbital_core_base::sync::Mutex<CalledOut>> = Arc::default();
@@ -215,6 +220,7 @@ impl RuntimeKernel {
                 drops: VecDeque::new(),
                 replied: Arc::clone(&replied),
                 seam,
+                lent,
             })),
             tick: None,
             program,
@@ -226,7 +232,7 @@ impl RuntimeKernel {
         let called = super::owners::CalledAnswer { call, replied };
         // The unit is driven on this kernel's turns and its caller answered when its run ends: one that waits on a store
         // call parks there, holding its instance (P-058 L2).
-        match turn.admit_entry().map_err(DispatchError::from).and_then(|()| turn.drive_entry(Self::continuation_of(run))) {
+        match turn.admit_entry().map_err(DispatchError::from).and_then(|()| turn.drive_entry(DispatchContinuation { reads: reads.unwrap_or_default(), ..Self::continuation_of(run) })) {
             Err(error) => called.finish(Err(error)),
             Ok(progress) => {
                 self.drive_called(message, runner, progress, host.as_ref(), called, token)
@@ -1075,7 +1081,7 @@ impl crate::kernel::Turn<'_> {
                         calling.call = Some(pending);
                         return Err(Fault::Suspended);
                     }
-                    let (mut reply, removed) = RuntimeKernel::called_reply(pending.landed(), memory);
+                    let (mut reply, removed) = RuntimeKernel::called_reply(pending.landed(), memory, &self.step_io());
                     self.tell_removed_rows(removed);
                     self.take_in_render_mail();
                     let mut rest = std::mem::replace(&mut calling.rest, Stage::MakeRows);
@@ -1235,7 +1241,7 @@ impl crate::kernel::Turn<'_> {
                 cascade.called = Some(pending);
                 return Err(Fault::Suspended);
             }
-            let (reply, removed) = RuntimeKernel::called_reply((*pending).landed(), memory);
+            let (reply, removed) = RuntimeKernel::called_reply((*pending).landed(), memory, &self.step_io());
             self.tell_removed_rows(removed);
             self.take_in_render_mail();
             return self.apply_unit(eid, cascade, memory, outcomes, reply);
@@ -1487,7 +1493,10 @@ impl crate::kernel::Turn<'_> {
         let runner = self.kernel().host_runner();
         let token = runner.as_ref().map(|runner| runner.new_token());
         let context = self.carrier_for_item(&scope.context, unit.item.asker.as_ref(), unit.item.asker_row.as_ref());
-        let called = CalledUnit { unit, creates, chain_steps: chain.steps, chain_memory: chain.memory.lend(), queued: chain.queued, sender_row: chain.sender_row.to_string(), context, token };
+        // Two traits of one session share what their dispatch has read; any other process reads for itself.
+        let own_session = to.of_session().is_some_and(|session| self.running_in_pool().is_some_and(|running| running.of_session() == Some(session)));
+        let reads = own_session.then(|| self.step_io().lent_reads());
+        let called = CalledUnit { unit, creates, chain_steps: chain.steps, chain_memory: chain.memory.lend(), queued: chain.queued, sender_row: chain.sender_row.to_string(), context, token, reads };
         let item = &called.unit.item;
         if self.hop_clock().is_some() {
             self.hop(HopKind::Called, HopFacts {
@@ -1529,6 +1538,7 @@ impl crate::kernel::Turn<'_> {
             memory: run.memory.clone(),
             context,
             ticket,
+            posted: false,
         };
         let refused = pool.mail_or_reason(to, super::owners::OwnerMessage::Deliver(Box::new(sent))).err();
         let mailed = refused.is_none();
@@ -1594,7 +1604,7 @@ impl crate::kernel::Turn<'_> {
     /// host, step and seam, its path memory and loop counters, so the sent chain is the sender's dispatch (EXEC-SEED-1,
     /// EXEC-FIELD-3, EXEC-QUEUE-4). `run` takes the sender's context and locale.
     pub(super) fn begin_sent(&self, sent: super::owners::SentUnit, run: &mut DispatchRun) -> SeedRun {
-        let super::owners::SentUnit { item, at: _, steps, memory, context, ticket: _ } = sent;
+        let super::owners::SentUnit { item, at: _, steps, memory, context, ticket: _, posted: _ } = sent;
         let identity = context.identity().cloned().unwrap_or_else(|| self.starting_identity(context.asker().or(context.session_held())));
         run.root_in(context.as_run(false, identity));
         run.locale = context.locale().cloned();
@@ -1628,7 +1638,7 @@ impl crate::kernel::Turn<'_> {
                     makes
                 }
                 Ok(None) => {
-                    called.reply(Ok(UnitReply::Refused(Vec::new())), Vec::new());
+                    called.reply(self, Ok(UnitReply::Refused(Vec::new())), Vec::new());
                     return Ok(Flow::Done);
                 }
                 Err(Fault::Suspended) => {
@@ -1636,7 +1646,7 @@ impl crate::kernel::Turn<'_> {
                     return Err(Fault::Suspended);
                 }
                 Err(fault) => {
-                    called.reply(Err(UnitFailed { fault, requeue: None }), Vec::new());
+                    called.reply(self, Err(UnitFailed { fault, requeue: None }), Vec::new());
                     return Ok(Flow::Done);
                 }
             },
@@ -1659,11 +1669,11 @@ impl crate::kernel::Turn<'_> {
                     Err(Fault::Suspended)
                 }
                 Err(fault) => {
-                    called.reply(Err(UnitFailed { fault, requeue: Some(Box::new(item)) }), Vec::new());
+                    called.reply(self, Err(UnitFailed { fault, requeue: Some(Box::new(item)) }), Vec::new());
                     Ok(Flow::Done)
                 }
                 Ok(false) => {
-                    called.reply(Ok(UnitReply::Refused(refused)), Vec::new());
+                    called.reply(self, Ok(UnitReply::Refused(refused)), Vec::new());
                     Ok(Flow::Done)
                 }
                 Ok(true) => {
@@ -1741,7 +1751,7 @@ impl crate::kernel::Turn<'_> {
             called.drops = RuntimeKernel::drops_of_called(called, stepped, None);
         }
         if called.drops.is_empty() {
-            called.reply(reply, Vec::new());
+            called.reply(self, reply, Vec::new());
             return Ok(Flow::Done);
         }
         called.kept = Some(reply);
@@ -1757,7 +1767,7 @@ impl crate::kernel::Turn<'_> {
                     called.drops.clear();
                     called.kept = None;
                     let removed = self.take_dropped_frames();
-                    called.reply(Err(UnitFailed { fault, requeue: None }), removed);
+                    called.reply(self, Err(UnitFailed { fault, requeue: None }), removed);
                     return Ok(Flow::Done);
                 }
                 Ok(()) => {
@@ -1768,7 +1778,7 @@ impl crate::kernel::Turn<'_> {
         }
         if let Some(reply) = called.kept.take() {
             let removed = self.take_dropped_frames();
-            called.reply(reply, removed);
+            called.reply(self, reply, removed);
         }
         Ok(Flow::Done)
     }
@@ -2007,6 +2017,7 @@ impl crate::kernel::Turn<'_> {
             memory,
             context,
             ticket,
+            posted: false,
         };
         let dropped = self.kernel().records.postpone(holder.at(&row), instance, Box::new(sent));
         let mail = &self.kernel().postponed;
@@ -2041,7 +2052,7 @@ impl crate::kernel::Turn<'_> {
         for item in heard {
             let context = Arc::new(context.released_at(now));
             let ticket = context.lineage().map(|lineage| lineage.ticket());
-            let sent = super::owners::SentUnit { item, at: None, steps, memory: memory.clone(), context, ticket };
+            let sent = super::owners::SentUnit { item, at: None, steps, memory: memory.clone(), context, ticket, posted: false };
             pool.mail(super::process::ProcessId::from(&sender), super::owners::OwnerMessage::Deliver(Box::new(sent)));
         }
     }
@@ -2307,6 +2318,8 @@ pub(crate) struct CalledUnit {
     context: Arc<viewer_scope::RunContext>,
     /// The call, when the host answers the callee's asks through the caller's flight.
     token: Option<u64>,
+    /// What the dispatch has read so far, when the callee is a trait of the sender's own session.
+    reads: Option<Reads>,
 }
 
 impl CalledUnit {
@@ -2348,6 +2361,8 @@ pub(crate) struct CalledReply {
     memory: DispatchMemory,
     /// The frames of the rows the callee dropped, for the caller's session to tell its client (EXEC-DIST-7).
     removed: Vec<String>,
+    /// The lent reads, as the callee left them.
+    reads: Option<Reads>,
 }
 
 impl CalledOut {
@@ -2386,11 +2401,14 @@ pub(super) struct CalledStage {
     init: Option<Box<Result<UnitReply, UnitFailed>>>,
     replied: Arc<orbital_core_base::sync::Mutex<CalledOut>>,
     seam: bool,
+    /// Whether the caller lent its reads, which the reply gives back.
+    lent: bool,
 }
 
 impl CalledStage {
-    fn reply(&mut self, reply: Result<UnitReply, UnitFailed>, removed: Vec<String>) {
-        self.replied.lock().reply = Some(CalledReply { reply, memory: self.chain_memory.lend(), removed });
+    fn reply(&mut self, turn: &crate::kernel::Turn<'_>, reply: Result<UnitReply, UnitFailed>, removed: Vec<String>) {
+        let reads = self.lent.then(|| turn.step_io().lent_reads());
+        self.replied.lock().reply = Some(CalledReply { reply, memory: self.chain_memory.lend(), removed, reads });
     }
 }
 

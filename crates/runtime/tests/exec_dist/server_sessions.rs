@@ -986,11 +986,19 @@ fn g_cross_686_a_mount_queued_before_its_session_ended_revives_it_when_it_starts
     let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-a", None)).unwrap() else {
         panic!("tab-a's unkeyed call parks holding its process");
     };
+    // The first mount runs in the session's own process and waits there for Editor, which its call parked: the second one
+    // waits in that process's mailbox.
+    let ServerProgress::Queued { ticket: running } = server.start("Main", mount("tab-a", None)).unwrap() else {
+        panic!("tab-a's first mount waits for Editor");
+    };
     let ServerProgress::Queued { ticket } = server.start("Main", mount("tab-a", None)).unwrap() else {
-        panic!("tab-a's mount waits for its process");
+        panic!("tab-a's second mount waits for its process");
     };
     server.kernel().free_session("tab-a");
     assert!(server.resume(flight, answered(requests)).is_err(), "the dropped dispatch's late answer was not refused");
+    let (dropped, refused) = server.next().expect("the mount that was running");
+    assert_eq!(dropped, running);
+    assert!(refused.is_err(), "a mount already running when its session ended goes with it");
     // The end ran first and the queued mount after it, both in the kernel once the hold was dropped (P-058 W19b-3): the
     // mount finds the name the end cleared ("fresh", not "app").
     let (ran, mounted) = server.next().expect("tab-a's queued mount");

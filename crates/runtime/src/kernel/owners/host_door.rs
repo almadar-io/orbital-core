@@ -167,7 +167,7 @@ impl RuntimeKernel {
     fn post_host_message(&self, process: ProcessId, resume: bool, kind: MessageKind, work: HostWork) {
         let pool = self.owner_pool();
         let session = match &process {
-            ProcessId::Session(viewer) => Some(Arc::clone(viewer)),
+            ProcessId::Session(viewer) | ProcessId::Part(viewer, _) => Some(Arc::clone(viewer)),
             _ => None,
         };
         let context = Arc::new(super::viewer_dispatch::RunContext::at_boundary(session));
@@ -350,8 +350,13 @@ impl crate::kernel::Turn<'_> {
         };
         let row = dispatch.target.as_ref().map_or(crate::process_result::RUNTIME_SINGLETON, |(_, row)| row.as_str());
         let programs = named.is_some_and(|name| self.kernel().program_wide(name) && self.kernel().owner_of_instance(name, row, Some(&viewer)) == ProcessId::Program);
-        let to = if programs { ProcessId::Program } else { self.kernel().viewer_process(named.map(|name| (name, row)), &viewer) };
+        let mut to = if programs { ProcessId::Program } else { self.kernel().viewer_process(named.map(|name| (name, row)), &viewer) };
         dispatch.for_ask = self.answers_a_parked_ask().or_else(|| self.answering_for(pool, &to));
+        // A page opening is the session's own process's work, and an event sent after it is heard after it.
+        let opening = self.running_in_pool().is_some_and(|running| running == own);
+        if dispatch.for_ask.is_none() && !opening && matches!(to, ProcessId::Part(..)) && self.answering_for(pool, &own).is_none() && pool.procs.with(&own, |proc| proc.opens_a_page()).unwrap_or(false) {
+            to = own.clone();
+        }
         dispatch.asked_by_host = dispatch.asked_by_host.or_else(|| self.parked_asker_host());
         if dispatch.for_ask.is_none() {
             if let Some(refused) = self.refuse_wait_on_answering(pool, &to) {
@@ -365,6 +370,9 @@ impl crate::kernel::Turn<'_> {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, viewer = %viewer, to = %to.spelled(), "owner:viewer-dispatch");
         let how = self.deposit_for(pool, &to);
         dispatch.join_waited(&self.origin());
+        if to == own && dispatch.start.name().opens_a_page() {
+            dispatch._opening = Some(pool.procs.with_or_new(&own, |proc| proc.open_page()));
+        }
         Ok(pool.send_dispatch(&super::viewer_dispatch::Resend { to, viewer: viewer.to_string(), thread }, dispatch, how))
     }
 
