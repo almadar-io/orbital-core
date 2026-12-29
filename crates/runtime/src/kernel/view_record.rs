@@ -684,7 +684,7 @@ impl crate::kernel::Turn<'_> {
                 .into_iter()
                 .map(|(key, fields)| (key, FrameWrite::Fields(fields)))
                 .collect();
-            self.push_state_writes(outcomes, &|t: &str| self.kernel().program_wide(t), &mut writes);
+            self.push_state_writes(outcomes, &|t: &str| self.kernel().program_wide(t), true, &mut writes);
             self.cut_hidden_rows(outcomes, &mut writes);
             return writes;
         }
@@ -713,7 +713,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         writes.extend(removed.into_iter().map(|frame| (frame, FrameWrite::Removed)));
-        self.push_state_writes(outcomes, &|t: &str| self.kernel().program_wide(t), &mut writes);
+        self.push_state_writes(outcomes, &|t: &str| self.kernel().program_wide(t), true, &mut writes);
         self.cut_hidden_rows(outcomes, &mut writes);
         writes
     }
@@ -1004,9 +1004,51 @@ impl crate::kernel::Turn<'_> {
         writes.push((frame, FrameWrite::Removed));
     }
 
+    /// The state a seal states for the instance `outcome` stepped (EXEC-DIST-7): the one its record publishes now,
+    /// borrowed from `outcome` while no later step moved it. An instance no record holds is stated as the step left it,
+    /// except a dropped keyed row, which only a step that left it in its initial state (EXEC-STEP-1b) may state.
+    fn state_told<'o>(&self, trait_name: &str, outcome: &'o ProcessEventResult) -> Option<std::borrow::Cow<'o, str>> {
+        use std::borrow::Cow;
+        let (row, left) = (outcome.entity_id.as_str(), outcome.new_state.as_str());
+        let held = self
+            .with_row_process(trait_name, row, |process| {
+                self.kernel().records.with_published_state(process, trait_name, row, |now| if now == left { Cow::Borrowed(left) } else { Cow::Owned(now.to_string()) })
+            })
+            .flatten();
+        if held.is_some() {
+            return held;
+        }
+        let stale = self.keyed_row_gone(trait_name, row) && self.kernel().get_initial_state(trait_name).as_deref() != Some(left);
+        (!stale).then_some(Cow::Borrowed(left))
+    }
+
+    /// `response.states` under the frames' rule, for a client that reads them unversioned (protocol 1, EXEC-DIST-7): each
+    /// trait it names is stated as [`Self::state_told`] says, the trait's last outcome winning. A newer state of a row the
+    /// viewer may not read is not stated (EXEC-DIST-21).
+    pub(super) fn restate_states(&self, response: &mut EventResponse, outcomes: &[(String, ProcessEventResult)]) {
+        for (at, (trait_name, outcome)) in outcomes.iter().enumerate() {
+            let Some(said) = response.states.get_mut(trait_name.as_str()) else { continue };
+            let told = self
+                .state_told(trait_name, outcome)
+                .filter(|state| **state == *outcome.new_state || !self.step_or_held_row_hidden(trait_name, &outcome.entity_id, &outcome.entity_data));
+            match told {
+                Some(state) if said.as_str() != state => {
+                    said.clear();
+                    said.push_str(&state);
+                }
+                Some(_) => {}
+                None if !outcomes[at + 1..].iter().any(|(later, _)| later == trait_name) => {
+                    response.states.remove(trait_name.as_str());
+                }
+                None => {}
+            }
+        }
+    }
+
     /// For a protocol 2 record only (EXEC-DIST-4): the state of each server-run trait instance a step of `outcomes` ran,
-    /// keyed `Trait` or `Trait#row`, so it moves with the frames under the delta's version.
-    pub(super) fn push_state_writes(&self, outcomes: &[(String, ProcessEventResult)], boot: &dyn Fn(&str) -> bool, writes: &mut Vec<(String, FrameWrite)>) {
+    /// keyed `Trait` or `Trait#row`, so it moves with the frames under the delta's version. With `latest` it is the state
+    /// held now; else as the step left it, as [`Self::step_writes`] sends the fields.
+    pub(super) fn push_state_writes(&self, outcomes: &[(String, ProcessEventResult)], boot: &dyn Fn(&str) -> bool, latest: bool, writes: &mut Vec<(String, FrameWrite)>) {
         let Some(session) = self.session_key() else {
             return;
         };
@@ -1017,8 +1059,13 @@ impl crate::kernel::Turn<'_> {
         let defs = self.program().trait_definitions.clone();
         for (trait_name, outcome) in outcomes {
             let server_run = defs.get(trait_name).is_some_and(|def| self.kernel().dispatch_mode_of(def) == DispatchMode::PersistedAwaited);
-            if outcome.executed && server_run && !boot(trait_name) {
-                writes.push((self.kernel().own_row_frame_key(trait_name, &outcome.entity_id), FrameWrite::State(outcome.new_state.clone())));
+            if !outcome.executed || !server_run || boot(trait_name) {
+                continue;
+            }
+            // An instance named twice is told its held state twice; the diff sends it once.
+            let state = if latest { self.state_told(trait_name, outcome).map(std::borrow::Cow::into_owned) } else { Some(outcome.new_state.clone()) };
+            if let Some(state) = state {
+                writes.push((self.kernel().own_row_frame_key(trait_name, &outcome.entity_id), FrameWrite::State(state)));
             }
         }
     }
@@ -1043,6 +1090,7 @@ impl crate::kernel::Turn<'_> {
     ) {
         let writes = self.frame_writes(outcomes, entity_id, whole_frames);
         self.seal_frames(response, writes);
+        self.restate_states(response, outcomes);
         self.withhold_hidden(response, outcomes, entity_id);
     }
 

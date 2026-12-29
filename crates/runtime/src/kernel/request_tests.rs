@@ -134,6 +134,59 @@ fn a_finished_request_echoes_the_whole_orbitals_held_states() {
     assert!(untouched.states.is_empty(), "control: a trait of no orbital echoes nothing");
 }
 
+/// A loader: `GO` leaves `idle` for `loading`, `DONE` loads it, each writing where it went.
+fn loader() -> Arc<RuntimeKernel> {
+    let arm = |from: &str, to: &str, event: &str| serde_json::json!({ "from": from, "to": to, "event": event, "effects": [["set", "@entity.seen", to]] });
+    let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Desk",
+            "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "string" }] },
+            "traits": [{ "name": "Notes", "linkedEntity": "Note", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }, { "name": "loading" }, { "name": "loaded" }],
+                "events": [{ "key": "GO", "name": "Go" }, { "key": "DONE", "name": "Done" }],
+                "transitions": [arm("idle", "loading", "GO"), arm("loading", "loaded", "DONE")]
+            } }]
+        }]
+    }))
+    .unwrap();
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(crate::support::SCHEDULER));
+    kernel.register_schema(schema).unwrap();
+    kernel
+}
+
+fn frames_said(response: &EventResponse) -> String {
+    serde_json::to_string(&response.frames).unwrap()
+}
+
+#[test]
+fn a_seal_made_after_a_later_step_states_what_the_record_holds_now() {
+    let kernel = loader();
+    let turn = kernel.host_turn(Some("tab-1"));
+    turn.declare_frames_protocol(2);
+    let go = turn.dispatch("Notes", None, "GO", Value::Null).unwrap();
+    let done = turn.dispatch("Notes", None, "DONE", Value::Null).unwrap();
+    let later = turn.response_for(&done, "Notes", "DONE");
+    let earlier = turn.response_for(&go, "Notes", "GO");
+    assert!(frames_said(&later).contains("loaded"), "{later:?}");
+    assert!(!frames_said(&earlier).contains("loading"), "the older step's seal put its state or field back: {earlier:?}");
+    assert_eq!(earlier.states.get("Notes").map(String::as_str), Some("loaded"), "{earlier:?}");
+}
+
+#[test]
+fn control_seals_made_in_step_order_state_each_steps_own_state() {
+    let kernel = loader();
+    let turn = kernel.host_turn(Some("tab-1"));
+    turn.declare_frames_protocol(2);
+    let go = turn.dispatch("Notes", None, "GO", Value::Null).unwrap();
+    let first = turn.response_for(&go, "Notes", "GO");
+    let done = turn.dispatch("Notes", None, "DONE", Value::Null).unwrap();
+    let second = turn.response_for(&done, "Notes", "DONE");
+    assert!(frames_said(&first).contains("loading"), "{first:?}");
+    assert_eq!(first.states.get("Notes").map(String::as_str), Some("loading"), "{first:?}");
+    assert!(frames_said(&second).contains("loaded"), "{second:?}");
+    assert_eq!(second.states.get("Notes").map(String::as_str), Some("loaded"), "{second:?}");
+}
+
 fn unnamed_add() -> EventRequest {
     EventRequest { event: "ADD".to_string(), target_trait: Some("Notes".to_string()), ..Default::default() }
 }

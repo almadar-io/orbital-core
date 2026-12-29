@@ -637,7 +637,7 @@ impl crate::kernel::Turn<'_> {
         }
         let mut writes: Vec<(String, FrameWrite)> = written.into_iter().map(|(key, fields)| (key, FrameWrite::Fields(fields))).collect();
         writes.extend(removed.into_iter().map(|frame| (frame, FrameWrite::Removed)));
-        self.push_state_writes(outcomes, &|t: &str| kernel.program_wide(t), &mut writes);
+        self.push_state_writes(outcomes, &|t: &str| kernel.program_wide(t), false, &mut writes);
         for ((trait_name, outcome), _) in outcomes.iter().zip(refused).filter(|(_, refused)| **refused) {
             self.cut_row(trait_name, &outcome.entity_id, &mut writes);
         }

@@ -776,10 +776,12 @@ impl crate::kernel::Turn<'_> {
                     Some((self.kernel().trait_frame_key(trait_name), FrameWrite::Fields(row.as_object()?.clone())))
                 }));
                 self.seal_frames(&mut response, writes);
+                self.restate_states(&mut response, outcomes);
                 (response, Some(seed_trait).filter(|trait_name| !trait_name.is_empty()))
             }
             RequestPlan::Discover { handlers, held } => {
-                let mut response = EventResponse::from_discovery(outcomes, handlers, event, held.clone());
+                let held_now = self.held_states(&held.keys().cloned().collect::<Vec<_>>(), entity);
+                let mut response = EventResponse::from_discovery(outcomes, handlers, event, held_now);
                 self.seal_outcomes(&mut response, outcomes, entity, false);
                 (response, None)
             }
@@ -795,7 +797,7 @@ impl crate::kernel::Turn<'_> {
 
     /// The whole orbital's held states under `states` (`EventResponse.states` is the whole-orbital snapshot): every trait
     /// of the orbital `seed_trait` belongs to, at its current state or its initial one while nothing has touched it; the
-    /// states the dispatch produced stay as they are.
+    /// states the response already names stay.
     pub fn echo_held_states(&self, response: &mut EventResponse, seed_trait: &str, entity_id: Option<&str>) {
         let Some(detail) = self.kernel().orbital_of_trait(seed_trait).and_then(|orbital| self.kernel().get_orbital(&orbital)) else {
             return;

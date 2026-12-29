@@ -354,9 +354,15 @@ impl ProcessRecords {
 
     /// The state `trait_name`'s instance `row` is in, as the process `process` names last wrote it; no record is locked.
     pub(super) fn published_state(&self, process: ProcessRef<'_>, trait_name: &str, row: &str) -> Option<String> {
+        self.with_published_state(process, trait_name, row, str::to_string)
+    }
+
+    /// [`Self::published_state`] read in place, with no copy; `read` takes no lock.
+    pub(super) fn with_published_state<R>(&self, process: ProcessRef<'_>, trait_name: &str, row: &str, read: impl FnOnce(&str) -> R) -> Option<R> {
         let slot = self.slot(&process)?;
-        let state = slot.states.read().get(trait_name).and_then(|rows| rows.get(row)).cloned();
-        state
+        let states = slot.states.read();
+        let answer = states.get(trait_name).and_then(|rows| rows.get(row)).map(|state| read(state));
+        answer
     }
 
     /// Brings the fact index in line with `record`, which the caller holds the lock of; the index is touched only when a

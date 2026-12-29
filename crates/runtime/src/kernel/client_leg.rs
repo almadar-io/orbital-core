@@ -39,6 +39,7 @@ impl crate::kernel::Turn<'_> {
         if client.is_some() && self.kernel().a_browser_takes(completing, response) {
             self.seal_frames(response, writes);
         }
+        self.restate_states(response, outcomes);
         self.withhold_hidden(response, outcomes, None);
     }
 }
