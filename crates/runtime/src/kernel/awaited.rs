@@ -1,5 +1,5 @@
 //! What a waiting step will draw, read off the program's declared chain without running it: nothing is written, emitted
-//! or posted (owner 2026-12-29).
+//! or posted (EXEC-RENDER-12).
 
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
@@ -12,6 +12,9 @@ use orbital_core_eval::evaluator::operators::get_operator;
 
 /// The path every field of a server effect's answer is below.
 const ANSWER: &str = "payload";
+
+/// The props that say whether a node shows at all: leaving one out could show what the answer hides.
+const VISIBILITY: [&str; 2] = ["className", "hidden"];
 
 /// The arm and the place in it that raised a delivery: a program declares a finite number of them, which bounds the walk.
 type Origin = Option<(String, usize, usize)>;
@@ -61,7 +64,7 @@ struct Drawn {
 
 struct Walk {
     now: f64,
-    residence: Residence,
+    residence: core::cell::OnceCell<Residence>,
     evaluator: Evaluator,
     states: HashMap<String, String>,
     /// By frame key, so traits reading one `[shared]` frame see one another's `set`s.
@@ -189,6 +192,12 @@ impl Part {
     }
 }
 
+/// The `@config` knobs whose value reads a missing path; a knob holding drawings is cut where it is drawn.
+fn forwarding_knobs(ctx: &BindingContext, missing: &[String]) -> Vec<String> {
+    let Value::Object(knobs) = &*ctx.config else { return Vec::new() };
+    knobs.iter().filter(|(_, value)| !holds_nodes(value) && value_reads(value, missing)).map(|(knob, _)| format!("config.{}", knob.as_str())).collect()
+}
+
 struct Pruning<'a> {
     ctx: &'a BindingContext,
     missing: &'a [String],
@@ -227,10 +236,13 @@ impl Pruning<'_> {
                 let mut node = ValueMap::default();
                 let mut lost = false;
                 for (key, field) in fields.iter() {
-                    let part = match key.as_str() == "children" || holds_nodes(field) {
+                    let part = match key.as_str() == "children" || holds_nodes(field) || field.as_str().is_some() {
                         true => self.part(field),
                         false => Part::unless(field, self.missing),
                     };
+                    if part.kept.is_none() && VISIBILITY.contains(&key.as_str()) {
+                        return Part::OUT;
+                    }
                     lost |= part.lost;
                     if let Some(kept) = part.kept {
                         node.insert(key.clone(), kept);
@@ -246,9 +258,6 @@ impl Pruning<'_> {
     }
 
     fn text(&mut self, value: &Value, text: &str) -> Part {
-        if string_reads(text, self.missing) {
-            return Part::OUT;
-        }
         let whole_config = text.starts_with("@config.") && BindingContext::binding_token_end(text, 0) == Some(text.len());
         if whole_config && !self.expanding.iter().any(|t| t.as_str() == text) {
             if let Some(held @ (Value::Object(_) | Value::Array(_))) = self.ctx.resolve_binding(text) {
@@ -258,7 +267,7 @@ impl Pruning<'_> {
                 return part;
             }
         }
-        Part::kept(value.clone())
+        Part::unless(value, self.missing)
     }
 
     fn branch(&mut self, items: &[Value]) -> Part {
@@ -338,11 +347,9 @@ impl crate::kernel::Turn<'_> {
     }
 
     fn awaited_drawings(&self, trait_name: &str, event: &str, from: &str, row: &str, payload: &Value) -> Vec<AwaitedDrawing> {
-        let residence = Residence::of_entities(self.program().entity_definitions.values())
-            .with_operator_sites(Arc::clone(&self.program().operator_sites));
         let mut walk = Walk {
             now: self.stamp_now(),
-            residence,
+            residence: core::cell::OnceCell::new(),
             evaluator: Evaluator::new(),
             states: HashMap::new(),
             entities: HashMap::new(),
@@ -387,6 +394,10 @@ impl crate::kernel::Turn<'_> {
             .collect()
     }
 
+    fn entity_residence(&self) -> Residence {
+        Residence::of_entities(self.program().entity_definitions.values()).with_operator_sites(Arc::clone(&self.program().operator_sites))
+    }
+
     fn walk_state(&self, walk: &Walk, def: &TraitDefinition, row: &str) -> Option<String> {
         walk.states
             .get(&def.name)
@@ -399,13 +410,21 @@ impl crate::kernel::Turn<'_> {
         self.kernel().frame_key_for(&def.name, def.linked_entity.as_deref().unwrap_or(&def.name)).into_owned()
     }
 
-    /// The `@entity` of `def`'s instance as this walk has it: as held, then what the walk `set`.
+    /// The `@entity` of `def`'s instance as this walk has it: as held, then what the walk `set`. An instance the program or a
+    /// row owns may have run elsewhere: until it is held here, none of its `@entity` is known.
     fn walk_held(&self, walk: &Walk, def: &TraitDefinition, row: &str) -> Held {
         let key = self.walk_frame_key(def);
-        walk.entities.get(&key).cloned().unwrap_or_else(|| Held {
-            entity: self.held_entity_under(&key, &def.name, def.linked_entity.as_deref().unwrap_or(&def.name), row),
-            missing: Vec::new(),
+        walk.entities.get(&key).cloned().unwrap_or_else(|| {
+            let known = self.kernel().owner_class(&def.name) == super::owners::OwnerClass::Session || self.held_state(&def.name, row).is_some();
+            Held {
+                entity: self.held_entity_under(&key, &def.name, def.linked_entity.as_deref().unwrap_or(&def.name), row),
+                missing: if known { Vec::new() } else { self.fields_of(def.linked_entity.as_deref().unwrap_or(&def.name)) },
+            }
         })
+    }
+
+    fn fields_of(&self, entity: &str) -> Vec<String> {
+        self.program().entity_definitions.get(entity).map_or_else(|| vec!["entity".to_string()], |decl| decl.fields.iter().filter_map(|field| field.name.as_ref()).map(|name| format!("entity.{name}")).collect())
     }
 
     fn walk_ctx(&self, walk: &Walk, def: &TraitDefinition, at: At<'_>) -> BindingContext {
@@ -434,21 +453,23 @@ impl crate::kernel::Turn<'_> {
         unread.extend(missing);
         let mut ctx = self.walk_ctx(walk, &def, At { row: &row, state: &state, payload: &payload, user: &user, entity: &entity });
         let _steps = self.enter_unit_steps(&trait_name, &event, &row);
+        unread.extend(forwarding_knobs(&ctx, &unread));
         let mut chosen = None;
         for (index, transition) in StateMachineCore::arms(&def.state_machine, &state, &event) {
             let Some(guard) = &transition.guard else {
                 chosen = Some((index, transition));
                 break;
             };
-            if ctx.guard_waits_for_viewer(guard) {
-                continue;
-            }
             if expr_reads(guard, &unread) {
                 return;
             }
-            if matches!(walk.evaluator.evaluate(guard, &ctx).map(|v| v.boolean()), Ok(Ok(true))) {
-                chosen = Some((index, transition));
-                break;
+            match self.guard_passes(guard, &ctx) {
+                Ok(true) => {
+                    chosen = Some((index, transition));
+                    break;
+                }
+                Ok(false) => {}
+                Err(_) => return,
             }
         }
         let Some((index, transition)) = chosen else { return };
@@ -548,16 +569,18 @@ impl crate::kernel::Turn<'_> {
                 walk.ready.push_back(Item::Emit(raised));
             }
             Effect::Set { path, value } => self.follow_set(walk, arm, (expr, &*effect, path.as_str(), value), ctx),
-            other => {
-                let Some(success) = other.emit_routes().and_then(|routes| routes.success.as_ref()) else { return };
+            // Only a read is drawn ahead: what any other effect leads to says it succeeded, and that is not known yet.
+            Effect::Fetch { emit, .. } => {
+                let Some(success) = emit.as_ref().and_then(|routes| routes.success.as_ref()) else { return };
                 let Some(operator) = expr.as_array().and_then(|items| items.first()).and_then(SExpression::as_str) else { return };
-                if effect_site(operator, expr.arguments().unwrap_or_default(), &walk.residence) == RunsOn::Client {
+                if effect_site(operator, expr.arguments().unwrap_or_default(), walk.residence.get_or_init(|| self.entity_residence())) == RunsOn::Client {
                     return;
                 }
                 let Ok(event) = resolve_emit_event(success.clone(), ctx) else { return };
                 let raised = arm.raise(event, Value::object(ValueMap::default()), vec![ANSWER.to_string()]);
                 walk.later.push_back(Item::Emit(raised));
             }
+            _ => {}
         }
     }
 
@@ -585,6 +608,7 @@ impl crate::kernel::Turn<'_> {
         });
         let Some((top, stored)) = stored else {
             arm.missing.push(written);
+            arm.missing.extend(forwarding_knobs(ctx, &arm.missing));
             return;
         };
         if arm.entity.is_null() {
@@ -617,9 +641,10 @@ impl crate::kernel::Turn<'_> {
                 let Some(state) = self.walk_state(walk, &def, &listener_row) else { continue };
                 let Ok(viewer) = self.arm_user_value(None, None) else { continue };
                 let held = self.walk_held(walk, &def, &listener_row);
-                let read: Vec<String> = missing.iter().chain(&held.missing).cloned().collect();
+                let mut read: Vec<String> = missing.iter().chain(&held.missing).cloned().collect();
                 let ctx = self.walk_ctx(walk, &def, At { row: &listener_row, state: &state, payload: &payload, user: &viewer, entity: &held.entity });
-                if expr_reads(guard, &read) || !matches!(walk.evaluator.evaluate(guard, &ctx).map(|v| v.boolean()), Ok(Ok(true))) {
+                read.extend(forwarding_knobs(&ctx, &read));
+                if expr_reads(guard, &read) || !matches!(self.guard_passes(guard, &ctx), Ok(true)) {
                     continue;
                 }
             }
@@ -674,14 +699,21 @@ mod tests {
 
     fn kernel(traits: Json) -> Arc<RuntimeKernel> {
         let placed: Vec<Json> = traits.as_array().into_iter().flatten().map(|t| json!({ "ref": t["name"] })).collect();
+        placed_kernel(traits, json!([{ "name": "Home", "path": "/", "traits": placed }]))
+    }
+
+    fn placed_kernel(traits: Json, pages: Json) -> Arc<RuntimeKernel> {
         let schema = from_json_value(&json!({
             "name": "App", "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Main",
                 "entity": { "name": "Shelf", "persistence": "runtime", "fields": [
-                    { "name": "id", "type": "string" }, { "name": "rows", "type": "string" } ] },
+                    { "name": "id", "type": "string" }, { "name": "rows", "type": "string", "default": "none yet" } ] },
                 "traits": traits,
-                "pages": [{ "name": "Home", "path": "/", "traits": placed }]
+                "pages": pages
+            }, {
+                "name": "People", "traits": [], "pages": [],
+                "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }
             }]
         }))
         .unwrap();
@@ -713,7 +745,7 @@ mod tests {
 
     fn one_trait(transitions: Json) -> Arc<RuntimeKernel> {
         kernel(json!([{ "name": "Desk", "linkedEntity": "Shelf", "stateMachine": machine(transitions),
-            "config": { "mode": { "type": "string", "default": "cards" } } }]))
+            "config": { "mode": { "type": "string", "default": "cards" }, "look": { "type": "string", "default": ["if", "@payload.ok", "hidden", ""] } } }]))
     }
 
     /// `(trait, slot, drawing)` of what `trait_name`'s INIT will draw.
@@ -828,6 +860,162 @@ mod tests {
     fn the_loaded_scene_is_drawn_when_the_opening_draws_nothing() {
         let drawing = only(&browse(&["loaded"]), "Model");
         assert_eq!(drawing, json!({ "type": "data-table", "title": "loaded", "columns": ["name"], "isLoading": true }));
+    }
+
+    #[test]
+    fn what_a_save_or_a_call_leads_to_is_not_drawn_before_it_is_answered() {
+        let verified = render(json!({ "type": "heading", "content": "Email verified" }));
+        for effect in [
+            json!(["persist", "create", "Shelf", { "rows": "x" }, { "emit": { "success": "GOT", "failure": "FAILED" } }]),
+            json!(["call-service", "mail", "verify", { "emit": { "success": "GOT", "failure": "FAILED" } }]),
+        ] {
+            let kernel = one_trait(json!([arm("INIT", json!([effect])), arm("GOT", json!([verified]))]));
+            assert!(drawn(&kernel, "Desk").is_empty(), "{effect}");
+        }
+        let read = one_trait(json!([arm("INIT", json!([fetch()])), arm("GOT", json!([render(json!({ "type": "heading", "content": "Notes" }))]))]));
+        assert_eq!(only(&read, "Desk")["content"], "Notes");
+    }
+
+    fn shown_with(prop: &str, value: Json) -> Json {
+        let kernel = one_trait(json!([
+            arm("INIT", json!([fetch()])),
+            arm("GOT", json!([render(json!({ "type": "stack", "children": [
+                { "type": "heading", "content": "Notes" }, { "type": "alert", "title": "Paid", prop: value }] }))])),
+        ]));
+        only(&kernel, "Desk")["children"].clone()
+    }
+
+    #[test]
+    fn a_part_whose_look_hangs_on_the_answer_is_left_out() {
+        let heading = json!({ "type": "heading", "content": "Notes" });
+        let hides = json!(["if", ["=", "@payload.url", ""], "hidden", ""]);
+        for (prop, value) in [
+            ("className", hides.clone()),
+            ("className", json!(["str/concat", "mt-2 ", hides])),
+            ("hidden", json!(["=", ["array/len", "@payload.data"], 0])),
+            ("className", json!("@config.look")),
+        ] {
+            assert_eq!(shown_with(prop, value.clone()), json!([heading]), "{prop} {value}");
+        }
+    }
+
+    #[test]
+    fn control_a_part_that_only_shows_the_answer_stays_and_loads() {
+        for (prop, value) in [
+            ("message", json!("@payload.url")),
+            ("message", json!(["if", "@payload.ok", "Paid in full", "Open"])),
+            ("disabled", json!(["=", "@payload.url", ""])),
+        ] {
+            assert_eq!(shown_with(prop, value.clone())[1], json!({ "type": "alert", "title": "Paid", "isLoading": true }), "{value}");
+        }
+        assert_eq!(shown_with("className", json!(["if", ["=", "@config.mode", "cards"], "mt-2", "hidden"]))[1]["className"], "mt-2");
+        assert_eq!(shown_with("isLoading", json!(["=", "@payload.url", ""]))[1], json!({ "type": "alert", "title": "Paid", "isLoading": true }));
+    }
+
+    #[test]
+    fn a_knob_that_forwards_the_answer_is_missing_too() {
+        let made = |guarded: bool| {
+            let mut got = arm("GOT", json!([render(json!({ "type": "data-table", "title": "Notes", "items": "@config.items" }))]));
+            if guarded {
+                got["guard"] = json!(["=", ["array/len", "@config.items"], 0]);
+            }
+            kernel(json!([{ "name": "Desk", "linkedEntity": "Shelf", "stateMachine": machine(json!([arm("INIT", json!([fetch()])), got])),
+                "config": { "items": { "type": "[object]", "default": "@payload.data" } } }]))
+        };
+        assert_eq!(only(&made(false), "Desk"), json!({ "type": "data-table", "title": "Notes", "isLoading": true }));
+        assert!(drawn(&made(true), "Desk").is_empty());
+    }
+
+    #[test]
+    fn a_guard_on_the_viewer_waits_for_who_it_is_as_the_step_does() {
+        use crate::kernel::page_circuit::HostCredential;
+        let member = json!(["!=", "@user.role", "anonymous"]);
+        let heading = |text: &str| render(json!({ "type": "heading", "content": text }));
+        let guarded = |mut arm: Json| {
+            arm["guard"] = member.clone();
+            arm
+        };
+        let on_arm = json!([{ "name": "Model", "linkedEntity": "Shelf",
+            "stateMachine": machine(json!([arm("INIT", json!([fetch()])), guarded(arm("GOT", json!([heading("members")]))), arm("GOT", json!([heading("everyone")]))])) }]);
+        let on_listen = json!([
+            { "name": "Model", "linkedEntity": "Shelf", "stateMachine": machine(json!([arm("INIT", json!([fetch()])), arm("GOT", json!([["emit", "SCENE", {}]]))])) },
+            { "name": "View", "linkedEntity": "Shelf", "stateMachine": machine(json!([arm("SCENE", json!([heading("members")]))])),
+              "listens": [guarded(json!({ "event": "SCENE", "triggers": "SCENE", "source": { "kind": "trait", "trait": "Model" } }))] },
+        ]);
+        let shown = |traits: &Json, credential| -> Vec<String> {
+            let kernel = kernel(traits.clone());
+            kernel.set_host_credential(credential);
+            let renders = kernel.host_turn(Some("tab-a")).awaiting_trait("Model", "INIT", String::new(), RUNTIME_SINGLETON, &Value::Null).renders;
+            renders.iter().filter_map(|r| r.drawing.get_path("content").and_then(|text| text.as_str().map(str::to_string))).collect()
+        };
+        for credential in [HostCredential::Held, HostCredential::Absent] {
+            assert_eq!(shown(&on_arm, credential.clone()), ["everyone"]);
+            assert!(shown(&on_listen, credential).is_empty());
+        }
+    }
+
+    /// Every part of `ahead` is in `real`, in the same order, and says the same; what it lacks it says is loading.
+    fn agrees(ahead: &Json, real: &Json, at: &str) {
+        match (ahead, real) {
+            (Json::Object(ahead), Json::Object(real)) => {
+                for (key, value) in ahead.iter().filter(|(key, _)| *key != "isLoading") {
+                    agrees(value, real.get(key).unwrap_or_else(|| panic!("{at}.{key} is not in the real drawing")), &format!("{at}.{key}"));
+                }
+                assert!(real.keys().all(|key| ahead.contains_key(key)) || ahead.get("isLoading") == Some(&json!(true)), "{at} lacks a part and does not say so");
+            }
+            (Json::Array(ahead), Json::Array(real)) if ahead.iter().any(Json::is_object) => {
+                let mut rest = real.iter();
+                for part in ahead {
+                    let same = rest.find(|r| r["type"] == part["type"]).unwrap_or_else(|| panic!("{at}: {part} is not in the real drawing"));
+                    agrees(part, same, at);
+                }
+            }
+            _ => assert_eq!(ahead, real, "{at}"),
+        }
+    }
+
+    /// EXEC-RENDER-12.
+    #[test]
+    fn what_is_drawn_ahead_is_part_of_what_the_step_draws() {
+        let kernel = one_trait(json!([
+            arm("INIT", json!([fetch()])),
+            { "from": "idle", "to": "idle", "event": "GOT", "guard": ["=", "@config.mode", "table"], "effects": [render(json!({ "type": "heading", "content": "no" }))] },
+            arm("GOT", json!([
+                ["set", "@entity.rows", ["array/len", "@payload.data"]],
+                ["let", [["mode", "@config.mode"], ["count", ["array/len", "@payload.data"]]],
+                    ["when", ["=", "@mode", "cards"], render(json!({ "type": "stack", "children": [
+                        { "type": "heading", "content": ["str/concat", "Notes as ", "@mode"] },
+                        { "type": "stat-display", "label": "In all", "value": "@count" },
+                        { "type": "alert", "title": "Empty", "className": ["if", ["=", "@count", 0], "", "hidden"] },
+                        { "type": "data-table", "columns": ["name"], "items": "@payload.data" }] }))]],
+            ])),
+        ]));
+        let ahead = only(&kernel, "Desk");
+        let answer = from_json_value(&json!({ "data": [{ "id": "a", "name": "one" }] })).unwrap();
+        let outcomes = kernel.program_turn().dispatch("Desk", None, "GOT", answer).unwrap();
+        let real = crate::effects::response::EventResponse::from_process_results(&outcomes, "Desk", "GOT")
+            .client_effects()
+            .iter()
+            .find_map(|e| match e {
+                orbital_core_base::client_effect::ClientEffect::RenderUi { config, .. } => config.as_ref().map(|config| serde_json::to_value(config).unwrap()),
+                _ => None,
+            })
+            .expect("the step draws");
+        assert_eq!(ahead["children"].as_array().map(Vec::len), Some(3));
+        agrees(&ahead, &real, "main");
+    }
+
+    #[test]
+    fn a_state_the_program_owns_is_not_known_until_it_is_held() {
+        let shows = json!([{ "name": "Board", "linkedEntity": "Shelf", "stateMachine": machine(json!([
+            arm("INIT", json!([render(json!({ "type": "stat-display", "label": "Rows", "value": "@entity.rows" }))]))])) }]);
+        let boot = json!([{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Board" }] },
+            { "name": "Home", "path": "/", "traits": [] }]);
+        assert_eq!(only(&placed_kernel(shows.clone(), boot.clone()), "Board"), json!({ "type": "stat-display", "label": "Rows", "isLoading": true }));
+        assert_eq!(only(&kernel(shows), "Board")["value"], "none yet");
+        let sets = json!([{ "name": "Board", "linkedEntity": "Shelf", "stateMachine": machine(json!([
+            arm("INIT", json!([["set", "@entity.rows", "three"], render(json!({ "type": "stat-display", "label": "Rows", "value": "@entity.rows" }))]))])) }]);
+        assert_eq!(only(&placed_kernel(sets, boot), "Board"), json!({ "type": "stat-display", "label": "Rows", "value": "three" }));
     }
 
     #[test]
