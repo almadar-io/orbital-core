@@ -445,11 +445,15 @@ fn control_one_parked_sibling_emitting_to_an_idle_one_ends() { asked(&["A"]); }
 
 /// `Slow` asks its host before it saves the row `Fast` saves too; `View` shows that row.
 fn savers() -> OrbitalSchema {
+    from_json_value(&savers_json()).unwrap()
+}
+
+fn savers_json() -> serde_json::Value {
     let event = |name: &str| json!({ "key": name, "name": name });
     let step = |event: &str, effects: serde_json::Value| json!({ "from": "idle", "to": "idle", "event": event, "effects": effects });
     let machine = |events: serde_json::Value, transitions: serde_json::Value| json!({ "states": [{ "name": "idle", "isInitial": true }], "events": events, "transitions": transitions });
     let save = |title: &str| json!(["persist", "update", "Note", { "id": "n1", "title": title }]);
-    from_json_value(&json!({ "name": "savers", "typeContractVersion": 1, "orbitals": [{
+    json!({ "name": "savers", "typeContractVersion": 1, "orbitals": [{
         "name": "Work",
         "entity": { "name": "Note", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
             "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
@@ -459,48 +463,42 @@ fn savers() -> OrbitalSchema {
             { "name": "Fast", "linkedEntity": "Note", "stateMachine": machine(json!([event("FAST")]), json!([step("FAST", json!([save("fast")]))])) },
             { "name": "View", "linkedEntity": "Note", "emits": [{ "event": "SAW" }], "stateMachine": machine(json!([event("SEED"), event("SHOW")]), json!([
                 step("SEED", json!([["persist", "create", "Note", { "id": "n1", "title": "new" }]])), step("SHOW", json!([["emit", "SAW", { "title": "@entity.title" }]]))])) }],
-        "pages": [] }] }))
-    .unwrap()
+        "pages": [] }] })
 }
 
-/// `late`: the answer to `Fast`'s request goes out after the one to `Slow`'s.
-fn shown_after(slow: bool, late: bool) -> String {
-    let served = served_on(savers());
-    let started = Arc::new(Mutex::new(Vec::new()));
-    ended(&begin_on(&served.kernel, "ana", "View", "SEED", json!({}), &started), "the row's seed");
-    let waiting = slow.then(|| {
-        let begun = begin_on(&served.kernel, "ana", "Slow", "SLOW", json!({}), &started);
-        served.gate.await_asked();
-        begun
-    });
-    // The answer to the page: where a row a trait saved reaches its siblings.
-    let answer = |outcomes: DispatchOutcomes, of: &str, event: &str| {
-        let _ = served.kernel.host_turn(Some("ana")).response_for(&outcomes, of, event);
-    };
-    let fast = ended(&begin_on(&served.kernel, "ana", "Fast", "FAST", json!({}), &started), "the other trait's save");
-    let mut fast = Some(fast);
-    if !late {
-        answer(fast.take().unwrap(), "Fast", "FAST");
-    }
-    if let Some(begun) = waiting {
-        served.gate.open();
-        answer(ended(&begun, "the save that waited on its host"), "Slow", "SLOW");
-    }
-    if let Some(fast) = fast {
-        answer(fast, "Fast", "FAST");
-    }
-    let shown = ended(&begin_on(&served.kernel, "ana", "View", "SHOW", json!({}), &started), "the view");
-    let titles = shown.iter().flat_map(|(_, result)| result.effect_results.iter()).filter_map(|result| match &result.effect {
+fn titles_seen(outcomes: &DispatchOutcomes) -> String {
+    let titles = outcomes.iter().flat_map(|(_, result)| result.effect_results.iter()).filter_map(|result| match &result.effect {
         orbital_core_base::effect_types::Effect::Emit { event, payload } if event == "SAW" => value_to_json(payload)["title"].as_str().map(str::to_string),
         _ => None,
     });
     titles.collect::<Vec<_>>().join(",")
 }
 
-// EXEC-CONC-10: of two traits of one session that save one row, the row stays as the store answered last, whichever
-// step began first.
+/// What `View` shows once `Fast` and then, with `slow`, `Slow` saved its row; `late`: the page is answered in the other order.
+fn shown_after(slow: bool, late: bool) -> String {
+    let served = served_on(savers());
+    served.gate.open();
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let run = |trait_name: &'static str, event: &'static str| ended(&begin_on(&served.kernel, "ana", trait_name, event, json!({}), &started), event);
+    // The answer to the page: where a row a trait saved reaches its siblings.
+    let answer = |(outcomes, of, event): &(DispatchOutcomes, &str, &str)| {
+        let _ = served.kernel.host_turn(Some("ana")).response_for(outcomes, of, event);
+    };
+    run("View", "SEED");
+    let mut saves = vec![(run("Fast", "FAST"), "Fast", "FAST")];
+    if slow {
+        saves.push((run("Slow", "SLOW"), "Slow", "SLOW"));
+    }
+    if late {
+        saves.reverse();
+    }
+    saves.iter().for_each(answer);
+    titles_seen(&run("View", "SHOW"))
+}
+
+// EXEC-CONC-10: of two traits of one session that save one row, the row stays as the store answered last.
 #[test]
-fn the_save_the_store_answered_last_is_what_a_sibling_shows_though_its_step_began_first() {
+fn a_sibling_shows_the_save_the_store_answered_last() {
     assert_eq!(shown_after(true, false), "slow");
 }
 
@@ -511,5 +509,132 @@ fn an_earlier_save_answered_to_the_page_last_does_not_replace_the_later_one() {
 
 #[test]
 fn control_a_sibling_shows_the_only_save() {
-    assert_eq!(shown_after(false, true), "fast");
+    assert_eq!(shown_after(false, false), "fast");
+}
+
+/// `Slow` asks its host and then, with `saves`, saves the row; `View` reads it at READ.
+fn save_then_read(saves: bool) -> OrbitalSchema {
+    let mut program = savers_json();
+    if !saves {
+        program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"].as_array_mut().unwrap().pop();
+    }
+    let view = program["orbitals"][0]["traits"][2]["stateMachine"]["transitions"].as_array_mut().unwrap();
+    view.push(json!({ "from": "idle", "to": "idle", "event": "READ", "effects": [["fetch", "Note", { "id": "n1", "emit": { "success": "GOT" } }]] }));
+    view.push(json!({ "from": "idle", "to": "idle", "event": "GOT", "effects": [["emit", "SAW", { "title": "@payload.data.title" }]] }));
+    from_json_value(&program).unwrap()
+}
+
+fn read_after_a_save(saves: bool) -> (bool, String) {
+    let served = served_on(save_then_read(saves));
+    let started = Arc::new(Mutex::new(Vec::new()));
+    ended(&begin_on(&served.kernel, "ana", "View", "SEED", json!({}), &started), "the row's seed");
+    let save = begin_on(&served.kernel, "ana", "Slow", "SLOW", json!({}), &started);
+    served.gate.await_asked();
+    let read = begin_on(&served.kernel, "ana", "View", "READ", json!({}), &started);
+    let early = read.recv_timeout(Duration::from_millis(300)).ok();
+    let beside = early.is_some();
+    served.gate.open();
+    ended(&save, "the save");
+    let outcomes = match early {
+        Some(begun) => begun.1.expect("the read ran"),
+        None => ended(&read, "the read"),
+    };
+    (beside, titles_seen(&outcomes))
+}
+
+// EXEC-CONC-8: what a viewer sends after an event that saves rows is handled after it, whichever trait it goes to.
+#[test]
+fn a_read_sent_after_a_save_sees_what_was_saved() {
+    assert_eq!(read_after_a_save(true), (false, "slow".to_string()));
+}
+
+// Control, and the point of a queue per trait: an event that saves nothing holds back no other trait.
+#[test]
+fn control_a_read_sent_after_an_event_that_saves_nothing_runs_beside_it() {
+    assert_eq!(read_after_a_save(false), (true, "new".to_string()));
+}
+
+/// [`EmbeddedServer`] over a host that keeps one table and leaves the PROBE ask of `Slow` unanswered until told.
+struct Numbered {
+    server: orbital_core_runtime::embed::server::EmbeddedServer,
+    row: serde_json::Value,
+    held: Option<(u64, orbital_core_runtime::resumable::RequestId)>,
+    seen: Vec<String>,
+}
+
+impl Numbered {
+    fn send(&mut self, trait_name: &str, event: &str, number: u64) {
+        use orbital_core_runtime::effects::response::{EventRequest, RequestPlace};
+        let request = EventRequest {
+            event: event.to_string(),
+            target_trait: Some(trait_name.to_string()),
+            client_id: Some("ana".to_string()),
+            order: Some(RequestPlace { by: "k".to_string(), number, floor: 1 }),
+            ..Default::default()
+        };
+        let first = self.server.start("Work", request).unwrap();
+        self.settle(first);
+    }
+
+    fn settle(&mut self, first: orbital_core_runtime::embed::server::ServerProgress) {
+        use orbital_core_runtime::embed::server::ServerProgress;
+        let mut at = Some(first);
+        while let Some(progress) = at.take().or_else(|| self.server.next().map(|(_, progress)| progress.expect("nothing is refused"))) {
+            match progress {
+                ServerProgress::Await { flight, requests } if matches!(requests[0].request, IoRequest::Os { .. }) => self.held = Some((flight, requests[0].id)),
+                ServerProgress::Await { flight, requests } => {
+                    let replies = requests.iter().map(|p| orbital_core_runtime::resumable::IoReply { id: p.id, answer: self.host(&p.request) }).collect();
+                    at = Some(self.server.resume(flight, replies).unwrap());
+                }
+                ServerProgress::Done(response) => {
+                    let saw = response.emitted_events.iter().filter(|e| e.event == "SAW");
+                    self.seen.extend(saw.map(|e| value_to_json(e.payload.as_ref().unwrap())["title"].as_str().unwrap().to_string()));
+                }
+                ServerProgress::Queued { .. } => {}
+            }
+        }
+    }
+
+    fn host(&mut self, request: &IoRequest) -> IoAnswer {
+        let kept = |row: &serde_json::Value| from_json_value::<Value>(row).unwrap();
+        match request {
+            IoRequest::ReadRow { id, .. } if self.row["id"] == **id => IoAnswer::Row(Ok(kept(&self.row))),
+            IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
+            IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(vec![Arc::new(kept(&self.row))])),
+            IoRequest::WriteRows { .. } => IoAnswer::WriteUnsupported("one row at a time".to_string()),
+            IoRequest::CreateRow { data, .. } | IoRequest::WriteRow { data, .. } => {
+                for (field, value) in value_to_json(data).as_object().unwrap() {
+                    self.row[field.as_str()] = value.clone();
+                }
+                IoAnswer::Row(Ok(kept(&self.row)))
+            }
+            other => panic!("the test's host answers no {other:?}"),
+        }
+    }
+}
+
+/// [`read_after_a_save`] as a browser sends it: requests numbered by its client kernel, through the server's own door.
+/// Whether the read was answered while the save still waited on its host, and the titles it showed.
+fn numbered_read_after_a_save(saves: bool) -> (bool, Vec<String>) {
+    let server = orbital_core_runtime::embed::server::EmbeddedServer::new(save_then_read(saves), crate::support::SCHEDULER).unwrap();
+    crate::support::mount_session(&server, "Work", "ana");
+    let mut host = Numbered { server, row: json!({ "id": "n1", "title": "new" }), held: None, seen: Vec::new() };
+    host.send("Slow", "SLOW", 1);
+    let (flight, id) = host.held.take().expect("the save waits on its host");
+    host.send("View", "READ", 2);
+    let early = !host.seen.is_empty();
+    let reply = orbital_core_runtime::resumable::IoReply { id, answer: IoAnswer::Os(Err(OsError::new(OsErrorKind::Io, "held"))) };
+    let first = host.server.resume(flight, vec![reply]).unwrap();
+    host.settle(first);
+    (early, host.seen)
+}
+
+#[test]
+fn a_numbered_read_sent_after_a_save_sees_what_was_saved() {
+    assert_eq!(numbered_read_after_a_save(true), (false, vec!["slow".to_string()]));
+}
+
+#[test]
+fn control_a_numbered_read_sent_after_an_event_that_saves_nothing_is_answered_beside_it() {
+    assert_eq!(numbered_read_after_a_save(false), (true, vec!["new".to_string()]));
 }

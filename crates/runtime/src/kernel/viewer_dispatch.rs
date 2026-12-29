@@ -70,6 +70,16 @@ impl DispatchNameRef<'_> {
     pub(super) fn opens_a_page(self) -> bool {
         matches!(self, DispatchNameRef::Announce { .. } | DispatchNameRef::Mount { .. } | DispatchNameRef::Seeds)
     }
+
+    /// Whether the dispatch saves rows, itself or by what it leads to, as the program declares it.
+    pub(super) fn saves(self, declared: &orbital_core_base::client_origin::Saves) -> bool {
+        match self {
+            DispatchNameRef::Event { trait_name, event } => declared.step(trait_name, event),
+            DispatchNameRef::Tick { trait_name, tick } => declared.tick(trait_name, tick),
+            DispatchNameRef::Each { event } => declared.any_step(event),
+            DispatchNameRef::Announce { .. } | DispatchNameRef::Mount { .. } | DispatchNameRef::Seeds | DispatchNameRef::Kernel(_) => false,
+        }
+    }
 }
 
 impl DispatchName {
@@ -251,15 +261,15 @@ pub struct ViewerDispatch {
     pub(crate) held_back: Option<super::mount_barrier::HeldBack>,
     /// Held from the send until the run ends, so the lineage counts a queued dispatch as work still to come.
     pub(crate) _ticket: Option<super::mount_barrier::LineageTicket>,
-    /// A page opening's mark on its session's process, held as the ticket is.
-    pub(super) _opening: Option<super::owners::PageOpening>,
+    /// What keeps the session's later events behind this one, held as the ticket is.
+    pub(super) _keeps: Option<super::owners::KeepsOrder>,
 }
 
 impl ViewerDispatch {
     /// `start`, for the tab `client_id` in the route mount `lineage` (EXEC-SEED-7).
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, start: DispatchStart) -> Self {
         let _ticket = lineage.as_ref().map(|l| l.ticket());
-        ViewerDispatch { client_id, lineage, start, target: None, for_ask: None, origin: super::process::Origin::root(), sender: super::process::Sender::Waits, asked_by_host: None, scope: None, locale: None, completes_ask: false, held_back: None, _ticket, _opening: None }
+        ViewerDispatch { client_id, lineage, start, target: None, for_ask: None, origin: super::process::Origin::root(), sender: super::process::Sender::Waits, asked_by_host: None, scope: None, locale: None, completes_ask: false, held_back: None, _ticket, _keeps: None }
     }
 
     /// This dispatch sent by `sender`, a step that is part of `works`.

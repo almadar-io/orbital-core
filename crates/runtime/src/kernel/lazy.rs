@@ -163,6 +163,11 @@ fn joined(importer_file: &str, orb_ref: &str) -> String {
     }
 }
 
+/// The listens of every trait of an orbital not loaded yet.
+pub(super) fn pending_listens(program: &ProgramSnapshot) -> impl Iterator<Item = &orbital_core_base::schema::ListenDefinition> {
+    program.lazy_pending.iter().flat_map(|stub| &stub.traits).flat_map(|t| &t.listens)
+}
+
 /// The listens of the host-run traits this kernel does not hold: of an orbital not loaded yet, or left out of a client's
 /// program.
 pub(super) fn unheld_host_listens(program: &ProgramSnapshot) -> impl Iterator<Item = &orbital_core_base::schema::ListenDefinition> {

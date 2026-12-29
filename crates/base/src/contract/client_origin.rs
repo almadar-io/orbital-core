@@ -135,6 +135,10 @@ struct Part {
     any_emit: bool,
     /// It holds a server-site effect.
     server: bool,
+    /// It holds a `persist`.
+    saves: bool,
+    /// Events a server-site effect routes its answer to.
+    routed: Vec<String>,
 }
 
 impl Part {
@@ -184,9 +188,12 @@ impl Part {
                 if let Some(op) = head {
                     if op != "render-ui" && effect_site(op, &items[1..], residence) == RunsOn::Server {
                         self.server = true;
+                        self.saves |= op == "persist";
+                        items.iter().for_each(|item| routed_events(item, &mut self.routed));
                         return;
                     }
                 }
+                self.saves |= head == Some("persist");
                 let skip = match (head, items.get(1)) {
                     (Some("set"), Some(SExpression::String(target))) if target.starts_with("@entity") => {
                         // The browser holds what a step it runs writes, so a carried row keeps that field (seed_leg).
@@ -223,6 +230,20 @@ impl Part {
             }
             _ => {}
         }
+    }
+}
+
+/// The events the `emit` routes in `expr` name.
+fn routed_events(expr: &SExpression, out: &mut Vec<String>) {
+    match expr {
+        SExpression::Array(items) => items.iter().for_each(|item| routed_events(item, out)),
+        SExpression::Object(fields) => {
+            if let Some(SExpression::Object(routes)) = fields.get("emit") {
+                out.extend(routes.values().filter_map(SExpression::as_str).map(str::to_string));
+            }
+            fields.values().for_each(|value| routed_events(value, out));
+        }
+        _ => {}
     }
 }
 
@@ -615,34 +636,97 @@ pub fn client_origin(
 /// hold yet: what they would run is unknown, so a step they hear needs a server.
 pub fn steps_needing_server<'a>(traits: &[&TraitDefinition], residence: &Residence, unheld: impl Iterator<Item = &'a crate::schema::ListenDefinition>) -> HashMap<String, HashSet<String>> {
     let collected = collect(traits, residence);
-    let unheld: Vec<Heard> = unheld.map(|listen| Heard::of(listen, String::new())).collect();
-    let heard_unheld = |emitter: &str, part: &Part| {
-        unheld.iter().any(|listen| listen_source_matches(listen.source.as_ref(), emitter) && (part.any_emit || part.emits.contains(&listen.event)))
-    };
-    let mut needing = Reached::default();
+    let unheld = Unheld::of(unheld);
+    steps_leading_to(&collected, |trait_name, part| part.server || unheld.hears(trait_name, part), |trait_name, part, next| next.follow(trait_name, part, &collected))
+}
+
+/// The listens of traits the caller does not hold yet.
+struct Unheld(Vec<Heard>);
+
+impl Unheld {
+    fn of<'a>(listens: impl Iterator<Item = &'a crate::schema::ListenDefinition>) -> Self {
+        Unheld(listens.map(|listen| Heard::of(listen, String::new())).collect())
+    }
+
+    fn hears(&self, emitter: &str, part: &Part) -> bool {
+        self.0.iter().any(|listen| listen_source_matches(listen.source.as_ref(), emitter) && (part.any_emit || part.emits.contains(&listen.event)))
+    }
+}
+
+/// The steps `direct` holds for, and every step that leads to one of them by what `follow` reaches from it.
+fn steps_leading_to(collected: &Collected, direct: impl Fn(&str, &Part) -> bool, follow: impl Fn(&str, &Part, &mut Reached)) -> HashMap<String, HashSet<String>> {
+    let mut found = Reached::default();
     let mut led_from: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
     for (trait_name, steps) in &collected.steps {
         for (event, part) in steps {
-            if part.server || heard_unheld(trait_name, part) {
-                needing.reach(trait_name, event);
+            if direct(trait_name, part) {
+                found.reach(trait_name, event);
             }
             let mut next = Reached::default();
-            next.follow(trait_name, part, &collected);
+            follow(trait_name, part, &mut next);
             for reached in next.work {
                 led_from.entry(reached).or_default().push((trait_name.clone(), event.clone()));
             }
         }
     }
-    while let Some(step) = needing.work.pop() {
+    while let Some(step) = found.work.pop() {
         for (trait_name, event) in led_from.get(&step).into_iter().flatten() {
-            needing.reach(trait_name, event);
+            found.reach(trait_name, event);
         }
     }
     let mut by_trait: HashMap<String, HashSet<String>> = HashMap::new();
-    for (trait_name, event) in needing.reachable {
+    for (trait_name, event) in found.reachable {
         by_trait.entry(trait_name).or_default().insert(event);
     }
     by_trait
+}
+
+/// The steps and ticks that save rows: their own `persist` does, or one of a step they lead to by an emit or by the
+/// answer to an effect. What a viewer sends after one of them is handled after it (EXEC-CONC-8).
+#[derive(Debug, Clone, Default)]
+pub struct Saves {
+    steps: HashMap<String, HashSet<String>>,
+    ticks: HashMap<String, HashSet<String>>,
+}
+
+impl Saves {
+    /// `unheld` are the listens of traits the caller does not hold yet: what they would run is unknown, so a step they
+    /// hear may save.
+    pub fn of<'a>(traits: &[&TraitDefinition], residence: &Residence, unheld: impl Iterator<Item = &'a crate::schema::ListenDefinition>) -> Self {
+        let collected = &collect(traits, residence);
+        let unheld = Unheld::of(unheld);
+        let direct = |trait_name: &str, part: &Part| part.saves || unheld.hears(trait_name, part);
+        let follow = |trait_name: &str, part: &Part, next: &mut Reached| {
+            next.follow(trait_name, part, collected);
+            next.follow(trait_name, &Part { emits: part.routed.clone(), ..Part::default() }, collected);
+        };
+        let steps = steps_leading_to(collected, direct, follow);
+        let mut ticks: HashMap<String, HashSet<String>> = HashMap::new();
+        for def in traits {
+            for tick in def.ticks.iter().flatten() {
+                let part = tick_part(tick, residence);
+                let mut next = Reached::default();
+                follow(&def.name, &part, &mut next);
+                if direct(&def.name, &part) || next.work.iter().any(|(trait_name, event)| steps.get(trait_name).is_some_and(|events| events.contains(event))) {
+                    ticks.entry(def.name.clone()).or_default().insert(tick.name.to_string());
+                }
+            }
+        }
+        Saves { steps, ticks }
+    }
+
+    pub fn step(&self, trait_name: &str, event: &str) -> bool {
+        self.steps.get(trait_name).is_some_and(|events| events.contains(event))
+    }
+
+    pub fn tick(&self, trait_name: &str, tick: &str) -> bool {
+        self.ticks.get(trait_name).is_some_and(|ticks| ticks.contains(tick))
+    }
+
+    /// Whether any trait's step of `event` saves.
+    pub fn any_step(&self, event: &str) -> bool {
+        self.steps.values().any(|events| events.contains(event))
+    }
 }
 
 fn client_run(def: &TraitDefinition) -> bool {
@@ -1328,5 +1412,34 @@ mod tests {
     fn control_a_wildcard_listener_of_an_event_the_run_time_screen_has_no_arm_for_stays_internal() {
         let any = serde_json::json!({ "kind": "any" });
         assert_eq!(listener_of(serde_json::json!([]), serde_json::json!("@entity.screen"), any, "SETTLED"), None);
+    }
+
+    /// Which of `Form`'s steps save: `SAVE` persists, `ASK` routes its answer to `SAVE`, `TELL` emits `TOLD`, `IDLE` does nothing.
+    fn saving_steps(heard: &[&str]) -> Vec<&'static str> {
+        let step = |event: &str, effects: serde_json::Value| serde_json::json!({ "from": "idle", "to": "idle", "event": event, "effects": effects });
+        let form = def(serde_json::json!({ "name": "Form", "stateMachine": machine(serde_json::json!([
+            step("SAVE", serde_json::json!([["when", true, ["persist", "create", "Note", { "id": "n1" }]]])),
+            step("ASK", serde_json::json!([["os/getenv", "HOME", { "emit": { "success": "SAVE" } }]])),
+            step("TELL", serde_json::json!([["emit", "TOLD", {}]])),
+            step("IDLE", serde_json::json!([]))])) }));
+        let listens: Vec<crate::schema::ListenDefinition> =
+            heard.iter().map(|event| crate::json_value::from_json_value(&serde_json::json!({ "event": event, "triggers": "HEAR", "source": from_form() })).unwrap()).collect();
+        let saves = Saves::of(&[&form], &Residence::none(), listens.iter());
+        ["SAVE", "ASK", "TELL", "IDLE"].into_iter().filter(|event| saves.step("Form", event)).collect()
+    }
+
+    #[test]
+    fn a_step_saves_by_its_own_persist_or_by_the_step_its_answer_leads_to() {
+        assert_eq!(saving_steps(&[]), ["SAVE", "ASK"]);
+    }
+
+    #[test]
+    fn a_step_heard_by_a_trait_not_loaded_yet_may_save() {
+        assert_eq!(saving_steps(&["TOLD"]), ["SAVE", "ASK", "TELL"]);
+    }
+
+    #[test]
+    fn control_a_trait_not_loaded_yet_that_hears_another_event_changes_nothing() {
+        assert_eq!(saving_steps(&["OTHER"]), ["SAVE", "ASK"]);
     }
 }

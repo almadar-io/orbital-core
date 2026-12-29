@@ -214,6 +214,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: finding.
   Validate-preventable: yes (type system).
 - **G-ORBITAL-CORE-434** [mechanical] — Dispatch, intake, render and store hot paths allocate per event and deep-clone immutable data (Rust Guidelines 18): held rows, outcomes, the GpuTable base and legs are cloned instead of shared; lookups build a key `String` per call (`client_origin.rs:83`); step_io Arcs are built eagerly; instant canonicalization walks twice; `quiet_now` is computed per session pass; `pattern_props` re-walks subtrees per level. Fix: `Arc` sharing, borrowed or nested-map keys, lazy step_io, one-pass canonicalization from the declared shape, one mutating strip pass; measured on `p_086_*`. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R066). Open: (R066 remainder) with server legs, `ByTopology::of_legs` still deep-clones `DispatchLegs` and `ClientKernel::plan` clones legs (crates/runtime/src/client/client_kernel.rs); sharing needs an `Arc` in a serialized, TS-exported type (owner-decision). Kept store reads (crates/runtime/src/kernel/store_park.rs) are indexed by a hash of borrowed fields; predicates are not hashed because `Value` has no `Hash`. Prevention rung: none (cost; held by the P-086 meter and bench gate).
+  Occurrence 2026-12-29 (read): `row_owner` builds a new `Arc<str>` from a `&str` on each call and takes a program snapshot (`kernel/keyed_rows.rs:86-93`), and record reads call it each time (`kernel/owners/calls.rs:272`, `:277`). The owner name is a load-time fact.
   Remainder after 2026-12-22 (legs shared by Arc): `ClientKernel::plan` still copies `dispatch.server_legs` and the stateful leg once per plan; posting makes one copy while the plan is held.
   Pillar: none. Severity: medium.
   Root cause: OK8.
@@ -1248,6 +1249,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: finding.
   Validate-preventable: no.
 - **G-ORBITAL-CORE-789** [architectural] — A process decides from, or writes, a session's record it does not own (pillar 1, EXEC-DIST-17). Owner: orbital-core runtime. Occurrences, by reading, nothing run: (1) `kernel/drawing.rs` `row_hidden` judges a row from the held frame of a record the calling turn may not own; (2) the turn stepping a row writes the asking session's open set itself (`note_open`, called in `kernel/dispatch_run/units.rs`, table in `kernel/mount_ledger.rs`), so a mount delivery of the page just left, still queued in a row mailbox, can add an entry after `forget_open`; `@read` is still asked before anything is sent. Prevention rung: (3) a kernel test remounting between a row step and `note_open`.
+  Occurrence 2026-12-29 (read): remainder of pillar 1. A session trait has its own process id, but its state still lives in the session's one record: `ProcessRef::record` maps `Part(session, _)` to `Session(session)` (`kernel/process.rs:175-180`), so the trait's process does not own its state.
   Pillar: 1. Severity: medium.
   Root cause: one-off.
   Evidence: finding.
@@ -1294,7 +1296,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Validate-preventable: no.
 - **G-ORBITAL-CORE-798** [architectural] — A row given to a viewer is judged in places that cannot wait for a store, so an `@held` membership a store driver keeps is never answered there and the row is withheld from a member too (EXEC-STORE-4). Owner: orbital-core runtime. The asker's own copies of a saved row were cured on 2026-12-28: the saving step judges and may wait (`kernel/drawing.rs` `saves_refused`; seen on a real server, 464 refusals on a chat page). Left, by reading, nothing run: (1) a `per` row of its own process on a driver-kept entity read under `@held`: the seal of the answer and the page opening judge it in place (`kernel/view_record.rs` `frame_writes`, `cut_hidden_rows`, `withhold_hidden`), so its frames, states and emits are withheld; (2) the push of a watched row waits for its verdicts, then `watched_drawing` / `redrawn` judge its payload and `let`s again in place (`kernel/drawing.rs`, `kernel/live.rs`), so a member gets no drawing. No std or behaviors program has such a row (text scan 2026-12-28). Fix: the stepping run judges what it leaves, as it does its saves, and the opening of a page collects its rows and judges them in one read that may wait. Prevention: `step_tests/exec_store_held_driver.rs` with a `per` trait over a driver-kept entity; a type that lets only a run that can wait make a verdict. Severity: medium. Root cause: one-off. Pillar: 1. Evidence: finding. Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-806` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
+Next code: `G-ORBITAL-CORE-812` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
 
 - **G-ORBITAL-CORE-801** [architectural] — A press passed on to browser listeners posts its server leg only after the browser cascade has ended. Owner: orbital-core runtime (`kernel/client_leg.rs` `finish_begun_client_dispatch`, inside `reply.when_ready`). By reading, 2026-12-28, with the change of that day: a server trait draws a button, a server listener saves, a `[client]` listener also listens; if the browser listener's cascade parks, the save waits until it resumes, and if the cascade answers a dispatch error no leg is built and the save is never posted. No browser step that does either was found. Prevention rung: (3) a port test with a parking and a failing browser listener.
   Pillar: 2. Severity: medium.
@@ -2063,3 +2065,38 @@ Next code: `G-ORBITAL-CORE-806` (748 to 751, 755 and 756 are taken by drafts tha
   Evidence: finding.
   Validate-preventable: no.
 
+- **G-ORBITAL-CORE-806** [architectural] — A dispatch that saves holds back every later event of its session for as long as it runs, including a Cancel button of another trait while it waits on its host. Owner: orbital-core runtime (`kernel/owners/admission.rs:430`, `kernel/owners/host_door.rs:358-362`, `kernel/owners/mailbox.rs:455`, `:504-520`). `saves` marks the session mailbox `saving` when the dispatch is sent, and no `Dispatch` without `for_ask` is admitted until it ends; `Saves` counts a step whose persist comes only after a routed answer (`base/src/contract/client_origin.rs:696-715`), so the hold covers the whole host wait. The hold is per session, not per row or trait. One session queue did the same before. Reproduction (not run): a trait asks a slow service and persists on the answer; press another trait's Cancel while it waits. Prevention rung: (3) a kernel test with a host answer held open and a second trait's event, plus a control that saves nothing.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-807** [mechanical] — The load-time table of saving steps misses a save reached only through `program/dispatch`, so a read sent after it may run beside it (EXEC-CONC-8). Owner: orbital-core base (`base/src/contract/client_origin.rs:687-715` `Saves`, `Part::walk` at :183). `saves` is set by a `persist` head only, and `Saves::of` follows emits and routed answers; nothing follows the event `program/dispatch` names to the trait that persists. Reproduction (not run): a viewer step whose only write is a `program/dispatch` to a persisting trait, then a read. Prevention rung: (3) a unit test beside `a_step_saves_by_its_own_persist_or_by_the_step_its_answer_leads_to` (:1432).
+  Pillar: 2. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-808** [architectural] — A `proc` hold on a session's trait can delay that session's asked end until the hold is released. Owner: orbital-core runtime (`kernel/owners/proc_submit.rs:374-381`, `kernel/owners/mailbox.rs:1051-1067`, `:719-723`, `kernel/owners/admission.rs:371`). Mail queued at the held trait's process keeps an `Owed` with `part` set, so the session's `parts` stays above zero and `behind_open_end` keeps the end waiting. By reading this needs mail or a step waiting at the held process; a hold on an empty mailbox counts nothing. Reproduction (not run): `proc/submit` hold on `session-trait:<t>@<s>`, post to it, ask the session's end. Prevention rung: (3) a kernel test with that order and a release control.
+  Pillar: 1. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-809** [architectural] — When two saves of one row are answered at the same moment, the kernel notes them in the order it took the answers in, which need not be the store's order. Owner: orbital-core runtime (`kernel/dispatch_scope.rs:759-771` `note_saved`, `saved_since`; caller `kernel/source_handler.rs:115`). The later-taken answer counts as the newer row, so `saved_later` (:1485) can keep a stale copy. No store version or sequence is read. Reproduction (not run): answer two saves of one row in the reverse of their commit order. Prevention rung: (3) a kernel test answering them reversed.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-810** [mechanical] — A session's `saved_rows` grows until the session ends: one whole row per `(entity, instance row, id)` it saved, never removed. Owner: orbital-core runtime (`kernel/dispatch_scope.rs:203`, insert at :764; no other writer). Reproduction (not run): save many different rows in one session and count the record. Prevention rung: (3) a kernel test counting the record after rows are deleted or dropped.
+  Pillar: none. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-811** [architectural] — A click sent between a page's announcement and its seeds can run before the page's traits had their `INIT`. Owner: orbital-core runtime (`kernel/dispatch_run/entry.rs` `post_route_mount`; `kernel/owners/admission.rs`). The opening's mark sends the click through the session's own mailbox, but the seeds are not in it yet while the announcement's lineage settles, so the idle mailbox runs the click first. The same before the queue per trait. Reproduction (not run): a route page with a `$MOUNT` listener whose delivery waits on its host, and an event to a page trait sent meanwhile. Fix: the mailbox admits no later event while an opening is pending, but for the opening's own lineage and answers a turn waits for. Prevention rung: (3) that kernel test.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.

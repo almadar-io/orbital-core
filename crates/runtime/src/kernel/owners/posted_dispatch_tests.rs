@@ -295,7 +295,7 @@
     fn a_page_opening_marks_its_sessions_process_from_its_send_to_its_end() {
         let kernel = mounting_desk_on(true);
         let stream = kernel.open_session_stream("ana");
-        let opens = || kernel.owners.procs.with(&ProcessId::viewer("ana"), |proc| proc.opens_a_page()).unwrap_or(false);
+        let opens = || kernel.owners.procs.keeps_order(&ProcessId::viewer("ana"));
         assert!(!opens());
         let reply = kernel.post_route_mount(&kernel.host_turn(Some("ana")), desk_mount(Some("/desk")), None, None, super::super::viewer_dispatch::PostTo::Viewer);
         assert!(opens(), "a page opening waiting in its session's mailbox is not read as open");
@@ -305,13 +305,29 @@
         drop(stream);
     }
 
+    // The opening is over when its seeds are, not when it is announced: a run between the two still finds it open.
+    #[test]
+    fn a_page_opening_stays_open_between_its_announcement_and_its_seeds() {
+        let kernel = mounting_desk_on(true);
+        let stream = kernel.open_session_stream("ana");
+        let reply = kernel.post_route_mount(&kernel.host_turn(Some("ana")), desk_mount(Some("/desk")), None, None, super::super::viewer_dispatch::PostTo::Viewer);
+        let (tell, told) = std::sync::mpsc::channel();
+        let pool = Arc::clone(&kernel.owners);
+        kernel.post_process_run(ProcessId::viewer("ana"), Box::new(move |_| tell.send(pool.procs.keeps_order(&ProcessId::viewer("ana"))).unwrap()));
+        reply.wait().expect("the mount runs");
+        kernel.settle_host_work();
+        assert_eq!(told.recv(), Ok(true), "the opening was read as over before its seeds ran");
+        assert!(!kernel.owners.procs.keeps_order(&ProcessId::viewer("ana")));
+        drop(stream);
+    }
+
     #[test]
     fn control_other_work_of_the_session_opens_no_page() {
         let kernel = mounting_desk_on(true);
         let stream = kernel.open_session_stream("ana");
         let ana = ProcessId::viewer("ana");
         kernel.post_process_run(ana.clone(), Box::new(|_| {}));
-        assert_eq!(kernel.owners.procs.with(&ana, |proc| (proc.busy(), proc.opens_a_page())), Some((true, false)));
+        assert_eq!(kernel.owners.procs.with(&ana, |proc| (proc.busy(), proc.keeps_order())), Some((true, false)));
         kernel.settle_host_work();
         drop(stream);
     }

@@ -20,6 +20,8 @@ pub(super) struct BrowserFacts {
     pub(super) payload_reads: HashMap<(String, String), BrowserFields>,
     /// Why a client may send each (trait, event) it may send (G-CROSS-959).
     pub(super) origin: ClientOrigin,
+    /// The steps and ticks that save rows (EXEC-CONC-8).
+    pub(super) saves: orbital_core_base::client_origin::Saves,
     /// The traits with a declared step or tick whose leg runs over browser-stored rows (EXEC-DIST-6).
     store_traits: Result<HashSet<String>, String>,
 }
@@ -45,7 +47,10 @@ impl RuntimeKernel {
         }
         let payload_reads = payload_reads_of(program.trait_definitions.values());
         let store_traits = store_traits_of(program);
-        BrowserFacts { reads, writes, pattern_events: origin.pattern_events.clone(), payload_reads, origin, store_traits }
+        let traits: Vec<&TraitDefinition> = program.trait_definitions.values().map(|def| def.as_ref()).collect();
+        let residence = Residence::of_entities(program.entity_definitions.values()).with_operator_sites(Arc::clone(&program.operator_sites));
+        let saves = orbital_core_base::client_origin::Saves::of(&traits, &residence, super::lazy::pending_listens(program));
+        BrowserFacts { reads, writes, pattern_events: origin.pattern_events.clone(), payload_reads, origin, saves, store_traits }
     }
 
     /// Whether `event` on `trait_name` needs a server, itself or by a step its emits reach (EXEC-DIST-6). A trait this

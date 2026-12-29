@@ -41,7 +41,7 @@ pub use host_door::{HostSlot, StartClaim};
 pub use surface::{CallerScope, HostHandle, OwnerRunner};
 // crate paths
 pub(crate) use mailbox::{MessageKind, SentUnit, MAILBOX_BOUND};
-pub(in crate::kernel) use mailbox::PageOpening;
+pub(crate) use mailbox::KeepsOrder;
 pub(crate) use run::{contained, MailboxTurn};
 pub(crate) use parked::SessionCallTurn;
 pub(crate) use host_asks::{HostAnswering, LaterJoin, LaterParked};

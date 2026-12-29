@@ -445,6 +445,16 @@ impl Owed {
 }
 
 impl OwnerPool {
+    /// The mark of a page opening run in `to`, when that is a session's own process.
+    pub(in crate::kernel) fn opening_of(&self, to: &ProcessId) -> Option<KeepsOrder> {
+        matches!(to, ProcessId::Session(_)).then(|| self.procs.in_turn(to))
+    }
+
+    /// The mark of a dispatch of `session` that saves rows in another process.
+    pub(super) fn saves_beside(self: &Arc<Self>, session: &ProcessId) -> KeepsOrder {
+        KeepsOrder::Saves { _open: SaveOpen { pool: Arc::downgrade(self), slot: self.procs.marked(session, |proc| proc.saving += 1) } }
+    }
+
     /// `owed` is the hold of a turn parked on an ask that does not hold its process: the session's end abandons it, so
     /// it does not wait for it. [`Self::owed_runs`] once its rest goes back to the mailbox.
     pub(super) fn owed_parks(&self, owed: &mut Option<Owed>) {
@@ -480,9 +490,35 @@ impl Drop for Owed {
     }
 }
 
-/// A page opening not yet over ([`Proc::open_page`]).
-pub(in crate::kernel) struct PageOpening {
-    _mark: Arc<()>,
+/// What a session's later events are kept behind until its run has ended: held by the dispatch itself.
+pub(crate) enum KeepsOrder {
+    /// It waits or runs in the session's own mailbox, which keeps what follows it there in order: a page opening, or an
+    /// event that was itself sent behind something.
+    InTurn { _mark: Arc<()> },
+    /// It saves rows in a process beside the session's own: what the viewer sends after it waits in the session's mailbox
+    /// for its end.
+    Saves { _open: SaveOpen },
+}
+
+/// One running dispatch of the session that saves rows ([`Proc::saving`]).
+pub(crate) struct SaveOpen {
+    pool: std::sync::Weak<OwnerPool>,
+    slot: Arc<Slot>,
+}
+
+impl Drop for SaveOpen {
+    fn drop(&mut self) {
+        let over = {
+            let mut proc = self.slot.proc.lock();
+            proc.saving -= 1;
+            proc.saving == 0
+        };
+        if let Some((pool, session)) = self.pool.upgrade().zip(self.slot.session.as_deref()).filter(|_| over) {
+            let session = ProcessId::viewer(session);
+            pool.wake_process(&session);
+            pool.rest(&session);
+        }
+    }
 }
 
 /// One message in a mailbox, and the hold it keeps on the session it works for when the mailbox is another process's.
@@ -545,8 +581,10 @@ pub(super) struct Proc {
     owed: usize,
     /// How many of `owed` are work of the session's own traits.
     parts: usize,
-    /// Shared with every page opening of the session that is not over; made by the first.
-    opening: Option<Arc<()>>,
+    /// Shared with every dispatch in this session's own mailbox whose followers stay behind it; made by the first.
+    in_turn: Option<Arc<()>>,
+    /// The session's running dispatches that save rows in another process: no dispatch of this mailbox runs meanwhile.
+    pub(super) saving: usize,
     /// Every stream of the session has dropped, so its end is wanted once it is owed nothing (EXEC-DIST-9). Set under the
     /// session-lives lock beside the fact it mirrors.
     end_wanted: bool,
@@ -581,13 +619,13 @@ pub(super) struct Slot {
 
 impl Proc {
     fn new() -> Self {
-        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), held: 0, hold_waiters: None, parked: Vec::new(), host_parks: Vec::new(), dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0, kept: false, owed: 0, parts: 0, opening: None, end_wanted: false, quiet_asked: false, looked: false, frame: None, driver: None }
+        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), held: 0, hold_waiters: None, parked: Vec::new(), host_parks: Vec::new(), dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0, kept: false, owed: 0, parts: 0, in_turn: None, saving: 0, end_wanted: false, quiet_asked: false, looked: false, frame: None, driver: None }
     }
 
     /// Empty a kept mailbox that holds and runs nothing, to what a mailbox made anew holds. Its wake count moves on, so a
     /// reader that looked before sees its facts are stale; a runnable still holding its rank cell reads the last rank.
     fn empty(&mut self) {
-        let Proc { queue, ahead, opener_mail, queued, pass_sent_ns, rank, held, hold_waiters, parked, host_parks, dead: _, instances, waits, seq, answering, asking, starting, created, monitors, holds_made, wakes, kept: _, owed: _, parts: _, opening: _, end_wanted: _, quiet_asked, looked, frame, driver } = self;
+        let Proc { queue, ahead, opener_mail, queued, pass_sent_ns, rank, held, hold_waiters, parked, host_parks, dead: _, instances, waits, seq, answering, asking, starting, created, monitors, holds_made, wakes, kept: _, owed: _, parts: _, in_turn: _, saving: _, end_wanted: _, quiet_asked, looked, frame, driver } = self;
         *frame = None;
         *driver = None;
         *quiet_asked = false;
@@ -663,14 +701,9 @@ impl Proc {
         self.held > 0 || self.asking > 0
     }
 
-    /// The mark a page opening of the session whose mailbox this is carries from its send until its run ends.
-    pub(super) fn open_page(&mut self) -> PageOpening {
-        PageOpening { _mark: Arc::clone(self.opening.get_or_insert_with(Default::default)) }
-    }
-
-    /// Whether a page opening of the session waits, runs or is parked.
-    pub(super) fn opens_a_page(&self) -> bool {
-        self.opening.as_ref().is_some_and(|mark| Arc::strong_count(mark) > 1)
+    /// Whether an event of the session sent now stays behind one sent before it ([`KeepsOrder`]).
+    pub(super) fn keeps_order(&self) -> bool {
+        self.saving > 0 || self.in_turn.as_ref().is_some_and(|mark| Arc::strong_count(mark) > 1)
     }
 
     /// Whether a trait of the session whose mailbox this is has work queued, running or parked.
@@ -830,6 +863,37 @@ impl Procs {
         self.map.read().get(id).cloned()
     }
 
+    /// Whether an event of session `id` sent now stays behind one sent before it.
+    pub(super) fn keeps_order(&self, id: &ProcessId) -> bool {
+        self.slot(id).is_some_and(|slot| slot.proc.lock().keeps_order())
+    }
+
+    /// The mark of a dispatch sent to session `id`'s own mailbox, whose followers stay behind it.
+    pub(super) fn in_turn(&self, id: &ProcessId) -> KeepsOrder {
+        let mut mark = None;
+        self.marked(id, |proc| mark = Some(Arc::clone(proc.in_turn.get_or_insert_with(Default::default))));
+        KeepsOrder::InTurn { _mark: mark.unwrap_or_default() }
+    }
+
+    /// `note` on session `id`'s mailbox, made at rest when it has none, and that mailbox: a fact about other work leaves it
+    /// as much at rest as it was.
+    fn marked(&self, id: &ProcessId, mut note: impl FnMut(&mut Proc)) -> Arc<Slot> {
+        loop {
+            let slot = match self.slot(id) {
+                Some(slot) => slot,
+                None => Arc::clone(self.map.write().entry(id.clone()).or_insert_with(|| Slot::resting(id, false))),
+            };
+            let mut proc = slot.proc.lock();
+            if !proc.dead {
+                note(&mut proc);
+                drop(proc);
+                return slot;
+            }
+            drop(proc);
+            self.forget(id, &slot);
+        }
+    }
+
     /// Whether a trait of session `id` has work queued, running or parked, though the session's own mailbox is at rest.
     pub(super) fn traits_at_work(&self, id: &ProcessId) -> bool {
         self.slot(id).is_some_and(|slot| slot.proc.lock().traits_at_work())
@@ -906,7 +970,7 @@ impl Procs {
         let slot = self.slot(id)?;
         let mut proc = slot.proc.lock();
         // A vacant mailbox is looked at again only when it is one to forget: ended, and owed nothing any more.
-        if proc.dead || (slot.vacant() && (proc.kept || proc.owed > 0)) || proc.busy() {
+        if proc.dead || (slot.vacant() && (proc.kept || proc.owed > 0 || proc.keeps_order())) || proc.busy() {
             return None;
         }
         // Read after the mailbox was seen to rest, under its lock: a stream that drops from here on finds it resting.
@@ -914,7 +978,7 @@ impl Procs {
         if !proc.idle() {
             return rested;
         }
-        if proc.kept || proc.owed > 0 {
+        if proc.kept || proc.owed > 0 || proc.keeps_order() {
             proc.empty();
             slot.set_vacant(true);
             return rested;

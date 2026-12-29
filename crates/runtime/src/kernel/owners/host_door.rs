@@ -352,11 +352,14 @@ impl crate::kernel::Turn<'_> {
         let programs = named.is_some_and(|name| self.kernel().program_wide(name) && self.kernel().owner_of_instance(name, row, Some(&viewer)) == ProcessId::Program);
         let mut to = if programs { ProcessId::Program } else { self.kernel().viewer_process(named.map(|name| (name, row)), &viewer) };
         dispatch.for_ask = self.answers_a_parked_ask().or_else(|| self.answering_for(pool, &to));
-        // A page opening is the session's own process's work, and an event sent after it is heard after it.
-        let opening = self.running_in_pool().is_some_and(|running| running == own);
-        if dispatch.for_ask.is_none() && !opening && matches!(to, ProcessId::Part(..)) && self.answering_for(pool, &own).is_none() && pool.procs.with(&own, |proc| proc.opens_a_page()).unwrap_or(false) {
+        // An event sent after a page opening or a save is heard after it: it waits its turn in the session's own mailbox.
+        // The message a host's request is opened in only opens it: what it sends is the viewer's.
+        let inside = self.own_mailbox().is_some_and(|mailbox| mailbox.process == own && !mailbox.kind.is_host_run());
+        let behind = dispatch.for_ask.is_none() && !inside && to != own && self.answering_for(pool, &own).is_none() && pool.procs.keeps_order(&own);
+        if behind {
             to = own.clone();
         }
+        let saves = !behind && dispatch.start.name().saves(&self.kernel().browser_facts().saves);
         dispatch.asked_by_host = dispatch.asked_by_host.or_else(|| self.parked_asker_host());
         if dispatch.for_ask.is_none() {
             if let Some(refused) = self.refuse_wait_on_answering(pool, &to) {
@@ -370,9 +373,11 @@ impl crate::kernel::Turn<'_> {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, viewer = %viewer, to = %to.spelled(), "owner:viewer-dispatch");
         let how = self.deposit_for(pool, &to);
         dispatch.join_waited(&self.origin());
-        if to == own && dispatch.start.name().opens_a_page() {
-            dispatch._opening = Some(pool.procs.with_or_new(&own, |proc| proc.open_page()));
-        }
+        dispatch._keeps = match to == own {
+            true if behind || saves || dispatch.start.name().opens_a_page() => Some(pool.procs.in_turn(&own)),
+            false if saves => Some(pool.saves_beside(&own)),
+            _ => None,
+        };
         Ok(pool.send_dispatch(&super::viewer_dispatch::Resend { to, viewer: viewer.to_string(), thread }, dispatch, how))
     }
 

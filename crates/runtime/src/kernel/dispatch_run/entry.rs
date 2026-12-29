@@ -202,6 +202,8 @@ impl RuntimeKernel {
             let row = entity_id;
             as_asked(DispatchStart::new(DispatchName::Announce { route: route_name }, move |turn| turn.start_dispatch_announce(announced, row.as_deref())))
         };
+        // The opening is over when its seeds are, not when it is announced: its mark is taken before the announcement can end.
+        let keeps = by.thread_session().or_else(|| by.thread_asker()).and_then(|viewer| self.owners.opening_of(&crate::kernel::process::ProcessId::viewer(&viewer)));
         let announce = post(announcing_start, Some(Arc::clone(&announce_lineage)));
         match announce.resend.clone() {
             Some(resend) => {
@@ -213,6 +215,7 @@ impl RuntimeKernel {
                 waiting.origin = by.origin();
                 let origin = waiting.origin.clone();
                 let op = by.thread_op();
+                let keeps = keeps.filter(|_| matches!(resend.to, crate::kernel::process::ProcessId::Session(_)));
                 announce.when_ready(move |announced| {
                     let announced = match announced {
                         Err(error) => return outer.send(Err(error)),
@@ -223,6 +226,7 @@ impl RuntimeKernel {
                         drop(window);
                         let mut dispatch = ViewerDispatch::new(client_id, lineage, seeding).in_locale(locale.as_deref());
                         dispatch.origin = origin;
+                        dispatch._keeps = keeps;
                         pool.resend(&resend, dispatch).when_ready(move |seeded| {
                             outer.send(seeded.map(|seeded| announced.into_iter().chain(seeded).collect()));
                         });

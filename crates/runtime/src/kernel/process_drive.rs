@@ -170,7 +170,7 @@ pub(crate) enum ReplyTo {
     /// A store driver's pass: its call lands, parks or fails.
     StorePass(super::store_park::StoreCall),
     /// A viewer's dispatch sent to its session's owner (P5-3): its caller waits on the result.
-    Viewer { reply: ViewerReplyTo, thread: ViewerThread, _ticket: Option<super::mount_barrier::LineageTicket>, _opening: Option<super::owners::PageOpening> },
+    Viewer { reply: ViewerReplyTo, thread: ViewerThread, _ticket: Option<super::mount_barrier::LineageTicket>, _keeps: Option<super::owners::KeepsOrder> },
     /// A unit another owner called this kernel for (P-058 L2): its caller waits on the answer.
     Called(CalledAnswer),
     /// A host's answer's route (P-058 L3).
@@ -459,14 +459,14 @@ impl RuntimeKernel {
         let program = self.owners.program().upgrade();
         let on = program.as_deref().unwrap_or(self);
         let entered = message.carrying(on.viewer_turn(&thread));
-        let ViewerDispatch { client_id, lineage, start, _ticket, _opening, asked_by_host, locale, scope, .. } = dispatch;
+        let ViewerDispatch { client_id, lineage, start, _ticket, _keeps, asked_by_host, locale, scope, .. } = dispatch;
         let _chain = entered.in_lineage(lineage.clone());
         let scope = match scope {
             Some(shared) => HeldScope::Entry(shared),
             None => HeldScope::Runner(runner.scope(AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage, session: thread.context.session_held().cloned() })),
         };
         let _serving = entered.serving(scope.handle());
-        let mut held = self.held(runner, ReplyTo::Viewer { reply, thread, _ticket, _opening }, scope, asked_by_host);
+        let mut held = self.held(runner, ReplyTo::Viewer { reply, thread, _ticket, _keeps }, scope, asked_by_host);
         let locale = locale.or_else(|| entered.thread_context().locale().cloned());
         held.locale = locale.clone();
         let _locale = match locale.as_deref().map(|locale| entered.enter_locale(Some(locale))).transpose() {
@@ -664,10 +664,10 @@ impl RuntimeKernel {
                 }
             },
             // A viewer's dispatch's scope ends before its caller hears the result, as it does when the caller drives it.
-            Some(ReplyTo::Viewer { reply, thread, _ticket, _opening }) => {
+            Some(ReplyTo::Viewer { reply, thread, _ticket, _keeps }) => {
                 drop(held);
                 // Over before its caller hears it: what the caller sends next is not behind it any more.
-                drop(_opening);
+                drop(_keeps);
                 reply.send(result);
                 drop((thread, _ticket));
             }

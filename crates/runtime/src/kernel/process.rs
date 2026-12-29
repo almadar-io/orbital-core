@@ -90,10 +90,6 @@ impl ProcessId {
         }
     }
 
-    pub(crate) fn is_session(&self) -> bool {
-        matches!(self, ProcessId::Session(_))
-    }
-
     pub(crate) fn is_store_call(&self) -> bool {
         matches!(self, ProcessId::StoreCall(_))
     }

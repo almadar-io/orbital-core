@@ -426,6 +426,8 @@ impl OwnerPool {
                 && self.admits_under_hold(proc, message)
                 && match message {
                     OwnerMessage::Completion(completion) => facts.is_none_or(|facts| facts.of(completion) == Some(false)),
+                    // What the viewer sends after a save is handled after it (EXEC-CONC-8); an answer it waits for is not.
+                    OwnerMessage::Dispatch(_) => proc.saving == 0 || message.for_ask().is_some(),
                     // Host work waiting for its process runs after an end of its session already sent, which a mount it
                     // carries then revives (EXEC-DIST-9).
                     OwnerMessage::HostRun { .. } => proc.starting == 0 && !proc.messages().any(|message| matches!(message, OwnerMessage::EndSession { if_quiet: false, .. })),
