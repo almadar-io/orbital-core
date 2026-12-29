@@ -234,15 +234,22 @@ mod tests {
     }
 
     #[test]
+    fn a_core_at_language_two_is_read() {
+        let tmp = Tmp::new("at-two");
+        install_core(&tmp.0, "11.6.0", "2.0.0");
+        assert_eq!(load_language_data(&tmp.0, &tmp.0.join("store")).unwrap().language, "2.0.0");
+    }
+
+    #[test]
     fn a_core_language_this_kernel_does_not_read_is_incompatible_naming_both() {
         let tmp = Tmp::new("range");
-        install_core(&tmp.0, "10.1.0", "2.0.0");
+        install_core(&tmp.0, "10.1.0", "1.6.9");
         let err = load_language_data(&tmp.0, &tmp.0.join("store")).unwrap_err();
         assert_eq!(err.code(), "ORB_LANGUAGE_DATA_INCOMPATIBLE");
         assert!(!err.needs_install());
         let msg = err.to_string();
         assert!(
-            msg.contains("@almadar/core@10.1.0") && msg.contains("2.0.0") && msg.contains(LANGUAGE_READS),
+            msg.contains("@almadar/core@10.1.0") && msg.contains("1.6.9") && msg.contains(LANGUAGE_READS),
             "{msg}"
         );
     }
@@ -498,7 +505,7 @@ mod tests {
         assert!(!err.needs_install());
         assert!(err.to_string().contains("zz/not-implemented"), "{err}");
         let mut v: Value = orbital_core_base::json_value::from_json_str(&bundle("^1.9", "-")).unwrap();
-        v["core"]["language"] = json!("2.0.0");
+        v["core"]["language"] = json!("1.6.9");
         let err = parse_language_bundle(&v.to_string(), "17.12.0").unwrap_err();
         assert_eq!(err.code(), "ORB_LANGUAGE_DATA_INCOMPATIBLE");
         assert!(err.to_string().contains(LANGUAGE_READS), "{err}");
