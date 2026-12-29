@@ -3,7 +3,7 @@
 use super::*;
 
 /// An emit named by a config knob (`emits { @config.<knob> }`) goes out under the knob's value, so listens hear it.
-fn resolve_emit_event(event: String, ctx: &BindingContext) -> Result<String, EvalError> {
+pub(super) fn resolve_emit_event(event: String, ctx: &BindingContext) -> Result<String, EvalError> {
     if orbital_core_base::schema::types::config_ref_event_knob(&event).is_none() {
         return Ok(event);
     }

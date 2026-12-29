@@ -232,6 +232,11 @@ impl crate::kernel::Turn<'_> {
     /// A trait's `@entity` with its frame found under `key`.
     fn read_entity_under(&self, key: &str, trait_name: &str, entity_type: &str, entity_id: &str) -> SharedEntity {
         self.stamp_new_instance(key, trait_name, entity_type, entity_id);
+        self.held_entity_under(key, trait_name, entity_type, entity_id)
+    }
+
+    /// [`Self::read_entity_under`] as held now: a new instance is not stamped, so nothing of it is written.
+    pub(super) fn held_entity_under(&self, key: &str, trait_name: &str, entity_type: &str, entity_id: &str) -> SharedEntity {
         let frame = self.with_frames(trait_name, entity_id, |frames| frames.get_at(key, entity_id).cloned()).unwrap_or_default();
         let entity = self.unframed_entity_under(key, trait_name, entity_type, entity_id).merged(&frame);
         if self.kernel().shared_intrinsic_fields(entity_type).is_some() {

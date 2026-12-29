@@ -192,106 +192,54 @@ fn control_an_embedded_trait_never_writes_main_but_stays_spliceable() {
     assert!(core.trait_content.contains_key("Child"));
 }
 
-fn await_row(
-    request: &str,
-    event: &str,
-    from: &str,
-    trait_name: &str,
-    slot: &str,
-) -> orbital_core_base::ir::types::AwaitRenderRow {
-    from_json_value::<orbital_core_base::ir::types::AwaitRender>(&(serde_json::json!({
-        "trait": trait_name, "slot": slot, "skeleton": { "shape": { "variant": "list", "rows": 3 } }
-    })))
-    .map(|r| orbital_core_base::ir::types::AwaitRenderRow {
-        request_trait: request.into(),
-        event: event.into(),
-        from: Some(vec![from.into()]),
-        trait_name: r.trait_name,
-        slot: r.slot,
-        skeleton: r.skeleton,
-    })
-    .unwrap()
-}
-
-fn awaiting(trait_name: &str, event: &str, from: &str) -> crate::kernel::AwaitingTrait {
+fn awaiting(slots: &[(&str, &str)]) -> crate::kernel::AwaitingTrait {
     crate::kernel::AwaitingTrait {
-        trait_name: trait_name.into(),
-        event: event.into(),
-        from: from.into(), renders: Vec::new(),
+        trait_name: "Second".into(),
+        event: "LOAD".into(),
+        from: "idle".into(),
+        renders: slots
+            .iter()
+            .map(|(trait_name, slot)| crate::kernel::AwaitedDrawing {
+                trait_name: (*trait_name).into(),
+                slot: (*slot).into(),
+                drawing: from_json_value(&serde_json::json!({ "type": "data-table", "isLoading": true })).unwrap(),
+            })
+            .collect(),
     }
 }
 
 fn skeleton_core() -> ClientCore {
     let mut core = ClientCore::new(peer_main_schema(), None, crate::support::SCHEDULER);
     core.init_all_traits_blocking();
-    core.set_await_renders(vec![
-        await_row("Second", "LOAD", "idle", "Second", "main"),
-        await_row("Second", "LOAD", "idle", "Child", "main"),
-        await_row("Second", "LOAD", "idle", "Second", "sidebar"),
-        await_row("Second", "LOAD", "idle", "Second", "modal"),
-    ]);
     core.set_awaiting_motion(Some(std::time::Duration::from_millis(300)));
     core
 }
 
 #[test]
-fn a_predicted_skeleton_shows_after_the_busy_delay_and_clears_when_the_dispatch_settles() {
+fn an_awaited_drawing_shows_after_the_busy_delay_and_clears_when_the_dispatch_settles() {
     let mut core = skeleton_core();
     let t0 = web_time::Instant::now();
     let token = core
-        .begin_awaiting(&[awaiting("Second", "LOAD", "idle")], t0)
-        .expect("predicted");
-    assert!(
-        core.awaiting_main_contents(t0).is_empty(),
-        "nothing before the busy delay"
-    );
+        .begin_awaiting(&[awaiting(&[("Second", "main"), ("Child", "main"), ("Second", "sidebar"), ("Second", "modal")])], t0)
+        .expect("drawn");
+    assert!(core.awaiting_main_contents(t0).is_empty(), "nothing before the busy delay");
     let later = t0 + std::time::Duration::from_millis(301);
     let main = core.awaiting_main_contents(later);
-    assert_eq!(
-        main.len(),
-        1,
-        "the embedded Child is its host's frame, not a main writer"
-    );
-    assert_eq!(
-        (main[0].pattern.as_str(), main[0].source_trait.as_deref()),
-        ("skeleton", Some("Second"))
-    );
-    assert!(
-        core.trait_content_with_awaiting(later)
-            .contains_key("Child"),
-        "the embedded frame gets it"
-    );
-    assert!(core.awaiting_slot_content("sidebar", later).is_some());
-    assert!(
-        core.awaiting_slot_content("modal", later).is_none(),
-        "a portal slot never opens for a skeleton"
-    );
+    assert_eq!(main.len(), 1, "the embedded Child is its host's frame, not a main writer");
+    assert_eq!((main[0].pattern.as_str(), main[0].source_trait.as_deref()), ("data-table", Some("Second")));
+    assert!(core.trait_content_with_awaiting(later).contains_key("Child"), "the embedded frame gets it");
+    assert_eq!(core.awaiting_slot_content("sidebar", later).map(|c| c.pattern).as_deref(), Some("data-table"));
+    assert!(core.awaiting_slot_content("modal", later).is_none(), "a portal slot never opens for one");
     core.end_awaiting(token);
     assert!(core.awaiting_main_contents(later).is_empty());
 }
 
 #[test]
-fn control_no_skeleton_when_the_theme_turns_them_off_or_nothing_is_predicted() {
+fn control_no_awaited_drawing_when_the_theme_turns_them_off_or_nothing_is_drawn() {
     let mut core = skeleton_core();
-    assert!(core
-        .begin_awaiting(
-            &[awaiting("Second", "SAVE", "idle")],
-            web_time::Instant::now()
-        )
-        .is_none());
-    assert!(core
-        .begin_awaiting(
-            &[awaiting("Second", "LOAD", "busy")],
-            web_time::Instant::now()
-        )
-        .is_none());
+    assert!(core.begin_awaiting(&[awaiting(&[])], web_time::Instant::now()).is_none());
     core.set_awaiting_motion(None);
-    assert!(core
-        .begin_awaiting(
-            &[awaiting("Second", "LOAD", "idle")],
-            web_time::Instant::now()
-        )
-        .is_none());
+    assert!(core.begin_awaiting(&[awaiting(&[("Second", "main")])], web_time::Instant::now()).is_none());
 }
 
 fn two_page_schema() -> OrbitalSchema {

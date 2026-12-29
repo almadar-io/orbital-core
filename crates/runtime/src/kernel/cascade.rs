@@ -380,7 +380,7 @@ impl crate::kernel::Turn<'_> {
 
     /// EXEC-QUEUE-15: a browser-run trait a route page places hears a listen only while that page is the turn's session's
     /// page. A server-run trait is held to no page on any kernel: the server serves every page, and the browser only relays it.
-    fn on_open_page(&self, event: &str, listeners: Vec<crate::listener::ListenerInfo>) -> Vec<crate::listener::ListenerInfo> {
+    pub(super) fn on_open_page(&self, event: &str, listeners: Vec<crate::listener::ListenerInfo>) -> Vec<crate::listener::ListenerInfo> {
         if event == crate::effects::response::LifecycleEvent::Mount.as_str() || event == orbital_core_base::bus_event::UNMOUNT_EVENT {
             return listeners;
         }

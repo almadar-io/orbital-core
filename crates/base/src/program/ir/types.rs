@@ -146,31 +146,6 @@ impl OirModule {
         Ok(())
     }
 
-    /// Every transition's `await_render`, flattened in trait and transition order.
-    pub fn await_render_rows(&self) -> Vec<AwaitRenderRow> {
-        let mut rows = Vec::new();
-        for t in &self.traits {
-            for tr in &t.transitions {
-                let from = match &tr.from {
-                    OirTransitionFrom::Single(s) => Some(vec![s.clone()]),
-                    OirTransitionFrom::Multiple(states) => Some(states.clone()),
-                    OirTransitionFrom::Any => None,
-                };
-                for r in &tr.await_render {
-                    rows.push(AwaitRenderRow {
-                        request_trait: t.name.clone(),
-                        event: tr.event.clone(),
-                        from: from.clone(),
-                        trait_name: r.trait_name.clone(),
-                        slot: r.slot.clone(),
-                        skeleton: r.skeleton.clone(),
-                    });
-                }
-            }
-        }
-        rows
-    }
-
     /// The page the app opens on: the first one declared `[initial]`, else the first declared.
     pub fn initial_page(&self) -> Option<&OirPage> {
         initial_of(&self.pages, |p| p.is_initial)
@@ -371,9 +346,8 @@ pub use shape::{
 pub use union_arms::{field_union_arm_collision, payload_union_arm_collision, union_arm_collision, UnionArmCollision};
 pub use traits::{OirDispatchMode, OirEvent, OirState, OirTrait, OirTraitSource};
 pub use transition::{
-    await_render_rows_from_resolved, AwaitRender, AwaitRenderRow, OirEmit, OirEventScope, OirGuard,
-    OirInterval, OirListener, OirPayloadField, OirTick, OirTransition, OirTransitionFrom,
-    SkeletonNode, SkeletonShape, SKELETON_VARIANTS,
+    OirEmit, OirEventScope, OirGuard, OirInterval, OirListener, OirPayloadField, OirTick, OirTransition,
+    OirTransitionFrom,
 };
 pub use value::{
     invoked_services_in, OirConfigSchema, OirIdMap, OirMetadata, OirObject, OirTypeMap, OirValue,

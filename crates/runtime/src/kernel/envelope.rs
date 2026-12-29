@@ -117,9 +117,14 @@ impl crate::kernel::Turn<'_> {
     /// The context a listen's `with` mapping is evaluated in: the emitted payload, the dispatch's instant and, when a
     /// step emitted it, that step's `@user` and `@entity`; the language and its texts are the dispatch's, as in a step.
     pub(super) fn listen_mapping_context(&self, source_payload: &Value, facts: Option<&ListenFacts<'_>>) -> BindingContext {
+        self.mapping_context(source_payload, facts.map(|facts| (facts.user, facts.emitted_by.entity_data.to_value())))
+    }
+
+    /// [`Self::listen_mapping_context`] over the emitter's `@user` and `@entity`.
+    pub(super) fn mapping_context(&self, source_payload: &Value, emitter: Option<(&Value, Value)>) -> BindingContext {
         let builder = BindingContextBuilder::new().payload(source_payload.clone()).now(self.entry_ms() as f64);
-        let mut ctx = match facts {
-            Some(facts) => builder.user(facts.user.clone()).entity(facts.emitted_by.entity_data.to_value()).build(),
+        let mut ctx = match emitter {
+            Some((user, entity)) => builder.user(user.clone()).entity(entity).build(),
             None => builder.build(),
         };
         self.apply_viewer_i18n(&mut ctx);

@@ -1,6 +1,5 @@
 //! Transitions and what they carry: guards, ticks, listeners and emits.
 
-use crate::json_value::from_json_value;
 use super::*;
 
 /// Transition definition
@@ -19,122 +18,6 @@ pub struct OirTransition {
     /// Effects to execute (S-expressions)
     #[serde(default)]
     pub effects: Vec<crate::ir::expr::OirExpr>,
-    /// Predicted renders this transition's server effects lead to (awaiting-server
-    /// skeletons). Computed by orbital-compiler from the resolved schema; never authored.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub await_render: Vec<AwaitRender>,
-}
-
-/// One `await_render` prediction keyed by the dispatch that leads to it: while the server leg of
-/// `request_trait` taking `event` from one of `from` (any state when `None`) is in flight, `trait`'s
-/// empty `slot` shows `skeleton`. The table a native shell embeds (the web reads the same
-/// predictions off each transition).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AwaitRenderRow {
-    pub request_trait: String,
-    pub event: String,
-    pub from: Option<Vec<String>>,
-    #[serde(rename = "trait")]
-    pub trait_name: String,
-    pub slot: String,
-    pub skeleton: SkeletonNode,
-}
-
-/// The same rows read off a resolved schema (`orb resolve` output, whose transitions carry the
-/// compiler's `awaitRender`), for hosts that run on the schema rather than OIR (the desktop
-/// clients). A transition without predictions contributes nothing; an unreadable prediction is
-/// skipped with a warning, never guessed.
-pub fn await_render_rows_from_resolved(resolved: &serde_json::Value) -> Vec<AwaitRenderRow> {
-    let mut rows = Vec::new();
-    let orbitals = resolved
-        .get("orbitals")
-        .and_then(serde_json::Value::as_array);
-    for trait_value in orbitals
-        .into_iter()
-        .flatten()
-        .filter_map(|o| o.get("traits")?.as_array())
-        .flatten()
-    {
-        let Some(name) = trait_value.get("name").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let transitions = trait_value
-            .get("stateMachine")
-            .and_then(|sm| sm.get("transitions"))
-            .and_then(serde_json::Value::as_array);
-        for transition in transitions.into_iter().flatten() {
-            let Some(renders) = transition.get("awaitRender") else {
-                continue;
-            };
-            let renders: Vec<AwaitRender> = match from_json_value(renders) {
-                Ok(renders) => renders,
-                Err(error) => {
-                    tracing::warn!(trait_name = %name, %error, "unreadable awaitRender skipped");
-                    continue;
-                }
-            };
-            let from = match transition.get("from") {
-                Some(serde_json::Value::String(state)) if state != "*" => Some(vec![state.clone()]),
-                Some(serde_json::Value::Array(states)) => Some(
-                    states
-                        .iter()
-                        .filter_map(|s| s.as_str().map(str::to_string))
-                        .collect(),
-                ),
-                _ => None,
-            };
-            let event = transition
-                .get("event")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            for r in renders {
-                rows.push(AwaitRenderRow {
-                    request_trait: name.to_string(),
-                    event: event.to_string(),
-                    from: from.clone(),
-                    trait_name: r.trait_name,
-                    slot: r.slot,
-                    skeleton: r.skeleton,
-                });
-            }
-        }
-    }
-    rows
-}
-
-/// The skeleton shapes every shell can draw (`@almadar/core` `SKELETON_VARIANTS`).
-pub const SKELETON_VARIANTS: [&str; 9] = [
-    "header", "table", "list", "grid", "detail", "stats", "form", "card", "text",
-];
-
-/// A sized skeleton shape (`@almadar/core` `SkeletonShape`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SkeletonShape {
-    pub variant: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rows: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub columns: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fields: Option<u32>,
-}
-
-/// A predicted skeleton: one shape, or a vertical stack (`@almadar/core` `SkeletonNode`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum SkeletonNode {
-    Shape { shape: SkeletonShape },
-    Stack { stack: Vec<SkeletonNode> },
-}
-
-/// One predicted render: `trait` will render into `slot` something shaped like `skeleton`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AwaitRender {
-    #[serde(rename = "trait")]
-    pub trait_name: String,
-    pub slot: String,
-    pub skeleton: SkeletonNode,
 }
 
 impl OirTransition {
@@ -146,7 +29,6 @@ impl OirTransition {
             event: event.into(),
             guard: None,
             effects: vec![],
-            await_render: vec![],
         }
     }
 
@@ -158,7 +40,6 @@ impl OirTransition {
             event: event.into(),
             guard: None,
             effects: vec![],
-            await_render: vec![],
         }
     }
 

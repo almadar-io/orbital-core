@@ -10,7 +10,6 @@
 //! The async (threaded) send path stays in `DesktopApp` (it drives the egui frame
 //! loop); the synchronous [`ClientCore::drive_blocking`] path serves `GameApp` and
 //! the Layer-2 verifier.
-use orbital_core_base::json_value::from_json_value;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -140,8 +139,6 @@ pub struct ClientCore {
     embedded: std::collections::HashSet<String>,
     /// The program-wide set the port last named ([`ClientOut::Mounted`], or a pageless start's [`ClientOut::Done`]).
     program_embedded: std::collections::HashSet<String>,
-    /// The compiler's `awaitRender` predictions outside portal slots, the dispatches awaiting
-    /// their server legs, and the theme's busy delay (`None`: the theme shows no skeletons).
     /// The page on screen (its name); `main` shows only its traits' writers, as the web and
     /// native routers do. `None` when the orbital declares no pages.
     pub current_page: Option<String>,
@@ -162,7 +159,7 @@ pub struct ClientCore {
     awaiting_by_input: HashMap<u64, Vec<u64>>,
     next_wake_ms: Option<u64>,
     painted: bool,
-    await_rows: Vec<orbital_core_base::ir::types::AwaitRenderRow>,
+    /// The dispatches awaiting their server legs, and the theme's busy delay (`None`: the theme shows no skeletons).
     awaiting: Vec<AwaitingEntry>,
     next_await_token: u64,
     awaiting_motion: Option<std::time::Duration>,
@@ -222,7 +219,7 @@ impl HostCall {
 struct AwaitingEntry {
     token: u64,
     since: orbital_core_base::time_util::Instant,
-    renders: Vec<orbital_core_base::ir::types::AwaitRender>,
+    renders: Vec<crate::kernel::AwaitedDrawing>,
 }
 
 impl ClientCore {
@@ -288,7 +285,6 @@ impl ClientCore {
             awaiting_by_input: HashMap::new(),
             next_wake_ms: None,
             painted: false,
-            await_rows: Vec::new(),
             awaiting: Vec::new(),
             next_await_token: 0,
             awaiting_motion: None,
@@ -336,7 +332,6 @@ impl ClientCore {
             });
             next.leaving.extend(asked);
         }
-        next.await_rows = std::mem::take(&mut self.await_rows);
         next.awaiting_motion = self.awaiting_motion;
         next.next_await_token = self.next_await_token;
         next.pending_external_opens = std::mem::take(&mut self.pending_external_opens);
@@ -1048,43 +1043,24 @@ impl ClientCore {
         }
     }
 
-    /// The compiler's predictions (`crate::ir::await_render_rows_from_resolved`); a
-    /// portal slot never opens for a skeleton, as on the web.
-    pub fn set_await_renders(&mut self, rows: Vec<orbital_core_base::ir::types::AwaitRenderRow>) {
-        self.await_rows = rows
-            .into_iter()
-            .filter(|r| !orbital_core_base::slots::is_portal_slot(&r.slot))
-            .collect();
-    }
-
     /// The theme's busy delay, or `None` when it turns awaiting skeletons off.
     pub fn set_awaiting_motion(&mut self, delay: Option<std::time::Duration>) {
         self.awaiting_motion = delay;
     }
 
-    /// Raise the predictions for a dispatch whose server legs are in flight; `None` when the
-    /// theme shows no skeletons or nothing is predicted. End it with [`Self::end_awaiting`].
+    /// Raise what a dispatch's server legs will draw; `None` when the theme shows no skeletons or they draw nothing.
+    /// A portal slot never opens for one, as on the web. End it with [`Self::end_awaiting`].
     pub fn begin_awaiting(
         &mut self,
         awaiting: &[crate::kernel::AwaitingTrait],
         now: orbital_core_base::time_util::Instant,
     ) -> Option<u64> {
         self.awaiting_motion?;
-        let renders: Vec<_> = self
-            .await_rows
+        let renders: Vec<_> = awaiting
             .iter()
-            .filter(|row| {
-                awaiting.iter().any(|a| {
-                    row.request_trait == a.trait_name
-                        && row.event == a.event
-                        && row.from.as_ref().is_none_or(|from| from.contains(&a.from))
-                })
-            })
-            .map(|row| orbital_core_base::ir::types::AwaitRender {
-                trait_name: row.trait_name.clone(),
-                slot: row.slot.clone(),
-                skeleton: row.skeleton.clone(),
-            })
+            .flat_map(|a| a.renders.iter())
+            .filter(|r| !orbital_core_base::slots::is_portal_slot(&r.slot))
+            .cloned()
             .collect();
         if renders.is_empty() {
             return None;
@@ -1105,7 +1081,7 @@ impl ClientCore {
     fn visible_awaiting(
         &self,
         now: orbital_core_base::time_util::Instant,
-    ) -> impl Iterator<Item = &orbital_core_base::ir::types::AwaitRender> {
+    ) -> impl Iterator<Item = &crate::kernel::AwaitedDrawing> {
         let delay = self.awaiting_motion.unwrap_or_default();
         self.awaiting
             .iter()
@@ -1113,12 +1089,8 @@ impl ClientCore {
             .flat_map(|entry| entry.renders.iter())
     }
 
-    fn skeleton_content(
-        &self,
-        render: &orbital_core_base::ir::types::AwaitRender,
-    ) -> Option<SlotContent> {
-        let node = serde_json::json!({ "type": "skeleton", "spec": render.skeleton });
-        let mut content = self.parse_pattern(&from_json_value(&node).ok()?)?;
+    fn skeleton_content(&self, render: &crate::kernel::AwaitedDrawing) -> Option<SlotContent> {
+        let mut content = self.parse_pattern(&render.drawing)?;
         content.source_trait = Some(render.trait_name.clone());
         Some(content)
     }

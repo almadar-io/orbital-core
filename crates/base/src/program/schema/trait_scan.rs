@@ -126,7 +126,7 @@ impl Typed<'_, '_, '_> {
         }
         self.untyped(events);
         for transition in transitions {
-            let TransitionDefinition { from, to, event, event_id, guard, effects, ensures, await_render } = transition;
+            let TransitionDefinition { from, to, event, event_id, guard, effects, ensures } = transition;
             self.untyped(from);
             self.text(to);
             self.text(event);
@@ -140,7 +140,6 @@ impl Typed<'_, '_, '_> {
             if let Some(ensures) = ensures {
                 self.list(ensures);
             }
-            self.untyped(await_render);
         }
     }
 }

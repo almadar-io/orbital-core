@@ -110,46 +110,6 @@ impl RuntimeKernel {
     }
 
 
-    /// Each non-local trait a dispatch's local run executed, by its first firing (the web
-    /// client kernel's `awaitingEntries`).
-    pub(super) fn awaiting_of(
-        &self,
-        outcomes: &[(String, ProcessEventResult)],
-    ) -> Vec<AwaitingTrait> {
-        let defs = self.program().trait_definitions.clone();
-        let mut out: Vec<AwaitingTrait> = Vec::new();
-        for (name, result) in outcomes {
-            let Some(event) = result.event.as_ref().filter(|_| result.executed) else {
-                continue;
-            };
-            if out.iter().any(|a| &a.trait_name == name) {
-                continue;
-            }
-            let local = defs.get(name).is_some_and(|def| {
-                matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
-            });
-            if local {
-                continue;
-            }
-            out.push(self.awaiting_trait(name, event, result.previous_state.clone()));
-        }
-        out
-    }
-
-    /// The one lookup of what a server leg of `event` from `from` is predicted to render.
-    pub(super) fn awaiting_trait(&self, trait_name: &str, event: &str, from: String) -> AwaitingTrait {
-        let renders = self
-            .program()
-            .trait_definitions
-            .get(trait_name)
-            .into_iter()
-            .flat_map(|def| def.state_machine.transitions.iter())
-            .filter(|t| t.event == event && (t.from.matches(&from) || t.from.matches("*")))
-            .flat_map(|t| t.await_render.iter().flatten().cloned())
-            .collect();
-        AwaitingTrait { trait_name: trait_name.to_string(), event: event.to_string(), from, renders }
-    }
-
     /// Whether an arm of `trait_name` for `event` guards on the viewer (`@user`).
     pub(super) fn guards_read_viewer(&self, trait_name: &str, event: &str) -> bool {
         self.program()
@@ -1126,9 +1086,9 @@ impl crate::kernel::Turn<'_> {
                             .get_state(trait_name, raw_entity_id)
                             .map(|held| held.current_state.to_string())
                             .unwrap_or_default();
-                        vec![self.kernel().awaiting_trait(trait_name, event, from)]
+                        vec![self.awaiting_trait(trait_name, event, from, raw_entity_id.unwrap_or(RUNTIME_SINGLETON), &payload)]
                     } else {
-                        self.kernel().awaiting_of(outcomes)
+                        self.awaiting_of(outcomes)
                     },
                 });
         let refusal = if mixed {
@@ -1151,9 +1111,9 @@ impl crate::kernel::Turn<'_> {
             Vec::new()
         } else if !hybrid {
             let from = self.get_state(trait_name, raw_entity_id).map(|held| held.current_state.to_string()).unwrap_or_default();
-            vec![self.kernel().awaiting_trait(trait_name, event, from)]
+            vec![self.awaiting_trait(trait_name, event, from, raw_entity_id.unwrap_or(RUNTIME_SINGLETON), &payload)]
         } else {
-            self.kernel().awaiting_of(outcomes)
+            self.awaiting_of(outcomes)
         };
         ClientDispatch {
             response,
@@ -2170,36 +2130,6 @@ mod intake_twin_tests {
         );
         kernel.register_schema(schema).unwrap();
         kernel
-    }
-
-    #[test]
-    fn an_awaiting_trait_carries_the_predictions_of_the_arms_on_its_event_from_its_state() {
-        let arm = |from: &str, slot: &str| {
-            json!({ "from": from, "to": from, "event": "GO", "awaitRender": [{ "trait": "Face", "slot": slot, "skeleton": { "shape": { "variant": "header" } } }] })
-        };
-        let schema = from_json_value(&json!({
-            "name": "Arms", "typeContractVersion": 1,
-            "orbitals": [{
-                "name": "Arms",
-                "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Face", "linkedEntity": "Cell", "stateMachine": {
-                    "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }],
-                    "transitions": [arm("idle", "main"), arm("idle", "sidebar"), arm("done", "header")]
-                } }],
-                "pages": []
-            }]
-        }))
-        .unwrap();
-        let environment = RuntimeEnvironment::Client;
-        let kernel = RuntimeKernel::new(
-            environment,
-            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            crate::config::KernelConfig { environment, ..crate::support::config() },
-        );
-        kernel.register_schema(schema).unwrap();
-        let slots = |from: &str| kernel.awaiting_trait("Face", "GO", from.to_string()).renders.into_iter().map(|r| r.slot).collect::<Vec<_>>();
-        assert_eq!(slots("idle"), ["main", "sidebar"]);
-        assert_eq!(slots("done"), ["header"]);
     }
 
     #[test]

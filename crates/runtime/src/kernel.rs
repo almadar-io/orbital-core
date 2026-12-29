@@ -766,7 +766,7 @@ pub struct StatefulLeg {
 }
 
 /// A trait awaiting a server round trip, keyed by the transition its local run took
-/// (`@almadar/core` `AwaitingTrait`); `renders` are the `awaitRender` predictions of the arms on `event` from `from`.
+/// (`@almadar/core` `AwaitingTrait`); `renders` are what the step's declared chain will draw.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AwaitingTrait {
     #[serde(rename = "trait")]
@@ -774,7 +774,17 @@ pub struct AwaitingTrait {
     pub event: String,
     pub from: String,
     /// Required on the wire: a kernel that answers no `renders` is a stale build.
-    pub renders: Vec<orbital_core_base::ir::types::AwaitRender>,
+    pub renders: Vec<AwaitedDrawing>,
+}
+
+/// What `trait` will draw into `slot`: the pattern a `render-ui` of the step would carry, without what only the
+/// answer holds.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AwaitedDrawing {
+    #[serde(rename = "trait")]
+    pub trait_name: String,
+    pub slot: String,
+    pub drawing: Value,
 }
 
 /// A trait's `render-ui` repainted because the `@entity` it reads changed: only the slots whose
@@ -1496,6 +1506,7 @@ mod dispatch;
 mod ticks;
 mod dispatch_own;
 pub use ticks::TickRow;
+mod awaited;
 mod client_leg;
 pub mod request;
 mod request_order;

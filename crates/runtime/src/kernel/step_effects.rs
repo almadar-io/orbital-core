@@ -501,7 +501,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// The effect a leaf expression parses to, parsed once per call list the program holds.
-    fn parsed_leaf_effect(&self, expr: &SExpression) -> Result<Option<Arc<Effect>>, orbital_core_base::language_data::LanguageDataError> {
+    pub(super) fn parsed_leaf_effect(&self, expr: &SExpression) -> Result<Option<Arc<Effect>>, orbital_core_base::language_data::LanguageDataError> {
         let SExpression::Array(list) = expr else {
             return Ok(orbital_core_base::effect_types::parse_effect(expr)?.map(Arc::new));
         };
@@ -1458,18 +1458,18 @@ fn condition_holds(
 }
 
 /// The `set` effect being stored and what evaluates it.
-struct SetValue<'a> {
-    effect: &'a Effect,
-    path: &'a str,
-    value: &'a Value,
-    source: Option<&'a SExpression>,
-    ctx: &'a BindingContext,
-    evaluator: &'a Evaluator,
+pub(super) struct SetValue<'a> {
+    pub(super) effect: &'a Effect,
+    pub(super) path: &'a str,
+    pub(super) value: &'a Value,
+    pub(super) source: Option<&'a SExpression>,
+    pub(super) ctx: &'a BindingContext,
+    pub(super) evaluator: &'a Evaluator,
 }
 
 /// The value a `set` stores: a list or map literal is evaluated, a whole binding resolves (to null when it resolves to
 /// nothing; its text is never stored), and a value that fails to evaluate fails the effect.
-fn set_value(set: SetValue<'_>, effect_results: &mut Vec<EffectResult>, site: impl FnOnce() -> EffectSite) -> Option<Value> {
+pub(super) fn set_value(set: SetValue<'_>, effect_results: &mut Vec<EffectResult>, site: impl FnOnce() -> EffectSite) -> Option<Value> {
     let SetValue { effect, path, value, source, ctx, evaluator } = set;
     if value.as_list().is_some() || value.as_object().is_some() {
         // The effect's own expression when the caller has it: turning the parsed value back into an expression cost
@@ -1703,7 +1703,7 @@ mod parsed_effect_cache_tests {
 
 /// `value` written at the dotted `path` inside `parent`, every other member kept; a parent that is not an object, or a
 /// middle segment that is not one, refuses.
-fn write_nested(parent: Value, path: &str, value: Value) -> Result<Value, String> {
+pub(super) fn write_nested(parent: Value, path: &str, value: Value) -> Result<Value, String> {
     let Some(mut fields) = parent.as_object().cloned() else {
         return Err("the parent is not a record (null or missing), so there is nothing to write into".to_string());
     };

@@ -281,6 +281,35 @@ fn control_a_local_dispatch_with_no_leg_awaits_nothing() {
 }
 
 #[test]
+fn a_posted_server_step_carries_what_its_answer_will_draw() {
+    let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Desk", "linkedEntity": "Note", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [
+                    { "from": "idle", "to": "idle", "event": "INIT", "effects": [["fetch", "Note", { "emit": { "success": "GOT" } }]] },
+                    { "from": "idle", "to": "idle", "event": "GOT",
+                      "effects": [["render-ui", "main", { "type": "data-table", "title": "Notes", "items": "@payload.data" }]] }
+                ] } }]
+        }]
+    })))
+    .unwrap();
+    let (kernel, _collector) = client_kernel_with(schema);
+    kernel.program_turn().mount_traits(["Desk"]);
+    let dispatch = kernel.program_turn()
+        .dispatch_with_server_leg("Main", "Desk", None, "INIT", Value::object(ValueMap::default()), Some("tab-1"))
+        .unwrap();
+    let awaiting = dispatch.stateful_leg.as_ref().map_or(&dispatch.awaiting, |leg| &leg.awaiting);
+    let drawings: Vec<_> = awaiting.iter().flat_map(|a| a.renders.iter())
+        .map(|r| (r.slot.as_str(), serde_json::to_value(&r.drawing).unwrap()))
+        .collect();
+    assert_eq!(drawings, [("main", serde_json::json!({ "type": "data-table", "title": "Notes", "isLoading": true }))]);
+}
+
+#[test]
 fn control_a_trait_entry_without_event_still_deserializes() {
     let entry: TraitFrom =
         from_json_value(&(serde_json::json!({ "trait": "A", "from": "idle" }))).unwrap();

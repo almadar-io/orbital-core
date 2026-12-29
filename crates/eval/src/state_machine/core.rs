@@ -351,7 +351,6 @@ mod tests {
                         orbital_core_base::json_value::from_json_str(r#"["render-ui", "main", {"type": "form-section"}]"#).unwrap(),
                     ]),
                     ensures: None,
-                    await_render: None,
                 },
                 TransitionDefinition {
                     from: StringOrArray::Single("registering".to_string()),
@@ -366,7 +365,6 @@ mod tests {
                         orbital_core_base::json_value::from_json_str(r#"["emit", "USER_REGISTERED", {"userId": "@payload.data.id"}]"#).unwrap(),
                     ]),
                     ensures: None,
-                    await_render: None,
                 },
                 TransitionDefinition {
                     from: StringOrArray::Single("registering".to_string()),
@@ -378,7 +376,6 @@ mod tests {
                         orbital_core_base::json_value::from_json_str(r#"["navigate", "/users"]"#).unwrap(),
                     ]),
                     ensures: None,
-                    await_render: None,
                 },
                 TransitionDefinition {
                     from: StringOrArray::Single("browsing".to_string()),
@@ -390,7 +387,6 @@ mod tests {
                         orbital_core_base::json_value::from_json_str(r#"["render-ui", "main", {"type": "entity-detail"}]"#).unwrap(),
                     ]),
                     ensures: None,
-                    await_render: None,
                 },
             ],
         }
@@ -405,7 +401,6 @@ mod tests {
             guard: guard.map(|g| orbital_core_base::json_value::from_json_str(g).unwrap()),
             effects: None,
             ensures: None,
-            await_render: None,
         };
         StateMachine {
             states: vec![

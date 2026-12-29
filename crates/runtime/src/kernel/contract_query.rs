@@ -249,9 +249,6 @@ pub struct SurfaceTransition {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonValue", optional))]
     pub guard: Option<serde_json::Value>,
-    #[serde(rename = "awaitRender", skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonValue", optional))]
-    pub await_render: Option<Vec<orbital_core_base::ir::types::AwaitRender>>,
 }
 
 /// One declared tick of a trait: its name and the run-mode flags the kernel holds.
@@ -662,7 +659,6 @@ impl RuntimeKernel {
                     to: t.to.clone(),
                     event: t.event.clone(),
                     guard: guard.clone(),
-                    await_render: t.await_render.clone(),
                 });
             }
         }
@@ -876,10 +872,6 @@ mod tests {
             .expect("answer")
     }
 
-    fn await_render() -> serde_json::Value {
-        json!({ "trait": "Panel", "slot": "main", "skeleton": { "shape": { "variant": "list", "rows": 3 } } })
-    }
-
     fn surface_kernel() -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
@@ -905,7 +897,7 @@ mod tests {
                         "states": [{ "name": "shut", "isInitial": true }, { "name": "open" }],
                         "events": [{ "key": "OPEN" }, { "key": "INIT" }],
                         "transitions": [
-                            { "from": "shut", "to": "open", "event": "OPEN", "guard": [">", "@entity.n", 1.0], "awaitRender": [await_render()] },
+                            { "from": "shut", "to": "open", "event": "OPEN", "guard": [">", "@entity.n", 1.0] },
                             { "from": ["open"], "to": "shut", "event": "INIT" }
                         ]
                     }
@@ -940,7 +932,7 @@ mod tests {
                 "emits": [],
                 "listens": [{ "event": "PING", "source": { "orbital": "Door", "trait": "Bell" } }],
                 "transitions": [
-                    { "from": "shut", "to": "open", "event": "OPEN", "guard": [">", "@entity.n", 1], "awaitRender": [await_render()] },
+                    { "from": "shut", "to": "open", "event": "OPEN", "guard": [">", "@entity.n", 1] },
                     { "from": "open", "to": "shut", "event": "INIT" }
                 ],
                 "paintsGuestViews": false
@@ -1320,11 +1312,11 @@ mod tests {
     }
 
     #[test]
-    fn a_transition_without_await_render_round_trips_unchanged() {
+    fn a_stored_transition_that_carries_await_render_still_loads() {
         let transition = json!({ "from": "a", "to": "b", "event": "GO" });
-        let parsed: orbital_core_base::schema::TransitionDefinition =
-            from_json_value(&transition).expect("transition");
-        assert_eq!(parsed.await_render, None);
+        let mut stored = transition.clone();
+        stored["awaitRender"] = json!([{ "trait": "Panel", "slot": "main" }]);
+        let parsed: orbital_core_base::schema::TransitionDefinition = from_json_value(&stored).expect("transition");
         assert_eq!(serde_json::to_value(&parsed).expect("json"), transition);
     }
 
