@@ -161,11 +161,11 @@ impl WriteState {
     }
 }
 
-/// One socket's writes, run one at a time in the order they were queued, each with its completion's delivery, by
-/// whichever thread drains the queue: a sender queues its write when it asks, so no write ever waits on a job that has
-/// not started (EXEC-CONC-3, P-058 W19b-2: no pool job waits on another).
+/// One socket's writes (or one native client's gpu asks), run one at a time in the order they were queued, each with its
+/// completion's delivery, by whichever thread drains the queue: a sender queues its job when it asks, so no job ever waits
+/// on one that has not started (EXEC-CONC-3, P-058 W19b-2: no pool job waits on another).
 #[derive(Default)]
-struct WriteQueue {
+pub(crate) struct WriteQueue {
     state: Mutex<WriteState>,
     drained: Condvar,
 }
@@ -192,7 +192,7 @@ impl WriteQueue {
 
     /// Queue `job` and see that the queue runs: unless a thread runs it now, `submit` takes a runner of this job's own, so
     /// no write rests on another's scheduling. A job `submit` refused leaves the queue, never to run.
-    fn queue_later(self: &Arc<Self>, submit: impl FnOnce(WriteJob) -> io::Result<()>, job: WriteJob) -> io::Result<()> {
+    pub(crate) fn queue_later(self: &Arc<Self>, submit: impl FnOnce(WriteJob) -> io::Result<()>, job: WriteJob) -> io::Result<()> {
         let mut state = self.state.lock();
         let id = state.push(job);
         if state.running {

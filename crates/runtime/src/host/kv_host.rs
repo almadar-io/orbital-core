@@ -532,7 +532,7 @@ mod tests {
     }
 
     fn program(locales: serde_json::Value) -> orbital_core_base::schema::types::OrbitalSchema {
-        serde_json::from_value(serde_json::json!({ "name": "shop", "typeContractVersion": 1, "locales": locales, "orbitals": [] })).expect("program")
+        orbital_core_base::json_value::from_json_value(&serde_json::json!({ "name": "shop", "typeContractVersion": 1, "locales": locales, "orbitals": [] })).expect("program")
     }
 
     #[test]

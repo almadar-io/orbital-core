@@ -1,56 +1,71 @@
-//! The thread a native client answers its kernel's `gpu/` asks on (EXEC-GPU-1), so the device never holds the thread that
-//! paints. The kernel says which ask may start and in what order the answers go out; this only does the I/O. A browser has
-//! no thread to block and awaits the same answerer (`orbital-wasm`).
+//! Answers a native client's `gpu/` asks (EXEC-GPU-1) on the host's workers, so the device never holds the thread that
+//! paints: one client's asks run one at a time, in the order the kernel let them start. The kernel says which ask may start
+//! and in what order the answers go out; this only does the I/O. A browser has no thread to block and awaits the same
+//! answerer (`orbital-wasm`).
 
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use orbital_core_base::gpu::GpuAnswerer;
-use orbital_core_base::os::OsError;
+use orbital_core_base::os::{OsError, OsErrorKind};
 use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::Value;
 
 use super::{ClientIn, ClientPort};
 use crate::embed::server::HeldGpuAsk;
 use crate::kernel::handle_slot::HandleSlot;
+use crate::os_host::net::WriteQueue;
+use crate::os_host::workers::Workers;
 
 /// Makes one client's own answerer: what one client opened on the device is never another's.
 pub type GpuAnswerers = Arc<dyn Fn() -> Arc<dyn GpuAnswerer> + Send + Sync>;
 
 type Outcome = (HeldGpuAsk, Result<Value, OsError>);
 
+/// What a client shares with its jobs on the workers.
+struct Answers {
+    answerer: Arc<dyn GpuAnswerer>,
+    landed: Arc<HandleSlot<dyn Fn() + Send + Sync>>,
+    outcomes: Mutex<Vec<Outcome>>,
+    closed: AtomicBool,
+}
+
+impl Answers {
+    /// Answer `ask`, unless its client has closed.
+    fn answer(&self, ask: HeldGpuAsk) {
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.answerer.answer(ask.op, &ask.args)));
+        let outcome = answer.unwrap_or_else(|_| Err(OsError::new(OsErrorKind::Io, format!("answering {} panicked", ask.op.name()))));
+        self.land(ask, outcome);
+    }
+
+    fn land(&self, ask: HeldGpuAsk, outcome: Result<Value, OsError>) {
+        self.outcomes.lock().push((ask, outcome));
+        if let Some(told) = self.landed.get() {
+            told();
+        }
+    }
+}
+
 pub(super) struct GpuWorker {
-    asks: Sender<HeldGpuAsk>,
-    outcomes: Mutex<Receiver<Outcome>>,
+    answers: Arc<Answers>,
+    queue: Arc<WriteQueue>,
 }
 
 impl GpuWorker {
-    /// Hold `port`'s `gpu/` asks from now on and answer them; `landed` is told of each answer. The thread ends with the
-    /// worker, and what the client opened closes with it.
+    /// Hold `port`'s `gpu/` asks from now on and answer them; `landed` is told of each answer. What the client opened
+    /// closes with the worker.
     pub(super) fn start(port: &ClientPort, answerer: Arc<dyn GpuAnswerer>, landed: Arc<HandleSlot<dyn Fn() + Send + Sync>>) -> Self {
-        let (asks, asked) = channel::<HeldGpuAsk>();
-        let (answered, outcomes) = channel();
         port.kernel().embedded().hold_gpu();
-        #[allow(clippy::disallowed_methods)] // the device's own wait: GPU I/O, never a kernel step
-        std::thread::spawn(move || {
-            for ask in asked {
-                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answerer.answer(ask.op, &ask.args)));
-                let outcome = answer.unwrap_or_else(|_| Err(OsError::new(orbital_core_base::os::OsErrorKind::Io, format!("answering {} panicked", ask.op.name()))));
-                if answered.send((ask, outcome)).is_err() {
-                    break;
-                }
-                if let Some(told) = landed.get() {
-                    told();
-                }
-            }
-            answerer.close_all();
-        });
-        Self { asks, outcomes: Mutex::new(outcomes) }
+        let answers = Arc::new(Answers { answerer, landed, outcomes: Mutex::default(), closed: AtomicBool::new(false) });
+        Self { answers, queue: Arc::default() }
     }
 
     /// Post the completions of what was answered since the last call.
     pub(super) fn settle(&self, port: &ClientPort) {
-        let landed: Vec<Outcome> = self.outcomes.lock().try_iter().collect();
+        let landed: Vec<Outcome> = std::mem::take(&mut *self.answers.outcomes.lock());
         for (ask, outcome) in landed {
             for done in port.kernel().embedded().gpu_completions(&ask, outcome) {
                 port.post(ClientIn::DispatchHeld { trait_name: done.trait_name, entity_id: done.entity_id, event: done.event, held: done.held_payload });
@@ -61,10 +76,33 @@ impl GpuWorker {
     /// Hand the device every ask the kernel lets start now.
     pub(super) fn feed(&self, port: &ClientPort) {
         while let Some(ask) = port.kernel().embedded().take_gpu_ask() {
-            if self.asks.send(ask).is_err() {
-                tracing::error!(target: "almadar::client", "the gpu thread is gone, so a gpu ask is never answered");
-                return;
-            }
+            self.hand(ask);
+        }
+    }
+
+    /// Queue `ask` for the device; one no worker can run is answered with why.
+    fn hand(&self, ask: HeldGpuAsk) {
+        let (answers, unrun) = (Arc::clone(&self.answers), ask.clone());
+        if let Err(error) = self.queued(move || answers.answer(ask)) {
+            let why = format!("no thread to answer {} on: {error}", unrun.op.name());
+            self.answers.land(unrun, Err(OsError::new(OsErrorKind::Io, why)));
+        }
+    }
+
+    /// Run `job` on a worker after every job queued for this client before it.
+    fn queued(&self, job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        let owner = Arc::as_ptr(&self.answers) as usize;
+        self.queue.queue_later(|runner| Workers::shared().submit_for(owner, runner), Box::new(job))
+    }
+}
+
+impl Drop for GpuWorker {
+    /// What the client opened closes after the ask under way, on a worker; asks not yet started are left.
+    fn drop(&mut self) {
+        self.answers.closed.store(true, Ordering::SeqCst);
+        let answers = Arc::clone(&self.answers);
+        if self.queued(move || answers.answerer.close_all()).is_err() {
+            self.answers.answerer.close_all();
         }
     }
 }
@@ -73,13 +111,15 @@ impl GpuWorker {
 mod tests {
     use super::super::{ClientIn, PortDriver};
     use super::*;
-    use orbital_core_base::os::{OsErrorKind, OsOp};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use orbital_core_base::os::OsOp;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::{channel, Receiver, Sender};
     use std::time::{Duration, Instant};
 
-    /// Answers `gpu/device-open` with a device, or refuses it.
+    /// Answers `gpu/device-open` with a device, refuses it, or panics.
     struct Device {
         opens: bool,
+        panics: bool,
         closed: Arc<AtomicUsize>,
         painter: std::thread::ThreadId,
     }
@@ -87,6 +127,7 @@ mod tests {
     impl GpuAnswerer for Device {
         fn answer(&self, op: OsOp, _: &[Value]) -> Result<Value, OsError> {
             assert_ne!(std::thread::current().id(), self.painter, "the device is waited for on the thread that paints");
+            assert!(!self.panics, "the device broke");
             match (op, self.opens) {
                 (OsOp::GpuDeviceOpen, true) => Ok(orbital_core_base::json_value::from_json_value(&serde_json::json!({ "device": 1, "features": [], "limits": {} })).expect("a value")),
                 _ => Err(OsError::new(OsErrorKind::Denied, "no adapter".to_string())),
@@ -94,6 +135,7 @@ mod tests {
         }
 
         fn close_all(&self) {
+            assert_ne!(std::thread::current().id(), self.painter, "the device closes on the thread that paints");
             self.closed.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -137,9 +179,13 @@ mod tests {
     }
 
     fn answered(opens: bool) -> (PortDriver, Receiver<()>, Arc<AtomicUsize>) {
+        answered_by(opens, false)
+    }
+
+    fn answered_by(opens: bool, panics: bool) -> (PortDriver, Receiver<()>, Arc<AtomicUsize>) {
         let closed = Arc::new(AtomicUsize::new(0));
         let (counted, painter) = (Arc::clone(&closed), std::thread::current().id());
-        let driver = driver().answering_gpu(Arc::new(move || Arc::new(Device { opens, closed: Arc::clone(&counted), painter }) as Arc<dyn GpuAnswerer>));
+        let driver = driver().answering_gpu(Arc::new(move || Arc::new(Device { opens, panics, closed: Arc::clone(&counted), painter }) as Arc<dyn GpuAnswerer>));
         let (woke, woken) = channel();
         let woke = Mutex::new(woke);
         driver.on_landed(Arc::new(move || {
@@ -174,5 +220,46 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(closed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_device_that_panics_answers_a_failure() {
+        let (driver, woken, _) = answered_by(true, true);
+        let (state, outs) = state_after_go(&driver, &woken);
+        assert_eq!(state, "refused", "{outs}");
+    }
+
+    /// Tells `begun` each ask it starts, and holds it until `release`.
+    struct Holding {
+        begun: Mutex<Sender<i64>>,
+        release: Mutex<Receiver<()>>,
+    }
+
+    impl GpuAnswerer for Holding {
+        fn answer(&self, _: OsOp, args: &[Value]) -> Result<Value, OsError> {
+            let n = args.first().and_then(Value::as_int).unwrap_or_default();
+            let _ = self.begun.lock().send(n);
+            let _ = self.release.lock().recv_timeout(Duration::from_secs(5));
+            Ok(Value::Number(n as f64))
+        }
+
+        fn close_all(&self) {}
+    }
+
+    #[test]
+    fn asks_handed_over_together_are_answered_one_at_a_time_in_the_order_asked() {
+        let (begun, began) = channel();
+        let (release, held) = channel();
+        let driver = driver();
+        let answerer = Arc::new(Holding { begun: Mutex::new(begun), release: Mutex::new(held) });
+        let worker = GpuWorker::start(driver.port(), answerer, Arc::new(HandleSlot::default()));
+        for n in 1..=2 {
+            worker.hand(HeldGpuAsk { ticket: n, op: OsOp::GpuSubmit, args: vec![Value::Number(n as f64)], key: None, site: None, orbital: None });
+        }
+        assert_eq!(began.recv_timeout(Duration::from_secs(5)), Ok(1));
+        assert!(began.recv_timeout(Duration::from_millis(150)).is_err(), "the second ask started before the first had answered");
+        release.send(()).expect("the first ask is held");
+        assert_eq!(began.recv_timeout(Duration::from_secs(5)), Ok(2));
+        release.send(()).expect("the second ask is held");
     }
 }
