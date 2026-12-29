@@ -155,6 +155,11 @@ pub(crate) struct LoadFacts {
     pub(crate) field_stamps: PerName<Option<Arc<orbital_core_base::language::field_stamp::EntityFieldStamps>>>,
     /// What the browser can use of the program and the client origin table (EXEC-DIST-8, G-CROSS-959).
     pub(super) browser_reads: std::sync::OnceLock<Arc<browser_reads::BrowserFacts>>,
+    /// The traits that touch browser-stored rows, built when a page with a browser store first asks.
+    pub(super) store_traits: std::sync::OnceLock<Result<HashSet<String>, String>>,
+    own: std::sync::OnceLock<Arc<orbital_core_base::client_origin::OwnByTrait>>,
+    /// The same of the program this one replaced: a definition both hold is not read again.
+    held_own: Option<Arc<orbital_core_base::client_origin::OwnByTrait>>,
     /// The steps that need a server, built when a page with no server first asks ([`super::RuntimeKernel::needs_server`]).
     pub(super) server_steps: std::sync::OnceLock<HashMap<String, HashSet<String>>>,
     /// Each trait's `@config` root with its forwards resolved.
@@ -225,6 +230,11 @@ impl Default for NavPages {
 }
 
 impl ProgramSnapshot {
+    /// What each trait's definition says on its own; `residence` is this program's.
+    pub(super) fn own_facts(&self, residence: &orbital_core_base::runs_on::Residence) -> &orbital_core_base::client_origin::OwnByTrait {
+        self.facts.own.get_or_init(|| Arc::new(orbital_core_base::client_origin::OwnByTrait::of(&self.trait_definitions, residence, self.facts.held_own.as_deref())))
+    }
+
     /// The program registered under `key` as a value: serialized on the first ask, shared by every later one.
     pub(crate) fn program_value(
         &self,
@@ -526,7 +536,10 @@ impl RuntimeKernel {
         }
         next.inbound_events = Arc::new(inbound_events);
         next.server_listen_index = Arc::new(super::cascade::server_listen_index_of(&next.server_listens));
-        next.facts = Arc::new(LoadFacts::over(&next));
+        let mut facts = LoadFacts::over(&next);
+        let replaced = self.program();
+        facts.held_own = replaced.facts.own.get().or(replaced.facts.held_own.as_ref()).cloned();
+        next.facts = Arc::new(facts);
         let next = Arc::new(next);
         before(&next);
         self.replace_program(next);

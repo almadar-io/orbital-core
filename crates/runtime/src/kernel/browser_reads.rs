@@ -22,8 +22,6 @@ pub(super) struct BrowserFacts {
     pub(super) origin: ClientOrigin,
     /// The steps and ticks that save rows (EXEC-CONC-8).
     pub(super) saves: orbital_core_base::client_origin::Saves,
-    /// The traits with a declared step or tick whose leg runs over browser-stored rows (EXEC-DIST-6).
-    store_traits: Result<HashSet<String>, String>,
 }
 
 impl RuntimeKernel {
@@ -34,7 +32,11 @@ impl RuntimeKernel {
     }
 
     fn build_browser_facts(&self, program: &super::program_snapshot::ProgramSnapshot) -> BrowserFacts {
-        let origin = self.client_origin_table(program);
+        let traits: Vec<&TraitDefinition> = program.trait_definitions.values().map(|def| def.as_ref()).collect();
+        let residence = Residence::of_entities(program.entity_definitions.values()).with_operator_sites(Arc::clone(&program.operator_sites));
+        let walk = orbital_core_base::client_origin::ProgramWalk::of(&traits, program.own_facts(&residence));
+        let inputs = program.external_inputs().into_iter().map(|input| (input.trait_name, input.event));
+        let origin = client_origin(&traits, &residence, &walk, &program.route_page_traits(Self::lazy_routed_traits_of(program)), inputs);
         let mut reads: HashMap<String, BrowserFields> = HashMap::new();
         for (trait_name, fields) in &origin.reads {
             reads.entry(self.trait_frame_key(trait_name)).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(fields);
@@ -46,11 +48,8 @@ impl RuntimeKernel {
             writes.entry(trait_name.clone()).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(fields);
         }
         let payload_reads = payload_reads_of(program.trait_definitions.values());
-        let store_traits = store_traits_of(program);
-        let traits: Vec<&TraitDefinition> = program.trait_definitions.values().map(|def| def.as_ref()).collect();
-        let residence = Residence::of_entities(program.entity_definitions.values()).with_operator_sites(Arc::clone(&program.operator_sites));
-        let saves = orbital_core_base::client_origin::Saves::of(&traits, &residence, super::lazy::pending_listens(program));
-        BrowserFacts { reads, writes, pattern_events: origin.pattern_events.clone(), payload_reads, origin, saves, store_traits }
+        let saves = orbital_core_base::client_origin::Saves::of(&traits, &residence, &walk, super::lazy::pending_listens(program));
+        BrowserFacts { reads, writes, pattern_events: origin.pattern_events.clone(), payload_reads, origin, saves }
     }
 
     /// Whether `event` on `trait_name` needs a server, itself or by a step its emits reach (EXEC-DIST-6). A trait this
@@ -63,26 +62,17 @@ impl RuntimeKernel {
         let steps = program.facts.server_steps.get_or_init(|| {
             let traits: Vec<&TraitDefinition> = program.trait_definitions.values().map(|def| def.as_ref()).collect();
             let residence = Residence::of_entities(program.entity_definitions.values()).with_operator_sites(Arc::clone(&program.operator_sites));
-            orbital_core_base::client_origin::steps_needing_server(&traits, &residence, super::lazy::unheld_host_listens(&program))
+            orbital_core_base::client_origin::steps_needing_server(&orbital_core_base::client_origin::ProgramWalk::of(&traits, program.own_facts(&residence)), super::lazy::unheld_host_listens(&program))
         });
         steps.get(trait_name).is_some_and(|events| events.contains(event))
     }
 
     /// A trait this client holds mounted that posts legs to the kernel keeping the browser's rows, if any.
     pub(crate) fn mounted_store_trait(&self) -> Result<Option<String>, String> {
-        let facts = self.browser_facts();
-        let mounted = facts.store_traits.as_ref().map_err(Clone::clone)?.iter().filter(|name| self.trait_mounted(name)).min();
+        let program = self.program();
+        let store_traits = program.facts.store_traits.get_or_init(|| store_traits_of(&program));
+        let mounted = store_traits.as_ref().map_err(Clone::clone)?.iter().filter(|name| self.trait_mounted(name)).min();
         Ok(mounted.cloned())
-    }
-
-    /// The program's client origin table, over the registered traits, the traits a route page places and the
-    /// declared external inputs.
-    fn client_origin_table(&self, registered: &super::program_snapshot::ProgramSnapshot) -> ClientOrigin {
-        let defs: Vec<Arc<TraitDefinition>> = registered.trait_definitions.values().cloned().collect();
-        let traits: Vec<&TraitDefinition> = defs.iter().map(|def| def.as_ref()).collect();
-        let residence = Residence::of_entities(registered.entity_definitions.values()).with_operator_sites(Arc::clone(&registered.operator_sites));
-        let inputs = registered.external_inputs().into_iter().map(|input| (input.trait_name, input.event));
-        client_origin(&traits, &residence, &registered.route_page_traits(Self::lazy_routed_traits_of(registered)), inputs)
     }
 
     /// `{ entries, credentialRefusals, patternListeners }`. `patternListeners` is `[{ event, trait }]` sorted: each
@@ -192,6 +182,7 @@ fn read_payload(expr: &SExpression, named: &mut HashSet<String>, whole: &mut boo
     }
 }
 
+/// The traits with a declared step or tick whose leg runs over browser-stored rows (EXEC-DIST-6).
 fn store_traits_of(program: &super::program_snapshot::ProgramSnapshot) -> Result<HashSet<String>, String> {
     let residence = Residence::of_entities(program.entity_definitions.values()).with_operator_sites(Arc::clone(&program.operator_sites));
     let mut found = HashSet::new();

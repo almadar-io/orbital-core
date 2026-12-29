@@ -102,7 +102,7 @@ pub const ENTITY_ARGS: &[(&str, usize)] = &[("fetch", 0), ("persist", 1)];
 /// one input every "where does this data effect run" question needs. A
 /// `[runtime]` entity's frame lives in the client, but its rows stay in the
 /// server's per-session store (Runtime Spec 9.2), so it is not listed here.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Residence {
     client: std::collections::HashSet<String>,
     /// Services whose only runtime is the browser: a call to one runs there.

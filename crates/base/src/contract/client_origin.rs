@@ -122,7 +122,7 @@ fn sorted_entries(map: &ByTrait) -> Vec<(&str, &str, Origin)> {
 }
 
 /// What the browser-site part of an expression reads of `@entity` and which events it names.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Part {
     reads: HashSet<String>,
     whole: bool,
@@ -560,26 +560,85 @@ impl Declared<'_> {
     }
 }
 
-/// The events named by a pattern prop anywhere in a transition's or tick's effects, and by event the traits whose
-/// rendered pattern subscribes to it by a literal event-subscription prop.
-fn pattern_facts_of(traits: &[&TraitDefinition]) -> (HashSet<String>, HashMap<String, HashSet<String>>) {
-    let mut written = HashSet::new();
-    let mut listeners: HashMap<String, HashSet<String>> = HashMap::new();
-    for def in traits {
+/// What each trait of a program says on its own, by trait name, read where the program's rows and operators reside.
+#[derive(Debug, Default)]
+pub struct OwnByTrait {
+    residence: Residence,
+    /// Whether the operator table was installed when the definitions were read: until then no operator is known.
+    operators_known: bool,
+    traits: HashMap<String, std::sync::Arc<OwnFacts>>,
+}
+
+impl OwnByTrait {
+    /// `held` is what an earlier program's traits said: a definition both hold, residing alike, is not read again.
+    pub fn of(defs: &HashMap<String, std::sync::Arc<TraitDefinition>>, residence: &Residence, held: Option<&OwnByTrait>) -> Self {
+        let operators_known = crate::language::registry::try_operators_json().is_ok();
+        let held = held.filter(|held| held.residence == *residence && held.operators_known == operators_known);
+        let mut traits = HashMap::with_capacity(defs.len());
+        for (name, def) in defs {
+            let kept = held.and_then(|held| held.traits.get(name)).filter(|own| std::sync::Arc::ptr_eq(&own.def, def)).cloned();
+            traits.insert(name.clone(), kept.unwrap_or_else(|| std::sync::Arc::new(OwnFacts::of(std::sync::Arc::clone(def), residence))));
+        }
+        Self { residence: residence.clone(), operators_known, traits }
+    }
+}
+
+/// What a trait's definition says on its own, whatever program holds it, where the program's rows and operators reside alike.
+#[derive(Debug)]
+struct OwnFacts {
+    /// The definition read.
+    def: std::sync::Arc<TraitDefinition>,
+    /// What its renders read.
+    painted: Part,
+    /// The traits its renders embed.
+    embeds: HashSet<String>,
+    /// Its transitions by event, each with what it reads, writes and emits.
+    steps: Vec<(String, Part)>,
+    /// The events its effects' pattern props name.
+    pattern_events: HashSet<String>,
+    /// The events a pattern it renders subscribes to by a literal prop.
+    listened: HashSet<String>,
+    /// The events of its steps that hand an operator a credential.
+    credentialed: HashSet<String>,
+}
+
+impl OwnFacts {
+    fn of(def: std::sync::Arc<TraitDefinition>, residence: &Residence) -> Self {
+        let mut own = Self {
+            def: std::sync::Arc::clone(&def),
+            painted: Part::default(),
+            embeds: HashSet::new(),
+            steps: Vec::new(),
+            pattern_events: HashSet::new(),
+            listened: HashSet::new(),
+            credentialed: HashSet::new(),
+        };
+        for render in renders_of(&def) {
+            own.painted.walk(render, residence);
+            embedded_traits(render, &mut own.embeds);
+        }
+        own.steps.extend(def.state_machine.transitions.iter().map(|transition| {
+            let mut part = Part::default();
+            transition.guard.iter().for_each(|g| part.walk(g, residence));
+            transition.effects.iter().flatten().for_each(|e| part.walk(e, residence));
+            transition.ensures.iter().flatten().for_each(|e| part.walk(e, residence));
+            (transition.event.clone(), part)
+        }));
         let transitions = def.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten());
-        let ticks = def.ticks.iter().flatten().flat_map(|t| t.effects.iter());
-        for effect in transitions.chain(ticks) {
+        for effect in transitions.chain(def.ticks.iter().flatten().flat_map(|t| t.effects.iter())) {
             if let Ok(json) = serde_json::to_value(effect) {
-                written_event_names(&json, &mut written);
+                written_event_names(&json, &mut own.pattern_events);
                 event_props(&json, &mut |kind, _, named| {
                     if let ("event-listen", Some(event)) = (kind, named.as_str()) {
-                        listeners.entry(event.to_string()).or_default().insert(def.name.clone());
+                        own.listened.insert(event.to_string());
                     }
                 });
             }
         }
+        let credentialed = def.state_machine.transitions.iter().filter(|t| t.guard.iter().chain(t.effects.iter().flatten()).chain(t.ensures.iter().flatten()).any(uses_credential));
+        own.credentialed.extend(credentialed.map(|t| t.event.clone()));
+        own
     }
-    (written, listeners)
 }
 
 /// The client origin table of a program: `traits` are its trait definitions, `residence` its browser-stored entities,
@@ -588,12 +647,13 @@ fn pattern_facts_of(traits: &[&TraitDefinition]) -> (HashSet<String>, HashMap<St
 pub fn client_origin(
     traits: &[&TraitDefinition],
     residence: &Residence,
+    program: &ProgramWalk<'_>,
     routed: &HashSet<String>,
     inputs: impl IntoIterator<Item = (String, String)>,
 ) -> ClientOrigin {
-    let collected = collect(traits, residence);
+    let collected = &program.0;
     let client_ticks = client_run_ticks(traits, residence);
-    let reachable = reachable_steps(traits, &collected, &client_ticks);
+    let reachable = reachable_steps(traits, collected, &client_ticks);
 
     // A client-run trait is the browser's only where a route page places it or a route trait embeds it
     // (EXEC-ENDPOINT-3a); on a boot or stdio page the host runs it, so no client starts its steps.
@@ -601,10 +661,10 @@ pub fn client_origin(
     // What a client may send (G-CROSS-959): a step it starts (a client-run trait's, a lifecycle or control event)
     // and a leg (EXEC-DIST-2): a server listener of a client-run emitter. A server-awaited step's emits ride the
     // host's cascade, so they are never followed here.
-    let mut admission = Admission::new(traits);
-    let legs = admission.admit_steps(traits, &collected, &client_traits);
-    let mut pressed = admission.admit_controls(traits, &collected);
-    let browser_ticks = admission.admit_ticks(traits, residence, routed, &collected);
+    let mut admission = Admission::new(collected.own);
+    let legs = admission.admit_steps(traits, collected, &client_traits);
+    let mut pressed = admission.admit_controls(traits, collected);
+    let browser_ticks = admission.admit_ticks(traits, residence, routed, collected);
     let mut declared: Vec<(String, String)> = Vec::new();
     // A declared input is a client's only where a route page places its trait; on a boot or endpoint page the program
     // alone sends it.
@@ -624,41 +684,47 @@ pub fn client_origin(
         part.emits.retain(|event| !crate::events::is_bus_excluded_event(event) && !admission.credentialed.contains(&(name.clone(), event.clone())))
     });
     let heard = client_ticks.iter().chain(&browser_ticks).map(|(name, part)| (name, part)).chain(&pressed);
-    admission.admit_legs(traits, &collected, &client_traits, heard, legs);
+    admission.admit_legs(traits, collected, &client_traits, heard, legs);
 
-    let (reads, writes) = browser_reads(traits, residence, &collected, &client_ticks, &reachable);
-    let (pattern_events, pattern_listeners) = pattern_facts_of(traits);
+    let (reads, writes) = browser_reads(traits, residence, collected, &client_ticks, &reachable);
+    let pattern_events = collected.own.traits.values().flat_map(|own| own.pattern_events.iter().cloned()).collect();
+    let mut pattern_listeners: HashMap<String, HashSet<String>> = HashMap::new();
+    for (name, own) in &collected.own.traits {
+        for event in &own.listened {
+            pattern_listeners.entry(event.clone()).or_default().insert(name.clone());
+        }
+    }
     ClientOrigin { sendable: admission.sendable, credential_refused: admission.refused, reads, writes, pattern_events, pattern_listeners }
 }
 
 /// The `(trait, event)` steps that need a server: their own effects do, or a step their emits reach does. What a page with
 /// no server runs itself is every other step (EXEC-DIST-6). `unheld` are the listens of host-run traits the caller does not
 /// hold yet: what they would run is unknown, so a step they hear needs a server.
-pub fn steps_needing_server<'a>(traits: &[&TraitDefinition], residence: &Residence, unheld: impl Iterator<Item = &'a crate::schema::ListenDefinition>) -> HashMap<String, HashSet<String>> {
-    let collected = collect(traits, residence);
+pub fn steps_needing_server<'a>(program: &ProgramWalk<'_>, unheld: impl Iterator<Item = &'a crate::schema::ListenDefinition>) -> HashMap<String, HashSet<String>> {
+    let collected = &program.0;
     let unheld = Unheld::of(unheld);
-    steps_leading_to(&collected, |trait_name, part| part.server || unheld.hears(trait_name, part), |trait_name, part, next| next.follow(trait_name, part, &collected))
+    steps_leading_to(collected, |trait_name, part| part.server || unheld.hears(trait_name, part), |trait_name, part, next| next.follow(trait_name, part, collected))
 }
 
 /// The listens of traits the caller does not hold yet.
-struct Unheld(Vec<Heard>);
+struct Unheld(Listens);
 
 impl Unheld {
     fn of<'a>(listens: impl Iterator<Item = &'a crate::schema::ListenDefinition>) -> Self {
-        Unheld(listens.map(|listen| Heard::of(listen, String::new())).collect())
+        Unheld(Listens::of(listens.map(|listen| Heard::of(listen, String::new())).collect()))
     }
 
     fn hears(&self, emitter: &str, part: &Part) -> bool {
-        self.0.iter().any(|listen| listen_source_matches(listen.source.as_ref(), emitter) && (part.any_emit || part.emits.contains(&listen.event)))
+        (part.any_emit && self.0.from(emitter).next().is_some()) || part.emits.iter().any(|event| self.0.heard(emitter, event).next().is_some())
     }
 }
 
 /// The steps `direct` holds for, and every step that leads to one of them by what `follow` reaches from it.
-fn steps_leading_to(collected: &Collected, direct: impl Fn(&str, &Part) -> bool, follow: impl Fn(&str, &Part, &mut Reached)) -> HashMap<String, HashSet<String>> {
+fn steps_leading_to(collected: &Collected<'_>, direct: impl Fn(&str, &Part) -> bool, follow: impl Fn(&str, &Part, &mut Reached)) -> HashMap<String, HashSet<String>> {
     let mut found = Reached::default();
     let mut led_from: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
-    for (trait_name, steps) in &collected.steps {
-        for (event, part) in steps {
+    for (trait_name, own) in &collected.own.traits {
+        for (event, part) in &own.steps {
             if direct(trait_name, part) {
                 found.reach(trait_name, event);
             }
@@ -692,8 +758,8 @@ pub struct Saves {
 impl Saves {
     /// `unheld` are the listens of traits the caller does not hold yet: what they would run is unknown, so a step they
     /// hear may save.
-    pub fn of<'a>(traits: &[&TraitDefinition], residence: &Residence, unheld: impl Iterator<Item = &'a crate::schema::ListenDefinition>) -> Self {
-        let collected = &collect(traits, residence);
+    pub fn of<'a>(traits: &[&TraitDefinition], residence: &Residence, program: &ProgramWalk<'_>, unheld: impl Iterator<Item = &'a crate::schema::ListenDefinition>) -> Self {
+        let collected = &program.0;
         let unheld = Unheld::of(unheld);
         let direct = |trait_name: &str, part: &Part| part.saves || unheld.hears(trait_name, part);
         let follow = |trait_name: &str, part: &Part, next: &mut Reached| {
@@ -755,37 +821,86 @@ impl Heard {
     }
 }
 
-/// What the traits render, step through and hear.
-struct Collected {
-    ui_events: HashSet<String>,
-    ui_of: HashMap<String, HashSet<String>>,
-    embeds_of: HashMap<String, HashSet<String>>,
-    every_event: HashSet<String>,
-    render_reads: HashMap<String, Part>,
-    steps: HashMap<String, Vec<(String, Part)>>,
-    listens: Vec<Heard>,
+/// Listens, looked up by the event they hear and by the trait they hear it from.
+struct Listens {
+    all: Vec<Heard>,
+    by_event: HashMap<String, Vec<usize>>,
+    by_emitter: HashMap<String, Vec<usize>>,
+    from_any: Vec<usize>,
 }
 
-fn collect(traits: &[&TraitDefinition], residence: &Residence) -> Collected {
+impl Listens {
+    fn of(all: Vec<Heard>) -> Self {
+        let (mut by_event, mut by_emitter, mut from_any) = (HashMap::<String, Vec<usize>>::new(), HashMap::<String, Vec<usize>>::new(), Vec::new());
+        for (at, listen) in all.iter().enumerate() {
+            match &listen.source {
+                None => continue,
+                Some(ListenSource::Any) => from_any.push(at),
+                Some(ListenSource::Trait { trait_name, .. }) | Some(ListenSource::Orbital { trait_name, .. }) => by_emitter.entry(trait_name.clone()).or_default().push(at),
+            }
+            by_event.entry(listen.event.clone()).or_default().push(at);
+        }
+        Self { all, by_event, by_emitter, from_any }
+    }
+
+    /// The listens that hear `event` from `emitter`.
+    fn heard<'a>(&'a self, emitter: &'a str, event: &str) -> impl Iterator<Item = &'a Heard> {
+        self.by_event.get(event).into_iter().flatten().map(|at| &self.all[*at]).filter(move |listen| listen_source_matches(listen.source.as_ref(), emitter))
+    }
+
+    /// The listens that name `emitter`.
+    fn naming(&self, emitter: &str) -> impl Iterator<Item = &Heard> {
+        self.by_emitter.get(emitter).into_iter().flatten().map(|at| &self.all[*at])
+    }
+
+    /// The listens that hear any event of `emitter`.
+    fn from(&self, emitter: &str) -> impl Iterator<Item = &Heard> {
+        self.naming(emitter).chain(self.from_any.iter().map(|at| &self.all[*at]))
+    }
+}
+
+/// What the traits of a program render, step through and hear, walked once for every table read from it.
+pub struct ProgramWalk<'a>(Collected<'a>);
+
+impl<'a> ProgramWalk<'a> {
+    pub fn of(traits: &[&TraitDefinition], own: &'a OwnByTrait) -> Self {
+        ProgramWalk(collect(traits, own))
+    }
+}
+
+struct Collected<'a> {
+    own: &'a OwnByTrait,
+    ui_events: HashSet<String>,
+    ui_of: HashMap<String, HashSet<String>>,
+    every_event: HashSet<String>,
+    listens: Listens,
+}
+
+impl Collected<'_> {
+    fn steps_of(&self, trait_name: &str) -> impl Iterator<Item = &(String, Part)> {
+        self.own.traits.get(trait_name).into_iter().flat_map(|own| &own.steps)
+    }
+}
+
+/// Every `render-ui` of `def`'s steps and ticks.
+fn renders_of(def: &TraitDefinition) -> Vec<&SExpression> {
+    let mut found = Vec::new();
+    for transition in &def.state_machine.transitions {
+        transition.effects.iter().flatten().for_each(|e| renders(e, &mut found));
+    }
+    def.ticks.iter().flatten().flat_map(|t| t.effects.iter()).for_each(|e| renders(e, &mut found));
+    found
+}
+
+fn collect<'a>(traits: &[&TraitDefinition], own: &'a OwnByTrait) -> Collected<'a> {
     let mut ui_events: HashSet<String> = HashSet::new();
     let mut ui_of: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut embeds_of: HashMap<String, HashSet<String>> = HashMap::new();
     let mut every_event: HashSet<String> = HashSet::new();
-    let mut render_reads: HashMap<String, Part> = HashMap::new();
-    let mut steps: HashMap<String, Vec<(String, Part)>> = HashMap::new();
     let mut listens: Vec<Heard> = Vec::new();
     let config = ConfigScope::new(traits);
     for def in traits {
-        let mut painted = Part::default();
         let mut dynamic_ui = false;
-        let mut found = Vec::new();
-        for transition in &def.state_machine.transitions {
-            transition.effects.iter().flatten().for_each(|e| renders(e, &mut found));
-        }
-        def.ticks.iter().flatten().flat_map(|t| t.effects.iter()).for_each(|e| renders(e, &mut found));
-        for render in found {
-            painted.walk(render, residence);
-            embedded_traits(render, embeds_of.entry(def.name.clone()).or_default());
+        for render in renders_of(def) {
             if let Ok(screen) = serde_json::to_value(config.substitute(render, def, &mut Vec::new())) {
                 let mut declared = Declared { out: ui_of.entry(def.name.clone()).or_default(), unnamed: false };
                 declared.screen(&screen);
@@ -796,25 +911,9 @@ fn collect(traits: &[&TraitDefinition], residence: &Residence) -> Collected {
         if dynamic_ui {
             every_event.insert(def.name.clone());
         }
-        render_reads.insert(def.name.clone(), painted);
-        let held: Vec<(String, Part)> = def
-            .state_machine
-            .transitions
-            .iter()
-            .map(|transition| {
-                let mut part = Part::default();
-                transition.guard.iter().for_each(|g| part.walk(g, residence));
-                transition.effects.iter().flatten().for_each(|e| part.walk(e, residence));
-                transition.ensures.iter().flatten().for_each(|e| part.walk(e, residence));
-                (transition.event.clone(), part)
-            })
-            .collect();
-        steps.insert(def.name.clone(), held);
-        for listen in def.listens.iter().flat_map(|l| l.iter()) {
-            listens.push(Heard::of(listen, def.name.clone()));
-        }
+        listens.extend(def.listens.iter().flat_map(|l| l.iter()).map(|listen| Heard::of(listen, def.name.clone())));
     }
-    Collected { ui_events, ui_of, embeds_of, every_event, render_reads, steps, listens }
+    Collected { own, ui_events, ui_of, every_event, listens: Listens::of(listens) }
 }
 
 fn tick_part(tick: &TickDefinition, residence: &Residence) -> Part {
@@ -850,33 +949,29 @@ impl Reached {
         }
     }
 
-    fn follow(&mut self, emitter: &str, part: &Part, collected: &Collected) {
+    fn follow(&mut self, emitter: &str, part: &Part, collected: &Collected<'_>) {
         for event in &part.emits {
             self.reach(emitter, event);
-            for listen in &collected.listens {
-                if listen.event == *event && listen_source_matches(listen.source.as_ref(), emitter) {
-                    self.reach(&listen.listener, &listen.triggers);
-                }
+            for listen in collected.listens.heard(emitter, event) {
+                self.reach(&listen.listener, &listen.triggers);
             }
         }
         if part.any_emit && self.emitted_any.insert(emitter.to_string()) {
-            for (event, _) in collected.steps.get(emitter).into_iter().flatten() {
+            for (event, _) in collected.steps_of(emitter) {
                 self.reach(emitter, event);
             }
-            for listen in &collected.listens {
-                if listen_source_matches(listen.source.as_ref(), emitter) {
-                    self.reach(&listen.listener, &listen.triggers);
-                }
+            for listen in collected.listens.from(emitter) {
+                self.reach(&listen.listener, &listen.triggers);
             }
         }
     }
 }
 
-fn reachable_steps(traits: &[&TraitDefinition], collected: &Collected, client_ticks: &[(String, Part)]) -> HashSet<(String, String)> {
+fn reachable_steps(traits: &[&TraitDefinition], collected: &Collected<'_>, client_ticks: &[(String, Part)]) -> HashSet<(String, String)> {
     let mut reached = Reached::default();
     for def in traits {
         let all = client_run(def) || collected.every_event.contains(&def.name);
-        for (event, _) in collected.steps.get(&def.name).into_iter().flatten() {
+        for (event, _) in collected.steps_of(&def.name) {
             if all || LIFECYCLE.contains(&event.as_str()) || collected.ui_events.contains(event) {
                 reached.reach(&def.name, event);
             }
@@ -886,7 +981,7 @@ fn reachable_steps(traits: &[&TraitDefinition], collected: &Collected, client_ti
         reached.follow(emitter, part, collected);
     }
     while let Some((trait_name, event)) = reached.work.pop() {
-        for (step_event, part) in collected.steps.get(&trait_name).into_iter().flatten() {
+        for (step_event, part) in collected.steps_of(&trait_name) {
             if *step_event == event {
                 reached.follow(&trait_name, part, collected);
             }
@@ -905,17 +1000,8 @@ struct Admission {
 impl Admission {
     /// A step that hands an operator a credential is the program's alone, by every route but a declared input; a
     /// lifecycle event passes the gate anyway, since it dispatches nothing a client chose (G-CROSS-959, EXEC-FIELD-3).
-    fn new(traits: &[&TraitDefinition]) -> Self {
-        let credentialed = traits
-            .iter()
-            .flat_map(|def| {
-                def.state_machine
-                    .transitions
-                    .iter()
-                    .filter(|t| t.guard.iter().chain(t.effects.iter().flatten()).chain(t.ensures.iter().flatten()).any(uses_credential))
-                    .map(|t| (def.name.clone(), t.event.clone()))
-            })
-            .collect();
+    fn new(own: &OwnByTrait) -> Self {
+        let credentialed = own.traits.iter().flat_map(|(name, own)| own.credentialed.iter().map(move |event| (name.clone(), event.clone()))).collect();
         Self { credentialed, sendable: ByTrait::new(), refused: ByTrait::new() }
     }
 
@@ -935,12 +1021,12 @@ impl Admission {
     }
 
     /// Admits each trait's own steps; returns the client-run ones as the first legs to follow.
-    fn admit_steps(&mut self, traits: &[&TraitDefinition], collected: &Collected, client_traits: &HashSet<String>) -> Vec<(String, String)> {
+    fn admit_steps(&mut self, traits: &[&TraitDefinition], collected: &Collected<'_>, client_traits: &HashSet<String>) -> Vec<(String, String)> {
         let mut legs: Vec<(String, String)> = Vec::new();
         for def in traits {
             let own = client_traits.contains(&def.name);
             let all = own || collected.every_event.contains(&def.name);
-            for (event, _) in collected.steps.get(&def.name).into_iter().flatten() {
+            for (event, _) in collected.steps_of(&def.name) {
                 let origin = if LIFECYCLE.contains(&event.as_str()) {
                     Origin::Lifecycle
                 } else if own {
@@ -962,7 +1048,7 @@ impl Admission {
     /// control (or, with a bound tree, any listen heard from it) takes it from a client.
     /// An embedded `@trait` child's controls post to the trait that embeds it, at any depth.
     /// Answers the controls each trait takes.
-    fn admit_controls(&mut self, traits: &[&TraitDefinition], collected: &Collected) -> HashMap<String, Part> {
+    fn admit_controls(&mut self, traits: &[&TraitDefinition], collected: &Collected<'_>) -> HashMap<String, Part> {
         let mut pressed: HashMap<String, Part> = HashMap::new();
         let mut publishers: HashSet<String> = collected.every_event.clone();
         for def in traits {
@@ -978,20 +1064,18 @@ impl Admission {
                 }
                 if collected.every_event.contains(&name) {
                     publishers.insert(def.name.clone());
-                    for (event, _) in collected.steps.get(&def.name).into_iter().flatten() {
+                    for (event, _) in collected.steps_of(&def.name) {
                         self.admit(&def.name, event, Origin::Control);
                         pressed.entry(def.name.clone()).or_default().emits.push(event.clone());
                     }
                 }
-                stack.extend(collected.embeds_of.get(&name).into_iter().flatten().cloned());
+                stack.extend(collected.own.traits.get(&name).into_iter().flat_map(|own| own.embeds.iter().cloned()));
             }
         }
-        for listen in &collected.listens {
-            for emitter in &publishers {
-                if !matches!(listen.source, None | Some(ListenSource::Any)) && listen_source_matches(listen.source.as_ref(), emitter) {
-                    self.admit(emitter, &listen.event, Origin::Control);
-                    pressed.entry(emitter.clone()).or_default().emits.push(listen.event.clone());
-                }
+        for emitter in &publishers {
+            for listen in collected.listens.naming(emitter) {
+                self.admit(emitter, &listen.event, Origin::Control);
+                pressed.entry(emitter.clone()).or_default().emits.push(listen.event.clone());
             }
         }
         pressed
@@ -999,13 +1083,13 @@ impl Admission {
 
     /// G-CROSS-979: the browser fires every routed trait's tick that is not `[background]` (a server-awaited one
     /// included) and posts what it emits, so the trait's own arm for that emit is client-sendable (EXEC-TICK-2).
-    fn admit_ticks(&mut self, traits: &[&TraitDefinition], residence: &Residence, routed: &HashSet<String>, collected: &Collected) -> Vec<(String, Part)> {
+    fn admit_ticks(&mut self, traits: &[&TraitDefinition], residence: &Residence, routed: &HashSet<String>, collected: &Collected<'_>) -> Vec<(String, Part)> {
         let mut browser_ticks: Vec<(String, Part)> = Vec::new();
         for def in traits.iter().filter(|d| routed.contains(&d.name)) {
             for tick in def.ticks.iter().flatten().filter(|tick| !tick.background) {
                 let part = tick_part(tick, residence);
                 for event in &part.emits {
-                    if collected.steps.get(&def.name).is_some_and(|held| held.iter().any(|(step, _)| step == event)) {
+                    if collected.steps_of(&def.name).any(|(step, _)| step == event) {
                         self.admit(&def.name, event, Origin::Tick);
                     }
                 }
@@ -1016,10 +1100,10 @@ impl Admission {
     }
 
     /// Admits the listeners of what `emitter`'s `part` emits; a client-run listener is a further leg.
-    fn hear(&mut self, emitter: &str, part: &Part, collected: &Collected, client_traits: &HashSet<String>, legs: &mut Vec<(String, String)>) {
-        for listen in &collected.listens {
-            let heard_here = (part.any_emit || part.emits.contains(&listen.event)) && listen_source_matches(listen.source.as_ref(), emitter);
-            if heard_here && self.admit(&listen.listener, &listen.triggers, Origin::Leg) && client_traits.contains(&listen.listener) {
+    fn hear(&mut self, emitter: &str, part: &Part, collected: &Collected<'_>, client_traits: &HashSet<String>, legs: &mut Vec<(String, String)>) {
+        let any = part.any_emit.then(|| collected.listens.from(emitter)).into_iter().flatten();
+        for listen in any.chain(part.emits.iter().flat_map(|event| collected.listens.heard(emitter, event))) {
+            if self.admit(&listen.listener, &listen.triggers, Origin::Leg) && client_traits.contains(&listen.listener) {
                 legs.push((listen.listener.clone(), listen.triggers.clone()));
             }
         }
@@ -1028,7 +1112,7 @@ impl Admission {
     fn admit_legs<'p>(
         &mut self,
         traits: &[&TraitDefinition],
-        collected: &Collected,
+        collected: &Collected<'_>,
         client_traits: &HashSet<String>,
         heard: impl Iterator<Item = (&'p String, &'p Part)>,
         mut legs: Vec<(String, String)>,
@@ -1046,7 +1130,7 @@ impl Admission {
             if !client_only.contains(trait_name.as_str()) {
                 continue;
             }
-            for (step_event, part) in collected.steps.get(&trait_name).into_iter().flatten() {
+            for (step_event, part) in collected.steps_of(&trait_name) {
                 if *step_event == event {
                     self.hear(&trait_name, part, collected, client_traits, &mut legs);
                 }
@@ -1059,7 +1143,7 @@ impl Admission {
 fn browser_reads(
     traits: &[&TraitDefinition],
     residence: &Residence,
-    collected: &Collected,
+    collected: &Collected<'_>,
     client_ticks: &[(String, Part)],
     reachable: &HashSet<(String, String)>,
 ) -> (HashMap<String, BrowserFields>, HashMap<String, BrowserFields>) {
@@ -1067,10 +1151,10 @@ fn browser_reads(
     let mut writes: HashMap<String, BrowserFields> = HashMap::new();
     for def in traits {
         let mut written = BrowserFields::Named(HashSet::new());
-        let mut fields = collected.render_reads.get(&def.name).map_or(BrowserFields::Named(HashSet::new()), Part::fields);
+        let mut fields = collected.own.traits.get(&def.name).map_or(BrowserFields::Named(HashSet::new()), |own| own.painted.fields());
         let mut ran = false;
         let runs_here = client_run(def);
-        for (event, part) in collected.steps.get(&def.name).into_iter().flatten().filter(|_| runs_here) {
+        for (event, part) in collected.steps_of(&def.name).filter(|_| runs_here) {
             if reachable.contains(&(def.name.clone(), event.clone())) {
                 ran = true;
                 fields.union(&part.fields());
@@ -1112,6 +1196,15 @@ mod tests {
     use super::*;
     use crate::json_value::from_json_value;
 
+    fn own_of(traits: &[&TraitDefinition]) -> OwnByTrait {
+        let defs = traits.iter().map(|def| (def.name.clone(), std::sync::Arc::new((*def).clone()))).collect();
+        OwnByTrait::of(&defs, &Residence::none(), None)
+    }
+
+    fn origin_table(traits: &[&TraitDefinition], routed: &HashSet<String>, inputs: impl IntoIterator<Item = (String, String)>) -> ClientOrigin {
+        client_origin(traits, &Residence::none(), &ProgramWalk::of(traits, &own_of(traits)), routed, inputs)
+    }
+
     fn def(value: serde_json::Value) -> TraitDefinition {
         from_json_value(&value).expect("trait fixture")
     }
@@ -1146,7 +1239,7 @@ mod tests {
     fn origin_of(trait_name: &str, event: &str) -> Option<Origin> {
         let (traits, routed) = program();
         let refs: Vec<&TraitDefinition> = traits.iter().collect();
-        client_origin(&refs, &Residence::none(), &routed, [("Api".to_string(), "PING".to_string())]).origin(trait_name, event)
+        origin_table(&refs, &routed, [("Api".to_string(), "PING".to_string())]).origin(trait_name, event)
     }
 
     #[test]
@@ -1167,7 +1260,7 @@ mod tests {
                 { "from": "idle", "to": "idle", "event": "SAVE", "effects": [] },
                 { "from": "idle", "to": "idle", "event": "PURGE", "effects": [] }])) }))];
         let refs: Vec<&TraitDefinition> = traits.iter().collect();
-        let table = client_origin(&refs, &Residence::none(), &HashSet::from(["Menu".to_string()]), []);
+        let table = origin_table(&refs, &HashSet::from(["Menu".to_string()]), []);
         [table.origin("Menu", "SAVE"), table.origin("Menu", "PURGE")]
     }
 
@@ -1208,7 +1301,7 @@ mod tests {
         let (traits, mut routed) = program();
         routed.remove("Api");
         let refs: Vec<&TraitDefinition> = traits.iter().collect();
-        let table = client_origin(&refs, &Residence::none(), &routed, [("Api".to_string(), "PING".to_string())]);
+        let table = origin_table(&refs, &routed, [("Api".to_string(), "PING".to_string())]);
         assert_eq!(table.origin("Api", "PING"), None, "only the program sends it (EXEC-FIELD-3)");
         assert_eq!(origin_of("Api", "PING"), Some(Origin::Input), "control: a route page places Api");
     }
@@ -1217,7 +1310,7 @@ mod tests {
     fn a_client_run_trait_no_route_page_places_starts_no_step() {
         let (traits, _) = program();
         let refs: Vec<&TraitDefinition> = traits.iter().collect();
-        let table = client_origin(&refs, &Residence::none(), &HashSet::new(), []);
+        let table = origin_table(&refs, &HashSet::new(), []);
         assert_eq!(table.origin("Form", "SUBMIT"), None, "on a boot page the host runs it (EXEC-ENDPOINT-3a)");
         assert_eq!(table.origin("Uploader", "UPLOAD"), None, "so its emit is no leg either");
     }
@@ -1231,7 +1324,7 @@ mod tests {
         ];
         let refs: Vec<&TraitDefinition> = traits.iter().collect();
         let routed: HashSet<String> = ["Form", "Uploader"].into_iter().map(str::to_string).collect();
-        client_origin(&refs, &Residence::none(), &routed, []).origin("Uploader", "UPLOAD")
+        origin_table(&refs, &routed, []).origin("Uploader", "UPLOAD")
     }
 
     #[test]
@@ -1260,7 +1353,7 @@ mod tests {
         ];
         let refs: Vec<&TraitDefinition> = traits.iter().collect();
         let routed: HashSet<String> = ["Form", "Uploader", "Api"].into_iter().map(str::to_string).collect();
-        let table = client_origin(&refs, &Residence::none(), &routed, [("Api".to_string(), "PING".to_string())]);
+        let table = origin_table(&refs, &routed, [("Api".to_string(), "PING".to_string())]);
         [table.origin("Uploader", "UPLOAD"), table.origin("Uploader", "REFRESH"), table.origin("Api", "PING")]
     }
 
@@ -1276,7 +1369,7 @@ mod tests {
         ];
         let refs: Vec<&TraitDefinition> = traits.iter().collect();
         let routed: HashSet<String> = ["Form", "Uploader"].into_iter().map(str::to_string).collect();
-        let table = client_origin(&refs, &Residence::none(), &routed, []);
+        let table = origin_table(&refs, &routed, []);
         assert_eq!(table.credential_refusals(), vec![("Uploader", "UPLOAD", Origin::Leg)]);
         assert!(table.credential_refusals().iter().all(|(t, _, _)| *t != "Form"), "control: the client's own step is no refusal");
     }
@@ -1309,7 +1402,7 @@ mod tests {
         ];
         let refs: Vec<&TraitDefinition> = traits.iter().collect();
         let routed: HashSet<String> = ["Form", "Beat"].into_iter().map(str::to_string).collect();
-        let table = client_origin(&refs, &Residence::none(), &routed, []);
+        let table = origin_table(&refs, &routed, []);
         assert_eq!(table.origin("Form", "SUBMIT"), None);
         assert_eq!(table.origin("Beat", "BEAT"), None);
         assert_eq!(table.credential_refusals(), vec![("Beat", "BEAT", Origin::Tick), ("Form", "SUBMIT", Origin::ClientStep)]);
@@ -1320,7 +1413,7 @@ mod tests {
     fn the_entries_are_sorted_by_trait_and_event() {
         let (traits, routed) = program();
         let refs: Vec<&TraitDefinition> = traits.iter().collect();
-        let table = client_origin(&refs, &Residence::none(), &routed, []);
+        let table = origin_table(&refs, &routed, []);
         let keys: Vec<(&str, &str)> = table.entries().into_iter().map(|(t, e, _)| (t, e)).collect();
         let mut sorted = keys.clone();
         sorted.sort();
@@ -1338,7 +1431,7 @@ mod tests {
                 { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": pattern, prop: "PICKED" }]] }])) })));
         }
         let refs: Vec<&TraitDefinition> = traits.iter().collect();
-        let table = client_origin(&refs, &Residence::none(), &HashSet::new(), []);
+        let table = origin_table(&refs, &HashSet::new(), []);
         let expected: HashMap<String, HashSet<String>> = listen.map(|_| ("PICKED".to_string(), ["Watcher".to_string()].into_iter().collect())).into_iter().collect();
         assert_eq!(table.pattern_listeners, expected, "a button's action is an emit, never a subscription");
     }
@@ -1346,7 +1439,7 @@ mod tests {
     fn reads_of(traits: Vec<TraitDefinition>) -> HashMap<String, BrowserFields> {
         let refs: Vec<&TraitDefinition> = traits.iter().collect();
         let routed: HashSet<String> = ["Stage", "Session"].into_iter().map(str::to_string).collect();
-        client_origin(&refs, &Residence::none(), &routed, []).reads
+        origin_table(&refs, &routed, []).reads
     }
 
     #[test]
@@ -1380,7 +1473,7 @@ mod tests {
         ];
         let refs: Vec<&TraitDefinition> = traits.iter().collect();
         let routed: HashSet<String> = ["Form", "Uploader"].into_iter().map(str::to_string).collect();
-        client_origin(&refs, &Residence::none(), &routed, []).origin("Uploader", "UPLOAD")
+        origin_table(&refs, &routed, []).origin("Uploader", "UPLOAD")
     }
 
     fn save_button() -> serde_json::Value {
@@ -1424,7 +1517,7 @@ mod tests {
             step("IDLE", serde_json::json!([]))])) }));
         let listens: Vec<crate::schema::ListenDefinition> =
             heard.iter().map(|event| crate::json_value::from_json_value(&serde_json::json!({ "event": event, "triggers": "HEAR", "source": from_form() })).unwrap()).collect();
-        let saves = Saves::of(&[&form], &Residence::none(), listens.iter());
+        let saves = Saves::of(&[&form], &Residence::none(), &ProgramWalk::of(&[&form], &own_of(&[&form])), listens.iter());
         ["SAVE", "ASK", "TELL", "IDLE"].into_iter().filter(|event| saves.step("Form", event)).collect()
     }
 
@@ -1441,5 +1534,37 @@ mod tests {
     #[test]
     fn control_a_trait_not_loaded_yet_that_hears_another_event_changes_nothing() {
         assert_eq!(saving_steps(&["OTHER"]), ["SAVE", "ASK"]);
+    }
+
+    /// Whether what `Form` says on its own is the held reading once `change` was made to its definitions and residence.
+    fn kept(change: impl FnOnce(&mut HashMap<String, std::sync::Arc<TraitDefinition>>, &mut Residence)) -> bool {
+        let form = def(serde_json::json!({ "name": "Form", "stateMachine": machine(serde_json::json!([])) }));
+        let mut defs = HashMap::from([("Form".to_string(), std::sync::Arc::new(form))]);
+        let mut residence = Residence::none();
+        let held = OwnByTrait::of(&defs, &residence, None);
+        change(&mut defs, &mut residence);
+        std::sync::Arc::ptr_eq(&held.traits["Form"], &OwnByTrait::of(&defs, &residence, Some(&held)).traits["Form"])
+    }
+
+    #[test]
+    fn a_definition_the_next_program_still_holds_is_not_read_again() {
+        assert!(kept(|defs, _| {
+            let list = def(serde_json::json!({ "name": "List", "stateMachine": machine(serde_json::json!([])) }));
+            defs.insert("List".to_string(), std::sync::Arc::new(list));
+        }));
+    }
+
+    #[test]
+    fn control_a_replaced_definition_is_read_again() {
+        assert!(!kept(|defs, _| {
+            let again = (*defs["Form"]).clone();
+            defs.insert("Form".to_string(), std::sync::Arc::new(again));
+        }));
+    }
+
+    #[test]
+    fn control_operators_that_reside_elsewhere_are_read_again() {
+        let sites = std::collections::BTreeMap::from([("app/act".to_string(), RunsOn::Server)]);
+        assert!(!kept(|_, residence| *residence = Residence::none().with_operator_sites(std::sync::Arc::new(sites))));
     }
 }
