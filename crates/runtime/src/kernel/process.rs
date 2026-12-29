@@ -365,6 +365,11 @@ impl Origin {
         self.works().iter().filter(|work| matches!(work, Work::Frame(_))).fold(Origin::root(), |origin, work| origin.also(work.clone()))
     }
 
+    /// Whether both are work one message of a session's own process called its traits for, side by side.
+    pub(crate) fn beside(&self, other: &Origin) -> bool {
+        self.calls().any(|call| matches!(call.caller, ProcessId::Session(_)) && other.calls().any(|with| with.caller == call.caller))
+    }
+
     /// This origin and `work` too.
     #[must_use]
     pub(crate) fn also(&self, work: Work) -> Self {

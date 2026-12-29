@@ -746,8 +746,9 @@ impl DriverCalls {
     }
 
     /// The open call `asked` may wait for instead of one of its own: an identical read whose
-    /// frame has told that only work it booked is still to come, or that still waits for its place (not for an ask the
-    /// driver's own open call made: the place may be that call's);
+    /// frame has told that only work it booked is still to come, or that still waits for its place or was asked by another
+    /// trait of the same opening of the page (not for an ask the driver's own open call made: the place, or the turn, may
+    /// be that call's);
     /// or the same table ensure (EXEC-STORE-6). Never the call whose own work asks: its frame cannot end while that work waits
     /// in it (EXEC-CONC-14).
     fn shared_call(&self, asked: &Asked, shares: bool, of_driver: bool) -> Option<usize> {
@@ -757,7 +758,7 @@ impl DriverCalls {
         if !shares {
             return None;
         }
-        self.open.iter().position(|call| call.shares && !call.caused(&asked.origin) && (call.awaits_work() || !of_driver && !call.sent()) && call.ask.request == asked.ask.request)
+        self.open.iter().position(|call| call.shares && !call.caused(&asked.origin) && (call.awaits_work() || !of_driver && (!call.sent() || call.frame.origin().beside(&asked.origin))) && call.ask.request == asked.ask.request)
     }
 
     /// `asked` waits for the open call at `at`. Its own call's chain now rests on that call's, so whoever judges a wait on it
