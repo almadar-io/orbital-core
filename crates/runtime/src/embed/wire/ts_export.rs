@@ -71,7 +71,7 @@ declared_by_hand!(
 declared_by_hand!(
     AwaitingTrait,
     "AwaitingTrait",
-    "{ trait: string, event: string, from: string, renders: Array<{ trait: string, slot: string, drawing: JsonObject }> }"
+    "{ trait: string, event: string, from: string, renders: Array<{ trait: string, slot: string, drawing: JsonObject | string }> }"
 );
 declared_by_hand!(
     crate::effects::frame_delta::FrameOp,

@@ -777,8 +777,8 @@ pub struct AwaitingTrait {
     pub renders: Vec<AwaitedDrawing>,
 }
 
-/// What `trait` will draw into `slot`: the pattern a `render-ui` of the step would carry, without what only the
-/// answer holds.
+/// What `trait` will draw into `slot`: the pattern a `render-ui` of the step would carry (a bare `@trait.X` as its text),
+/// without what only the answer holds.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AwaitedDrawing {
     #[serde(rename = "trait")]
