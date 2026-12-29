@@ -179,12 +179,17 @@ impl RuntimeKernel {
         }
         let mut rows = self.effect_executor.sample_rows(&sample.entity, sample.limit, reader).map_err(failed)?;
         let read = rows.len();
+        // Misfits per field over every row read; what stays after the visible ones are taken off is the hidden rows'.
+        let mut unseen = std::collections::BTreeMap::<String, usize>::new();
         if let ReadScope::Scoped(policy) = &scope {
+            for (field, _) in rows.iter().flat_map(|row| self.row_field_misfits(&sample.entity, row)) {
+                *unseen.entry(field).or_default() += 1;
+            }
             self.step_held_read_ctx(reader, &[policy.value()], reader)
                 .and_then(|bound| apply_read_access(&mut rows, Some(policy), None, &bound, &sample.entity))
                 .map_err(|fault| failed(fault.to_string()))?;
         }
-        let misfits: Vec<SampleMisfit> = rows
+        let mut misfits: Vec<SampleMisfit> = rows
             .iter()
             .flat_map(|row| {
                 let id = row.get_path("id").as_deref().and_then(Value::as_str).unwrap_or_default().to_string();
@@ -193,6 +198,16 @@ impl RuntimeKernel {
                     .map(move |(field, reason)| SampleMisfit { id: id.clone(), field, reason })
             })
             .collect();
+        for misfit in &misfits {
+            if let Some(count) = unseen.get_mut(&misfit.field) {
+                *count -= 1;
+            }
+        }
+        let entity = &sample.entity;
+        misfits.extend(unseen.into_iter().flat_map(|(field, count)| {
+            let reason = format!("{entity}.{field}: a row @read hides does not fit its declaration");
+            (0..count).map(move |_| SampleMisfit { id: String::new(), field: field.clone(), reason: reason.clone() })
+        }));
         Ok(store_sample_result(&sample, &rows, read - rows.len(), &misfits))
     }
 

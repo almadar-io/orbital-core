@@ -105,7 +105,24 @@ fn rows_the_read_policy_hides_are_counted_beside_the_rows_read() {
     let state = serde_json::to_value(&turn.snapshot_trait("Sampler", None).entity).unwrap();
     assert_eq!(state["got"]["sampled"], 1.0, "{state}");
     assert_eq!(state["got"]["hidden"], 2.0, "the misfitting row n2 is hidden, and the answer says so: {state}");
-    assert_eq!(state["got"]["misfits"], json!([]), "{state}");
+    let unnamed = |field: &str| json!({ "entity": "Note", "id": "", "field": field, "reason": format!("Note.{field}: a row @read hides does not fit its declaration") });
+    assert_eq!(state["got"]["misfits"], json!([unnamed("due"), unnamed("rank")]), "a hidden misfit is counted per field: {state}");
+    let answer = state["got"].to_string();
+    for secret in ["n2", "first", "7", "2026"] {
+        assert!(!answer.contains(secret), "nothing of a hidden row is answered ({secret}): {state}");
+    }
+}
+
+#[test]
+fn control_fitting_hidden_rows_count_no_misfit_and_a_visible_misfit_is_still_named() {
+    let kernel = kernel_reading(json!(["=", "@entity.id", "n2"]));
+    let turn = kernel.program_turn();
+    crate::support::door::run(&turn, "Sampler", None, "SAMPLE", Value::Null).unwrap();
+    let state = serde_json::to_value(&turn.snapshot_trait("Sampler", None).entity).unwrap();
+    assert_eq!(state["got"]["hidden"], 2.0, "{state}");
+    let misfits = state["got"]["misfits"].as_array().cloned().unwrap_or_default();
+    assert_eq!(misfits.len(), 2, "{state}");
+    assert!(misfits.iter().all(|misfit| misfit["id"] == "n2"), "{state}");
 }
 
 #[test]

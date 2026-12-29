@@ -803,7 +803,8 @@ pub struct SampleMisfit {
 }
 
 /// `store/sample`'s result: one cell `{ entity, field, value }` per requested field of each sampled row (a field the row lacks a
-/// null value), `misfits`, `{ entity, id, field, reason }` for each field of a sampled row the declaration does not fit, `sampled`, how
+/// null value), `misfits`, `{ entity, id, field, reason }` for each field of a sampled row the declaration does not fit (a hidden
+/// row's with an empty id and a reason naming no value), `sampled`, how
 /// many rows were read, and `hidden`, how many the entity's `@read` withheld.
 pub fn store_sample_result(sample: &StoreSample, rows: &[Value], hidden: usize, misfits: &[SampleMisfit]) -> Value {
     let mut cells = Vec::new();
