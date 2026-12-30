@@ -13,6 +13,18 @@
     "version": "1.0.0",
     "orbitals": []
   },
-  "write": { "copyTemplate": true, "clean": false, "mode": "client" },
-  "options": {}
+  "write": {
+    "copyTemplate": true,
+    "clean": false,
+    "mode": "client"
+  },
+  "options": {
+    "themeSheet": {
+      "css": "",
+      "files": [],
+      "blocks": [],
+      "themes": [],
+      "definitions": []
+    }
+  }
 }

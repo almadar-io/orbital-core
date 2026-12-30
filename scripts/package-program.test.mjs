@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PLATFORMS, androidVersionRefusal, args, askedPlatforms, builtBinary, hostPlatform, irRange, repoOnly, shipsFrom, stage } from './package-program.mjs';
+import { PLATFORMS, androidVersionRefusal, args, askedPlatforms, builtAddOn, builtBinary, hostPlatform, irRange, repoOnly, shipsFrom, stage } from './package-program.mjs';
 
 test('only the stated platforms are staged; an unknown one is refused', () => {
   assert.deepEqual(askedPlatforms('windows-x64,linux-x64'), ['linux-x64', 'windows-x64']);
@@ -27,6 +27,12 @@ test('each build has its own cargo target dir holding its binaries at their targ
 test('control: a gnu program reads its Linux binary from the gnu target and leaves the others alone', () => {
   assert.equal(builtBinary('/t', 'dist', 'orb-desktop', 'linux-x64', 'gnu'), '/t/linux-gnu/x86_64-unknown-linux-gnu/dist/orb-desktop');
   assert.equal(builtBinary('/t', 'dist', 'orb-desktop', 'darwin-arm64', 'gnu'), '/t/darwin/aarch64-apple-darwin/dist/orb-desktop');
+});
+
+test('the Node add-on is read from the build that holds it: gnu on Linux, beside the binary elsewhere', () => {
+  assert.equal(builtAddOn('/t', 'dist', 'orbital-node', 'linux-x64'), '/t/linux-gnu/x86_64-unknown-linux-gnu/dist/liborbital_node.so');
+  assert.equal(builtAddOn('/t', 'dist', 'orbital-node', 'darwin-arm64'), '/t/darwin/aarch64-apple-darwin/dist/liborbital_node.dylib');
+  assert.equal(builtAddOn('/t', 'dist', 'orbital-node', 'windows-x64'), '/t/windows/x86_64-pc-windows-msvc/dist/orbital_node.dll');
 });
 
 test('the five platforms keep their npm os and cpu', () => {

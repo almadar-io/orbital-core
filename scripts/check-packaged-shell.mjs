@@ -61,6 +61,8 @@ const a = args(process.argv.slice(2));
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'packaged-shell-'));
 const packageCopy = path.join(work, 'package');
 fs.cpSync(a.package, packageCopy, { recursive: true });
+// The meta package sits beside the platform package in an install, under the program's own name.
+if (a.meta) fs.cpSync(a.meta, path.join(work, path.parse(a.binary).name), { recursive: true });
 const binary = path.join(packageCopy, 'bin', a.binary);
 const requestText = fs.readFileSync(a.request, 'utf8');
 const templates = templateDirs(packageCopy);

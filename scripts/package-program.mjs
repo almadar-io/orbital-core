@@ -16,9 +16,10 @@
  *   node package-program.mjs meta --name orb-shell-rust --version 18.0.0 --repo <shell repo root> --out <dir> \
  *        --kind shell --shell rust --describe <host binary> --platforms darwin-arm64,darwin-x64,linux-x64,linux-arm64,windows-x64
  *   node package-program.mjs stage --name orb-shell-rust --from <dir of cargo target dirs, one per build> --profile dist --version 18.0.0 --platforms <a,b,…> \
- *        --repo <shell repo root> --out <dir> --kind shell --shell rust [--libc musl|gnu] [--generated <dir>,…]
+ *        --repo <shell repo root> --out <dir> --kind shell --shell rust [--libc musl|gnu] [--generated <dir>,…] [--add-on <crate>=<file>]
  *        the stated platforms from the build trees under --from (the meta names all five whatever is staged): strips each binary into <out>/symbols, then the platform packages and meta;
- *        templates take only git-tracked files plus the --generated repo-relative dirs (built outputs such as the web client)
+ *        templates take only git-tracked files plus the --generated repo-relative dirs (built outputs such as the web client);
+ *        --add-on ships the Node add-on of <crate> beside the binary as <file>, on Linux from its gnu build
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -252,6 +253,24 @@ export function builtBinary(from, profile, name, plat, libc) {
   return path.join(from, p.build(libc), p.target(libc), profile, `${name}${p.exe}`);
 }
 
+/** Where each platform's Node add-on (the cdylib of `crate`) sits; Node on Linux loads a gnu build. */
+export function builtAddOn(from, profile, crate, plat) {
+  const p = PLATFORMS[plat];
+  const lib = crate.replaceAll('-', '_');
+  const file = { darwin: `lib${lib}.dylib`, linux: `lib${lib}.so`, win32: `${lib}.dll` }[p.os];
+  return path.join(from, p.build('gnu'), p.target('gnu'), profile, file);
+}
+
+/** Copy `built` into the package as `dest` and move its debug symbols to `symbols`; a Windows file brings its pdb for that step. */
+function placeStripped(built, dest, symbols, pdb) {
+  if (!fs.existsSync(built)) throw new Error(`missing build output ${built}`);
+  if (built !== dest) fs.copyFileSync(built, dest);
+  const beside = path.join(path.dirname(dest), `${path.parse(dest).name}.pdb`);
+  if (pdb) fs.copyFileSync(pdb, beside);
+  execFileSync('bash', [splitSymbols, dest, symbols], { stdio: 'inherit' });
+  fs.rmSync(beside, { force: true });
+}
+
 export function stage(a) {
   const asked = askedPlatforms(need(a, 'platforms'));
   const name = need(a, 'name');
@@ -272,6 +291,13 @@ export function stage(a) {
     if (PLATFORMS[plat].exe) fs.copyFileSync(path.join(path.dirname(binary), pdb), path.join(path.dirname(packaged), pdb));
     execFileSync('bash', [splitSymbols, packaged, path.join(symbols, `${name}-${plat}.symbols`)], { stdio: 'inherit' });
     fs.rmSync(path.join(path.dirname(packaged), pdb), { force: true });
+    if (a['add-on']) {
+      const [crate, file] = a['add-on'].split('=');
+      if (!crate || !file) throw new Error(`--add-on expects <crate>=<file>, got ${a['add-on']}`);
+      const addOn = builtAddOn(from, profile, crate, plat);
+      const addOnPdb = PLATFORMS[plat].exe ? path.join(path.dirname(addOn), `${crate.replaceAll('-', '_')}.pdb`) : undefined;
+      placeStripped(addOn, path.join(out, 'npm', plat, 'bin', file), path.join(symbols, `${name}-${plat}.symbols.${path.parse(file).name}-${path.extname(file).slice(1)}`), addOnPdb);
+    }
   }
   const ir = a.kind === 'shell' ? irRange(describeShell(builtBinary(from, profile, name, hostPlatform(), libc))) : undefined;
   meta({ ...a, _: 'meta', ir, platforms: Object.keys(PLATFORMS).join(','), out: path.join(out, 'npm') });
