@@ -19,6 +19,7 @@
  *        --repo <shell repo root> --out <dir> --kind shell --shell rust [--libc musl|gnu] [--generated <dir>,…] [--add-on <crate>=<file>]
  *        the stated platforms from the build trees under --from (the meta names all five whatever is staged): strips each binary into <out>/symbols, then the platform packages and meta;
  *        templates take only git-tracked files plus the --generated repo-relative dirs (built outputs such as the web client);
+ *        --ios-native-gpu <dir> takes the iPhone libraries from <dir>/<target>/<profile> and ships them packed in the meta package;
  *        --add-on ships the Node add-on of <crate> beside the binary as <file>, on Linux from its gnu build
  */
 import { execFileSync } from 'node:child_process';
@@ -53,6 +54,7 @@ function describeShell(binary) {
   return JSON.parse(execFileSync(binary, ['describe']).toString());
 }
 
+const packIosLibrary = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../../scripts/native/ios-native-library.sh');
 const splitSymbols = path.join(path.dirname(fileURLToPath(import.meta.url)), 'split-symbols.sh');
 
 export function args(argv) {
@@ -159,6 +161,13 @@ function platform(a) {
     if (name !== 'orb-shell-android') throw new Error('--android-native-gpu is only valid for orb-shell-android');
     copyDir(path.join(repo, 'renderers/native/template'), path.join(dir, 'templates/android-native-gpu'), tree);
   }
+  if (name === 'orb-shell-ios' && !a['ios-native-gpu']) {
+    throw new Error('orb-shell-ios requires --ios-native-gpu for a clean-install package');
+  }
+  if (a['ios-native-gpu']) {
+    if (name !== 'orb-shell-ios') throw new Error('--ios-native-gpu is only valid for orb-shell-ios');
+    copyDir(path.join(repo, 'renderers/native/template'), path.join(dir, 'templates/ios-native-gpu'), tree);
+  }
   if (a['android-native-gpu-mode'] && !a['android-native-gpu']) {
     throw new Error('--android-native-gpu-mode requires --android-native-gpu');
   }
@@ -215,6 +224,28 @@ function nativeGpuBundle(a, metaDir) {
   fs.copyFileSync(path.join(repo, 'renderers/native/contract.json'), path.join(metaDir, 'native-gpu/android/contract.json'));
 }
 
+/** The iPhone libraries ship once, in the meta package, one per target of the contract, as `make ios-native-gpu-bundle` packs them. */
+function iosGpuBundle(a, metaDir) {
+  const repo = need(a, 'repo');
+  const contract = nativeGpuContract(repo);
+  const bundle = path.join(metaDir, 'native-gpu/ios');
+  const libraries = {};
+  for (const target of contract.targets) {
+    const built = path.join(a['ios-native-gpu'], target, need(a, 'profile'), contract.library);
+    if (!fs.existsSync(built)) throw new Error(`missing build output ${built}`);
+    execFileSync('bash', [packIosLibrary, built, target, contract.minIos, path.join(bundle, target)], { stdio: ['ignore', 'inherit', 'ignore'] });
+    const library = path.join(bundle, target, `${contract.library}.tar.xz`);
+    libraries[target] = createHash('sha256').update(fs.readFileSync(library)).digest('hex');
+  }
+  write(path.join(bundle, 'manifest.json'), {
+    contractVersion: contract.contractVersion,
+    shellVersion: crateVersion(repo),
+    featureSet: contract.productionFeatureSet,
+    libraries,
+  });
+  fs.copyFileSync(path.join(repo, 'renderers/native/contract.json'), path.join(bundle, 'contract.json'));
+}
+
 function meta(a) {
   const name = need(a, 'name');
   const version = need(a, 'version');
@@ -235,6 +266,7 @@ function meta(a) {
     publishConfig: { access: 'public' },
   });
   if (a['android-native-gpu']) nativeGpuBundle(a, dir);
+  if (a['ios-native-gpu']) iosGpuBundle(a, dir);
   copyLegal(dir);
   console.log(`packaged ${dir}`);
 }
