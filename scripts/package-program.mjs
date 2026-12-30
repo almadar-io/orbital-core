@@ -14,9 +14,10 @@
  *   node package-program.mjs platform --name orb-shell-rust --binary <path> --platform darwin-arm64 \
  *        --version 18.0.0 --repo <shell repo root> --out <dir> [--shell rust]
  *   node package-program.mjs meta --name orb-shell-rust --version 18.0.0 --repo <shell repo root> --out <dir> \
- *        --kind shell --shell rust --describe <host binary> --platforms darwin-arm64,darwin-x64,linux-x64,linux-arm64,windows-x64 *   node package-program.mjs stage --name orb-shell-rust --from <cargo target dir> --profile dist --version 18.0.0 \
+ *        --kind shell --shell rust --describe <host binary> --platforms darwin-arm64,darwin-x64,linux-x64,linux-arm64,windows-x64
+ *   node package-program.mjs stage --name orb-shell-rust --from <cargo target dir> --profile dist --version 18.0.0 --platforms <a,b,…> \
  *        --repo <shell repo root> --out <dir> --kind shell --shell rust [--libc musl|gnu] [--generated <dir>,…]
- *        every platform from one build tree: strips each binary into <out>/symbols, then the platform packages and meta;
+ *        the stated platforms from one build tree (the meta names all five whatever is staged): strips each binary into <out>/symbols, then the platform packages and meta;
  *        templates take only git-tracked files plus the --generated repo-relative dirs (built outputs such as the web client)
  */
 import { execFileSync } from 'node:child_process';
@@ -237,13 +238,22 @@ function meta(a) {
   console.log(`packaged ${dir}`);
 }
 
+export function askedPlatforms(list) {
+  const names = list.split(',');
+  const unknown = names.filter((name) => !PLATFORMS[name]);
+  if (unknown.length) throw new Error(`unknown platform ${unknown.join(', ')} (expected ${Object.keys(PLATFORMS).join(', ')})`);
+  if (new Set(names).size !== names.length) throw new Error(`--platforms names a platform twice: ${list}`);
+  return Object.keys(PLATFORMS).filter((name) => names.includes(name));
+}
+
 /** Where each platform's binary sits in one cargo target dir that built every target. */
 export function builtBinary(from, profile, name, plat, libc) {
   const p = PLATFORMS[plat];
   return path.join(from, p.target(libc), profile, `${name}${p.exe}`);
 }
 
-function stage(a) {
+export function stage(a) {
+  const asked = askedPlatforms(need(a, 'platforms'));
   const name = need(a, 'name');
   const from = need(a, 'from');
   const profile = need(a, 'profile');
@@ -253,7 +263,7 @@ function stage(a) {
   fs.rmSync(out, { recursive: true, force: true });
   const symbols = path.join(out, 'symbols');
   const tree = trackedFiles(path.resolve(need(a, 'repo')), (a.generated ?? '').split(',').filter(Boolean));
-  for (const plat of Object.keys(PLATFORMS)) {
+  for (const plat of asked) {
     const binary = builtBinary(from, profile, name, plat, libc);
     if (!fs.existsSync(binary)) throw new Error(`missing build output ${binary}`);
     platform({ ...a, _: 'platform', platform: plat, binary, out: path.join(out, 'npm'), tree });

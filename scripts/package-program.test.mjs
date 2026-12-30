@@ -1,6 +1,22 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PLATFORMS, androidVersionRefusal, args, builtBinary, hostPlatform, irRange, repoOnly, shipsFrom } from './package-program.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PLATFORMS, androidVersionRefusal, args, askedPlatforms, builtBinary, hostPlatform, irRange, repoOnly, shipsFrom, stage } from './package-program.mjs';
+
+test('only the stated platforms are staged; an unknown one is refused', () => {
+  assert.deepEqual(askedPlatforms('windows-x64,linux-x64'), ['linux-x64', 'windows-x64']);
+  assert.throws(() => askedPlatforms('linux-x86'), /unknown platform linux-x86/);
+  assert.throws(() => askedPlatforms('linux-x64,linux-x64'), /twice/);
+});
+
+test('a stage must state its platforms, and an asked platform with no binary is an error', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orb-stage-'));
+  const a = { name: 'orb-desktop', from: path.join(dir, 'target'), profile: 'dist', out: path.join(dir, 'out'), repo: path.resolve(import.meta.dirname, '..'), kind: 'desktop', version: '1.0.0' };
+  assert.throws(() => stage(a), /--platforms is required/);
+  assert.throws(() => stage({ ...a, platforms: 'windows-x64' }), /missing build output .*x86_64-pc-windows-msvc/);
+});
 
 test('one cargo target dir holds every platform binary at its target triple', () => {
   assert.equal(builtBinary('/t', 'dist', 'orb-shell-typescript', 'linux-arm64', 'musl'), '/t/aarch64-unknown-linux-musl/dist/orb-shell-typescript');
