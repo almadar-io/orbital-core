@@ -1776,6 +1776,6 @@ fn the_types_decoded_by_their_printed_shape_alone_are_the_ones_serde_cannot_desc
     }
     let fallbacks = strict.fallbacks.borrow();
     let names: Vec<&str> = fallbacks.keys().map(String::as_str).collect();
-    assert_eq!(names, ["Accepted", "AffineAnswer", "CanvasTheme", "ClientEffect", "DispatchMode", "FailedAssets", "FrameDispatch", "FrameOp", "GrantAnchor", "KvCheckWire", "NetPart", "OsOp", "PageMeta", "PlayedStep", "PointAnswer", "PointerAnswer", "PointerRelease", "QueuedEvents", "ResolvedMotion", "RowCommit", "RowCommitWrite", "RowWriteOp", "SemanticTree", "Settled", "SkinnedVertices", "TraitConfigWire", "TriangleAffine", "VertexBoundsAnswer", "WorldMatrices"], "{fallbacks:#?}");
+    assert_eq!(names, ["Accepted", "AffineAnswer", "CanvasTheme", "ClientEffect", "DeclaredKind", "DispatchMode", "FailedAssets", "FrameDispatch", "FrameOp", "GrantAnchor", "HopKind", "HopOutcome", "HopProcessKind", "HopReason", "KvCheckWire", "NetPart", "OsOp", "PageMeta", "PlayedStep", "PointAnswer", "PointerAnswer", "PointerRelease", "QueuedEvents", "ResolvedMotion", "RowCommit", "RowCommitWrite", "RowTag", "RowWriteOp", "SemanticTree", "Settled", "SkinnedVertices", "TraitConfigWire", "TriangleAffine", "VertexBoundsAnswer", "WorldMatrices"], "{fallbacks:#?}");
     assert!(!fallbacks.contains_key("IoRequestWire"), "control: IoRequestWire is decoded from its serde derive");
 }
