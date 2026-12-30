@@ -9,7 +9,6 @@ autotests = false
 
 [dependencies]
 orbital-core-std = { path = "../std" }
-indexmap = { version = "2", default-features = false, features = ["serde"] }
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc", "preserve_order"] }
 thiserror = { version = "2", default-features = false }
@@ -46,7 +45,6 @@ default = ["std", "wire-drivers"]
 std = [
     "orbital-core-base/std",
     "orbital-core-eval/std",
-    "indexmap/std",
     "serde/std",
     "serde_json/std",
     "thiserror/std",
