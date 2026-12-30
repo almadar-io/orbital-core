@@ -15,9 +15,9 @@
  *        --version 18.0.0 --repo <shell repo root> --out <dir> [--shell rust]
  *   node package-program.mjs meta --name orb-shell-rust --version 18.0.0 --repo <shell repo root> --out <dir> \
  *        --kind shell --shell rust --describe <host binary> --platforms darwin-arm64,darwin-x64,linux-x64,linux-arm64,windows-x64
- *   node package-program.mjs stage --name orb-shell-rust --from <cargo target dir> --profile dist --version 18.0.0 --platforms <a,b,…> \
+ *   node package-program.mjs stage --name orb-shell-rust --from <dir of cargo target dirs, one per build> --profile dist --version 18.0.0 --platforms <a,b,…> \
  *        --repo <shell repo root> --out <dir> --kind shell --shell rust [--libc musl|gnu] [--generated <dir>,…]
- *        the stated platforms from one build tree (the meta names all five whatever is staged): strips each binary into <out>/symbols, then the platform packages and meta;
+ *        the stated platforms from the build trees under --from (the meta names all five whatever is staged): strips each binary into <out>/symbols, then the platform packages and meta;
  *        templates take only git-tracked files plus the --generated repo-relative dirs (built outputs such as the web client)
  */
 import { execFileSync } from 'node:child_process';
@@ -27,11 +27,11 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 export const PLATFORMS = {
-  'darwin-arm64': { os: 'darwin', cpu: 'arm64', target: () => 'aarch64-apple-darwin', exe: '' },
-  'darwin-x64': { os: 'darwin', cpu: 'x64', target: () => 'x86_64-apple-darwin', exe: '' },
-  'linux-x64': { os: 'linux', cpu: 'x64', target: (libc) => `x86_64-unknown-linux-${libc}`, exe: '' },
-  'linux-arm64': { os: 'linux', cpu: 'arm64', target: (libc) => `aarch64-unknown-linux-${libc}`, exe: '' },
-  'windows-x64': { os: 'win32', cpu: 'x64', target: () => 'x86_64-pc-windows-msvc', exe: '.exe' },
+  'darwin-arm64': { os: 'darwin', cpu: 'arm64', build: () => 'darwin', target: () => 'aarch64-apple-darwin', exe: '' },
+  'darwin-x64': { os: 'darwin', cpu: 'x64', build: () => 'darwin', target: () => 'x86_64-apple-darwin', exe: '' },
+  'linux-x64': { os: 'linux', cpu: 'x64', build: (libc) => (libc === 'gnu' ? 'linux-gnu' : 'linux'), target: (libc) => `x86_64-unknown-linux-${libc}`, exe: '' },
+  'linux-arm64': { os: 'linux', cpu: 'arm64', build: (libc) => (libc === 'gnu' ? 'linux-gnu' : 'linux'), target: (libc) => `aarch64-unknown-linux-${libc}`, exe: '' },
+  'windows-x64': { os: 'win32', cpu: 'x64', build: () => 'windows', target: () => 'x86_64-pc-windows-msvc', exe: '.exe' },
 };
 
 /** The package platform a binary built for this machine runs on. */
@@ -246,10 +246,10 @@ export function askedPlatforms(list) {
   return Object.keys(PLATFORMS).filter((name) => names.includes(name));
 }
 
-/** Where each platform's binary sits in one cargo target dir that built every target. */
+/** Where each platform's binary sits: the cargo target dir of its build, under `from`. */
 export function builtBinary(from, profile, name, plat, libc) {
   const p = PLATFORMS[plat];
-  return path.join(from, p.target(libc), profile, `${name}${p.exe}`);
+  return path.join(from, p.build(libc), p.target(libc), profile, `${name}${p.exe}`);
 }
 
 export function stage(a) {

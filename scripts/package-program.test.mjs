@@ -15,18 +15,18 @@ test('a stage must state its platforms, and an asked platform with no binary is 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orb-stage-'));
   const a = { name: 'orb-desktop', from: path.join(dir, 'target'), profile: 'dist', out: path.join(dir, 'out'), repo: path.resolve(import.meta.dirname, '..'), kind: 'desktop', version: '1.0.0' };
   assert.throws(() => stage(a), /--platforms is required/);
-  assert.throws(() => stage({ ...a, platforms: 'windows-x64' }), /missing build output .*x86_64-pc-windows-msvc/);
+  assert.throws(() => stage({ ...a, platforms: 'windows-x64' }), /missing build output .*windows\/x86_64-pc-windows-msvc/);
 });
 
-test('one cargo target dir holds every platform binary at its target triple', () => {
-  assert.equal(builtBinary('/t', 'dist', 'orb-shell-typescript', 'linux-arm64', 'musl'), '/t/aarch64-unknown-linux-musl/dist/orb-shell-typescript');
-  assert.equal(builtBinary('/t', 'dist', 'orb-shell-typescript', 'windows-x64', 'musl'), '/t/x86_64-pc-windows-msvc/dist/orb-shell-typescript.exe');
-  assert.equal(builtBinary('/t', 'dist', 'orb-shell-typescript', 'darwin-x64', 'musl'), '/t/x86_64-apple-darwin/dist/orb-shell-typescript');
+test('each build has its own cargo target dir holding its binaries at their target triples', () => {
+  assert.equal(builtBinary('/t', 'dist', 'orb-shell-typescript', 'linux-arm64', 'musl'), '/t/linux/aarch64-unknown-linux-musl/dist/orb-shell-typescript');
+  assert.equal(builtBinary('/t', 'dist', 'orb-shell-typescript', 'windows-x64', 'musl'), '/t/windows/x86_64-pc-windows-msvc/dist/orb-shell-typescript.exe');
+  assert.equal(builtBinary('/t', 'dist', 'orb-shell-typescript', 'darwin-x64', 'musl'), '/t/darwin/x86_64-apple-darwin/dist/orb-shell-typescript');
 });
 
 test('control: a gnu program reads its Linux binary from the gnu target and leaves the others alone', () => {
-  assert.equal(builtBinary('/t', 'dist', 'orb-desktop', 'linux-x64', 'gnu'), '/t/x86_64-unknown-linux-gnu/dist/orb-desktop');
-  assert.equal(builtBinary('/t', 'dist', 'orb-desktop', 'darwin-arm64', 'gnu'), '/t/aarch64-apple-darwin/dist/orb-desktop');
+  assert.equal(builtBinary('/t', 'dist', 'orb-desktop', 'linux-x64', 'gnu'), '/t/linux-gnu/x86_64-unknown-linux-gnu/dist/orb-desktop');
+  assert.equal(builtBinary('/t', 'dist', 'orb-desktop', 'darwin-arm64', 'gnu'), '/t/darwin/aarch64-apple-darwin/dist/orb-desktop');
 });
 
 test('the five platforms keep their npm os and cpu', () => {
