@@ -3,17 +3,18 @@
 use super::*;
 use super::hosts::unprovided;
 
-/// `bytes` of operating-system CSPRNG output; wasm hosts answer `Random` themselves.
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+/// `bytes` of operating-system CSPRNG output, from the same source as [`fresh_entropy`] on every build (the browser's
+/// `crypto.getRandomValues` on wasm).
+#[cfg(feature = "std")]
 pub(super) fn os_random(bytes: u32) -> Result<Vec<u8>, String> {
     let mut buf = vec![0u8; bytes as usize];
     getrandom::getrandom(&mut buf).map_err(|e| format!("random: {e}"))?;
     Ok(buf)
 }
 
-#[cfg(any(target_arch = "wasm32", not(feature = "std")))]
+#[cfg(not(feature = "std"))]
 pub(super) fn os_random(_bytes: u32) -> Result<Vec<u8>, String> {
-    Err("random: the host must answer Random".to_string())
+    Err("random: this build has no operating-system entropy".to_string())
 }
 
 /// Thirty-two bytes of fresh operating-system entropy for a sealed operator. Drawn by the kernel, never journaled.
