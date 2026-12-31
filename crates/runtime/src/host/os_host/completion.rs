@@ -164,11 +164,10 @@ impl Completions {
     }
 
     /// The source of stream `key` ended: close the key and tell the sink, unless `cancel-call` or a new ask took it first.
+    /// The end is claimed and delivered as a finite outcome is, so the key stays owed until the sink has it.
     pub(crate) fn end_stream(&self, key: &str, lease: u64, site: &CallSite) {
-        if self.cancel_current(key, lease) {
-            if let Some(sink) = self.sink() {
-                sink.ended(site, key);
-            }
+        if self.claim_current(key, lease) {
+            self.deliver_with(key, |sink| sink.ended(site, key));
         }
     }
 
@@ -4231,6 +4230,41 @@ mod tests {
         open_stream(&completions, "s1", vec![StreamPoll::Item(exited(1.0)), StreamPoll::Ended]);
         wait_until("the end", || !ends.0.lock().is_empty());
         assert_eq!(*ends.0.lock(), vec!["s1".to_string()]);
+        assert!(completions.live_keys().is_empty());
+    }
+
+    struct EndSeen {
+        completions: std::sync::OnceLock<std::sync::Weak<Completions>>,
+        counted: Mutex<Vec<bool>>,
+    }
+    impl OsCompletionSink for EndSeen {
+        fn complete(&self, _: &CallSite, _: &str, _: Result<Value, OsError>) {}
+        fn ended(&self, _: &CallSite, key: &str) {
+            let completions = self.completions.get().and_then(std::sync::Weak::upgrade).expect("the completions");
+            self.counted.lock().push(completions.delivering_any() || completions.live_keys().iter().any(|live| live == key));
+        }
+    }
+
+    #[test]
+    fn a_stream_end_is_counted_as_work_until_the_sink_has_heard_it() {
+        let completions = Arc::new(Completions::default());
+        let seen = Arc::new(EndSeen { completions: std::sync::OnceLock::new(), counted: Mutex::new(Vec::new()) });
+        let _ = seen.completions.set(Arc::downgrade(&completions));
+        completions.set_sink(seen.clone());
+        open_stream(&completions, "s3", vec![StreamPoll::Item(exited(1.0)), StreamPoll::Ended]);
+        wait_until("the end", || !seen.counted.lock().is_empty());
+        assert_eq!(*seen.counted.lock(), vec![true], "a run that looks while the end is handed over must see work owed");
+    }
+
+    #[test]
+    fn control_a_stream_end_once_heard_is_no_work_owed() {
+        let completions = Arc::new(Completions::default());
+        let seen = Arc::new(EndSeen { completions: std::sync::OnceLock::new(), counted: Mutex::new(Vec::new()) });
+        let _ = seen.completions.set(Arc::downgrade(&completions));
+        completions.set_sink(seen.clone());
+        open_stream(&completions, "s4", vec![StreamPoll::Ended]);
+        wait_until("the end", || !seen.counted.lock().is_empty());
+        wait_until("the hand-over to finish", || !completions.delivering_any());
         assert!(completions.live_keys().is_empty());
     }
 
