@@ -318,15 +318,21 @@ fn narrows_plain(narrow: &crate::schema::types::FieldDefinition, plain: &crate::
     plain_is_bare && (domain_over_string || money_over_number)
 }
 
+/// A relation holds the id of the row it names, so its rows are the rows a string field holds.
+pub(crate) fn relation_storage_type(type_name: &str) -> &str {
+    if type_name == "relation" {
+        "string"
+    } else {
+        type_name
+    }
+}
+
 fn declared_shape_of(field: &crate::schema::types::FieldDefinition) -> String {
     let mut shape = match serde_json::to_value(&field.field_type) {
         Ok(serde_json::Value::String(name)) => name,
         _ => format!("{:?}", field.field_type),
     };
-    // A relation holds the id of the row it names, so its rows are the rows a string field holds.
-    if shape == "relation" {
-        shape = "string".to_string();
-    }
+    shape = relation_storage_type(&shape).to_string();
     if let Some(values) = field.values.as_ref() {
         let mut domain: Vec<&str> = values.iter().map(String::as_str).collect();
         domain.sort_unstable();

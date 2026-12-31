@@ -1290,7 +1290,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: latent.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-815` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
+Next code: `G-ORBITAL-CORE-816` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
 
 - **G-ORBITAL-CORE-814** [architectural] — A store driver that waits only on its own timer loses the call. Owner: orbital-core runtime (`kernel/store_park.rs` `leave_settled`; `book` is called from `host/os_host/completion.rs` alone). A parked store call ends with no reply once no booked host ask is open, and an armed deadline tick (`std-delay`) of the driver's frame is not booked, so the call ends the moment the wait starts and the tick never fires. Seen 2026-12-29 in the launchpad's Analytics tab: the driver got 202 from db-explore, armed 400 ms, and the ask ended "store driver AnalyticsRows sent no reply" 0.15 ms later. Drivers that arm a timer beside an open host ask (`std-row-store-postgres`, its reply timeout beside `os/recv`) are not hit. Worked around in the analytics board, which now asks the box outside a store read (std-analytics-stats `readBy: composer`). Reproduce: a driver that answers ROW_LIST only from `Delay.ELAPSED`. Fix: an armed deadline of a store call's frame is work of that call until it fires or is cancelled, and its firing steps that frame; say so in EXEC-STORE-4. Prevention rung: (3) a runtime test and a parity script with a driver that waits on a timer alone; none exists. Left with it: the unused `AnalyticsRows` orbital of `std-analytics-board` (composed by std-launchpad, almadar-review-launchpad and review-launchpad-fixture) is to be deleted.
   Pillar: 2. Severity: medium. Evidence: observed. Validate-preventable: no. Root cause: one-off.
@@ -1893,6 +1893,11 @@ Next code: `G-ORBITAL-CORE-815` (748 to 751, 755 and 756 are taken by drafts tha
 
 ## Open gaps
 
+- **G-ORBITAL-CORE-815** [mechanical] — `os/symlink`'s declared signature types its first argument (the link target) as `string | { anchor, path }`, but the fs host (`crates/runtime/src/host/os_host/fs/ops/paths.rs` `symlink`) reads it with `arg_str` and never resolves an anchor there, because a link target is literal text written into the link; so a call with an anchored target passes `orb validate` and fails at run time with "os/symlink: argument 1 must be a string". Seen 2026-12-31 writing `eval-workdir-link.lolo` (almadar-behaviors studio/evals), which now builds the target with `os/getenv` plus `os/path-join`. Owner: orbital-core's operator definition for `os/symlink` (declare the target `string`, so the type checker refuses an anchor). Reproduce: `(os/symlink { anchor: { env: "HOME" } path: "x" } { anchor: "cwd" path: "l" } …)` validates, then errors when run. Prevention rung: (1) the `.lolo` type system, through the operator signature.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: yes (type system).
 - **G-ORBITAL-CORE-587** [architectural] — A calling-thread host that never registers the landed hook holds landed work until its next call: C `orbital_kernel_on_landed` and JNI `nativeOnLanded` are optional, nothing refuses or logs when they are missing, and no mobile caller is in the tree. Owner: orbital-core runtime with orbital-ffi. Symptom: an answer that lands on a worker while the app is idle does not reach the UI until the user touches it. Reproduction: by reading. Prevention rung: a test that drains a real landed turn through the registered hook; make the hook required at init.
   Pillar: 2. Severity: medium.
   Root cause: one-off.

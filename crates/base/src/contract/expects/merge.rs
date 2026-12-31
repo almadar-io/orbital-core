@@ -1,6 +1,7 @@
 //! Merging expectation shapes field by field.
 
 use super::*;
+use serde::Deserialize;
 
 pub(super) fn relation_core(relation: &Value) -> Value {
     let mut out = Map::new();
@@ -21,6 +22,20 @@ pub(super) fn sorted_keys(v: Option<&Value>) -> Vec<String> {
     keys
 }
 
+fn is_relation_type(field: &Value) -> bool {
+    field.get("type").and_then(Value::as_str) == Some("relation")
+}
+
+/// A to-one relation and a plain string declare the same stored id.
+fn holds_one_id_as(relation: &Value, other: &Value) -> bool {
+    other.get("type").and_then(Value::as_str) == Some("string")
+        && other.get("values").is_none()
+        && relation
+            .get("relation")
+            .and_then(|r| RelationDefinition::deserialize(r).ok())
+            .is_some_and(|r| !r.is_to_many())
+}
+
 pub(super) fn merge_field(prior: &Value, field: &Value) -> Result<Value, String> {
     let name = field
         .get("name")
@@ -30,8 +45,13 @@ pub(super) fn merge_field(prior: &Value, field: &Value) -> Result<Value, String>
     if base_type(prior) != base_type(field) {
         return Err(mismatch(name));
     }
-    let is_relation = prior.get("type") == Some(&Value::from("relation"))
-        && field.get("type") == Some(&Value::from("relation"));
+    let is_relation = is_relation_type(prior) && is_relation_type(field);
+    let adopted = match (is_relation_type(prior), is_relation_type(field)) {
+        (true, false) if !holds_one_id_as(prior, field) => return Err(mismatch(name)),
+        (false, true) if !holds_one_id_as(field, prior) => return Err(mismatch(name)),
+        (false, true) => Some(field),
+        _ => None,
+    };
     if is_relation {
         let (p, f) = (&prior["relation"], &field["relation"]);
         if let (Some(a), Some(b)) = (p.get("entityId"), f.get("entityId")) {
@@ -66,6 +86,13 @@ pub(super) fn merge_field(prior: &Value, field: &Value) -> Result<Value, String>
         }
     }
     let mut merged = prior.as_object().cloned().unwrap_or_default();
+    if let Some(relation_side) = adopted {
+        for key in ["type", "relation"] {
+            if let Some(v) = relation_side.get(key) {
+                merged.insert(key.into(), v.clone());
+            }
+        }
+    }
     if prior.get("required") == Some(&Value::Bool(true))
         || field.get("required") == Some(&Value::Bool(true))
     {

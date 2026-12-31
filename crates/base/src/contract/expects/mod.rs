@@ -16,7 +16,8 @@ use serde_json::{Map, Value};
 use crate::ir::expr::{OirBinding, OirBindingRoot};
 use crate::route::{extract_static_path_prefix, path_matches_pattern};
 use crate::schema::sexpr::SExpression;
-use crate::schema::types::ExpectDeclaration;
+use crate::schema::types::{ExpectDeclaration, RelationDefinition};
+use crate::type_compat::relation_storage_type;
 
 /// A cross-boundary usage derivation could not turn into a declaration.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -56,7 +57,7 @@ fn base_type(field: &Value) -> Option<&str> {
     field
         .get("type")
         .and_then(Value::as_str)
-        .map(|t| if t == "enum" { "string" } else { t })
+        .map(|t| if t == "enum" { "string" } else { relation_storage_type(t) })
 }
 
 mod merge;

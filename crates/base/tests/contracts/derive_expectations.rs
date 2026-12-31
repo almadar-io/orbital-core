@@ -913,6 +913,49 @@ fn shape_union_accepts_reordered_structured_keys_and_same_arity_tuples() {
 }
 
 #[test]
+fn shape_union_reads_a_string_as_the_id_a_to_one_relation_holds() {
+    let string = json!([{ "name": "memberId", "type": "string", "required": true }]);
+    for cardinality in [None, Some("one"), Some("many-to-one")] {
+        let mut declared = json!({ "entity": "Person" });
+        if let Some(c) = cardinality {
+            declared["cardinality"] = json!(c);
+        }
+        let relation = json!([{ "name": "memberId", "type": "relation", "relation": declared }]);
+        for (prior, incoming) in [(&string, &relation), (&relation, &string)] {
+            let merged = merge_expectation_shape(Some(prior), Some(incoming))
+                .unwrap()
+                .unwrap();
+            assert_eq!(merged[0]["type"], "relation");
+            assert_eq!(merged[0]["relation"], declared);
+            assert_eq!(merged[0]["required"], true);
+        }
+    }
+}
+
+#[test]
+fn control_shape_union_refuses_a_relation_against_a_number_or_a_to_many_against_a_string() {
+    let one = json!([{ "name": "field", "type": "relation", "relation": { "entity": "A", "cardinality": "one" } }]);
+    let mut refused = vec![
+        (one.clone(), json!([{ "name": "field", "type": "number" }])),
+        (one, json!([{ "name": "field", "type": "enum", "values": ["a"] }])),
+    ];
+    for cardinality in ["many", "one-to-many", "many-to-many"] {
+        refused.push((
+            json!([{ "name": "field", "type": "relation", "relation": { "entity": "A", "cardinality": cardinality } }]),
+            json!([{ "name": "field", "type": "string" }]),
+        ));
+    }
+    for (left, right) in refused {
+        for (prior, incoming) in [(&left, &right), (&right, &left)] {
+            assert!(
+                merge_expectation_shape(Some(prior), Some(incoming)).is_err(),
+                "{prior} + {incoming}"
+            );
+        }
+    }
+}
+
+#[test]
 fn shape_union_refuses_incompatible_constraints_instead_of_dropping_them() {
     for (prior, incoming) in [
         (
