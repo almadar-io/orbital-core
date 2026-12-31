@@ -113,6 +113,7 @@ impl RuntimeKernel {
     pub(crate) fn sched_command(&self, command: &SchedCommand) -> Result<Value, ProcFailure> {
         match command {
             SchedCommand::Push { id } => {
+                let id = &self.addressed(id);
                 self.proc_missing(id)?;
                 Ok(Value::record([("pushed", Value::Bool(self.owners.wake_process(id)))]))
             }

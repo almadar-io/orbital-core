@@ -52,6 +52,31 @@ pub(super) fn memory_scope<'a>(trait_name: &'a str, row: &str, keyed: bool) -> s
 }
 pub(super) const ROW_INIT_EVENT: &str = "INIT";
 
+/// What names the process of each trait's instances (EXEC-CONC-15): a `[shared]` entity's for every trait on it; for the keyed
+/// traits on any other entity the first of them registered, so a row has one owner however many traits step it and a
+/// trait that loads later never renames it; else the trait's own.
+pub(super) fn row_owners_of(next: &super::program_snapshot::ProgramSnapshot) -> HashMap<String, std::sync::Arc<str>> {
+    let entity_of = |name: &str| next.trait_definitions.get(name).and_then(|def| def.linked_entity.as_deref());
+    let keyed = |name: &str| next.listeners.is_keyed(name);
+    let mut first: HashMap<&str, std::sync::Arc<str>> = HashMap::new();
+    for name in next.listeners.order().iter().filter(|name| keyed(name)) {
+        if let Some(entity) = entity_of(name) {
+            first.entry(entity).or_insert_with(|| name.as_str().into());
+        }
+    }
+    next.trait_definitions
+        .keys()
+        .map(|name| {
+            let owner = match entity_of(name) {
+                Some(entity) if next.entity_definitions.get(entity).is_some_and(|def| def.shared) => entity.into(),
+                Some(entity) if keyed(name) => first.get(entity).cloned().unwrap_or_else(|| name.as_str().into()),
+                _ => name.as_str().into(),
+            };
+            (name.clone(), owner)
+        })
+        .collect()
+}
+
 impl RuntimeKernel {
     fn entity_type_of(&self, trait_name: &str) -> String {
         self.linked_entity_of(trait_name)
@@ -82,15 +107,9 @@ impl RuntimeKernel {
         row != RUNTIME_SINGLETON && self.program().listeners.is_keyed(trait_name)
     }
 
-    /// What names the process of a keyed row of `trait_name`: its entity when that is `[shared]`, else the trait.
+    /// What names the process of a keyed row of `trait_name` ([`row_owners_of`]).
     pub(super) fn row_owner(&self, trait_name: &str) -> std::sync::Arc<str> {
-        let program = self.program();
-        let entity = program.trait_definitions.get(trait_name).and_then(|d| d.linked_entity.as_deref()).unwrap_or(trait_name);
-        if self.entity_is_shared(entity) {
-            entity.into()
-        } else {
-            trait_name.into()
-        }
+        self.program().row_owners.get(trait_name).cloned().unwrap_or_else(|| trait_name.into())
     }
 
     /// Whether a live instance of any trait linked to `entity_type` holds `row`, `trait_name`'s own in `own` aside.
@@ -660,7 +679,8 @@ impl crate::kernel::Turn<'_> {
         if let Some(holder) = self.instance_holder(trait_name, row) {
             self.kernel().forget_row_frames(holder.at(row), trait_name, &entity_type, row);
         }
-        if let Some(process @ ProcessId::Row(..)) = &here {
+        let ended = here.as_ref().filter(|process| matches!(process, ProcessId::Row(..)) && !self.kernel().records.held_by_another_trait(process.borrowed(), trait_name, row));
+        if let Some(process) = ended {
             self.kernel().session_lives.close_guests_of(process.borrowed());
         }
         if let Some(process) = &here {
@@ -671,7 +691,9 @@ impl crate::kernel::Turn<'_> {
         }
         #[cfg(feature = "wire-drivers")]
         self.end_socket_holder_row(trait_name, row);
-        self.kernel().notify_proc_down(&super::process::ProcessId::Row(self.kernel().row_owner(trait_name), row.into()), "ended", None);
+        if let Some(process) = ended {
+            self.kernel().notify_proc_down(process, "ended", None);
+        }
         deleted.map_err(KernelError::Internal)?;
         Ok(())
     }
@@ -1271,9 +1293,9 @@ mod session_end_tests {
     }
 
     #[test]
-    fn control_two_keyed_traits_on_a_plain_entity_at_one_row_are_two_processes() {
+    fn two_keyed_traits_on_a_plain_entity_at_one_row_are_one_process() {
         let kernel = rows_kernel();
-        assert_ne!(kernel.program_turn().row_process("C", "r1"), kernel.program_turn().row_process("D", "r1"));
+        assert_eq!(kernel.program_turn().row_process("C", "r1"), kernel.program_turn().row_process("D", "r1"));
         assert_ne!(kernel.program_turn().row_process("A", "r1"), kernel.program_turn().row_process("A", "r2"), "control: one trait's two rows are two processes");
     }
 

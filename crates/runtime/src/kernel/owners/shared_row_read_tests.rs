@@ -75,6 +75,11 @@
             { "from": "idle", "to": "idle", "event": "WORK" }, { "from": "open", "to": "open", "event": "WORK" },
             // Its page is sent the fields it reads (EXEC-DIST-8): this arm reads the title.
             { "from": "open", "to": "open", "event": "SEE", "effects": [["render-ui", "main", { "type": "typography", "content": "@entity.title" }]] }]);
+        let mut clerk = program["orbitals"][0]["traits"][1].clone();
+        clerk["name"] = json!("Clerk");
+        clerk.as_object_mut().unwrap().remove("listens");
+        program["orbitals"][0]["traits"].as_array_mut().unwrap().push(clerk);
+        program["orbitals"][0]["pages"][0]["traits"].as_array_mut().unwrap().push(json!({ "ref": "Clerk" }));
         program
     }
 
@@ -84,7 +89,11 @@
     }
 
     fn save_line(kernel: &RuntimeKernel, owner: &str) {
-        let outcomes = kernel.program_turn().dispatch("Line", Some("k1"), "SAVE", from_json_value(&json!({ "owner": owner })).unwrap()).unwrap();
+        save_by(kernel, "Line", owner);
+    }
+
+    fn save_by(kernel: &RuntimeKernel, writer: &str, owner: &str) {
+        let outcomes = kernel.program_turn().dispatch(writer, Some("k1"), "SAVE", from_json_value(&json!({ "owner": owner })).unwrap()).unwrap();
         assert!(outcomes.iter().any(|(_, result)| result.executed && result.effect_results.iter().all(|effect| !effect.is_failed())), "{outcomes:?}");
     }
 
@@ -110,16 +119,20 @@
         format!("{:?}", kernel.program_turn().snapshot_trait("Mirror", Some("k1")).entity).contains("secret")
     }
 
+    fn mirror_process(kernel: &RuntimeKernel) -> ProcessId {
+        kernel.owner_of_instance("Mirror", "k1", None)
+    }
+
     fn mirror_mail(kernel: &RuntimeKernel) -> usize {
-        kernel.owner_pool().procs.with(&ProcessId::row("Mirror", "k1"), |proc| proc.queue.len()).unwrap_or(0)
+        kernel.owner_pool().procs.with(&mirror_process(kernel), |proc| proc.queue.len()).unwrap_or(0)
     }
 
     #[test]
     fn a_sibling_mid_step_reads_once_its_row_is_let_go_and_waiting_saves_are_one_notice() {
         let kernel = held_mirror(true);
-        let holding = kernel.owner_pool().hold(ProcessId::row("Mirror", "k1"));
-        save_line(&kernel, "anonymous");
-        save_line(&kernel, "anonymous");
+        let holding = kernel.owner_pool().hold(mirror_process(&kernel));
+        save_by(&kernel, "Clerk", "anonymous");
+        save_by(&kernel, "Clerk", "anonymous");
         kernel.settle_host_work();
         assert_eq!(mirror_mail(&kernel), 1);
         assert!(!mirror_reads_secret(&kernel), "a held row's frame was written from outside its turn");
@@ -127,16 +140,16 @@
         kernel.settle_host_work();
         assert_eq!(mirror_mail(&kernel), 0);
         assert!(mirror_reads_secret(&kernel));
-        let _holding = kernel.owner_pool().hold(ProcessId::row("Mirror", "k1"));
-        save_line(&kernel, "anonymous");
+        let _holding = kernel.owner_pool().hold(mirror_process(&kernel));
+        save_by(&kernel, "Clerk", "anonymous");
         assert_eq!(mirror_mail(&kernel), 1, "control: a save after the read posts a new notice");
     }
 
     #[test]
     fn a_sibling_whose_row_was_deleted_before_it_read_writes_nothing_and_lets_the_row_go() {
         let kernel = held_mirror(true);
-        let holding = kernel.owner_pool().hold(ProcessId::row("Mirror", "k1"));
-        save_line(&kernel, "anonymous");
+        let holding = kernel.owner_pool().hold(mirror_process(&kernel));
+        save_by(&kernel, "Clerk", "anonymous");
         kernel.entity_source().delete("Doc", "k1").unwrap();
         drop(holding);
         kernel.settle_host_work();
@@ -217,7 +230,8 @@
     #[test]
     fn control_a_save_tells_no_sibling_row_that_holds_no_instance() {
         let kernel = saved_beside(false);
-        assert!(!kernel.owner_pool().procs.has(&ProcessId::row("Mirror", "k1")));
+        assert_eq!(mirror_mail(&kernel), 0);
+        assert!(kernel.program_turn().get_state("Mirror", Some("k1")).is_none());
     }
 
     /// A kernel whose published live items the test takes.

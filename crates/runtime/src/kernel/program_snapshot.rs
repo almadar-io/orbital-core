@@ -43,6 +43,8 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) server_endpoint_traits: Arc<HashSet<String>>,
     /// The keyed traits whose rows are each a process of their own, set at publish.
     pub(crate) row_process_traits: Arc<HashSet<String>>,
+    /// What names the process of each trait's instances (EXEC-CONC-15), set at publish.
+    pub(crate) row_owners: Arc<HashMap<String, Arc<str>>>,
     /// The traits listed on, or embedded by a trait listed on, any protocol endpoint page (EXEC-ENDPOINT-3).
     pub(crate) endpoint_mounted_traits: Arc<HashSet<String>>,
     /// The traits listed on, or embedded by a trait listed on, any page.
@@ -271,6 +273,7 @@ impl ProgramSnapshot {
             step_accesses: Arc::clone(&self.step_accesses),
             server_endpoint_traits: Arc::clone(&self.server_endpoint_traits),
             row_process_traits: Arc::clone(&self.row_process_traits),
+            row_owners: Arc::clone(&self.row_owners),
             endpoint_mounted_traits: Arc::clone(&self.endpoint_mounted_traits),
             page_listed_traits: Arc::clone(&self.page_listed_traits),
             trait_definitions: Arc::clone(&self.trait_definitions),
@@ -529,6 +532,7 @@ impl RuntimeKernel {
         next.owner_classes = Arc::new(owner_classes);
         next.owner_lines = Arc::new(owner_lines);
         next.row_process_traits = Arc::new(self.row_process_traits_of(&next));
+        next.row_owners = Arc::new(super::keyed_rows::row_owners_of(&next));
         next.step_accesses = Arc::new(super::owners::step_accesses_of(&next));
         let mut inbound_events: HashMap<String, Vec<InboundRoute>> = HashMap::new();
         for route in next.schemas.values().flat_map(|schema| orbital_core_base::inbound::inbound_routes_of(schema)) {
@@ -588,6 +592,7 @@ mod next_copy_tests {
             step_accesses,
             server_endpoint_traits,
             row_process_traits,
+            row_owners,
             endpoint_mounted_traits,
             page_listed_traits,
             trait_definitions,
@@ -641,6 +646,7 @@ mod next_copy_tests {
         assert!(Arc::ptr_eq(&step_accesses, &held.step_accesses));
         assert!(Arc::ptr_eq(&server_endpoint_traits, &held.server_endpoint_traits));
         assert!(Arc::ptr_eq(&row_process_traits, &held.row_process_traits));
+        assert!(Arc::ptr_eq(&row_owners, &held.row_owners));
         assert!(Arc::ptr_eq(&endpoint_mounted_traits, &held.endpoint_mounted_traits));
         assert!(Arc::ptr_eq(&page_listed_traits, &held.page_listed_traits));
         assert!(Arc::ptr_eq(&trait_definitions, &held.trait_definitions));

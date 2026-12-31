@@ -296,11 +296,11 @@
     }
 
     #[test]
-    fn control_two_traits_on_a_plain_entity_row_are_two_mailboxes() {
+    fn two_traits_on_a_plain_entity_row_are_one_mailbox() {
         let kernel = shared_rows();
         let pool = kernel.owner_pool();
         let to = Some(pool.scheduler_of("C", "r1"));
-        assert_ne!(pool.process_of(to, &tick_at("C", "r1")), pool.process_of(to, &tick_at("D", "r1")));
+        assert_eq!(pool.process_of(to, &tick_at("C", "r1")), pool.process_of(to, &tick_at("D", "r1")));
         assert_ne!(pool.process_of(to, &tick_at("A", "r1")), pool.process_of(to, &tick_at("A", "r2")), "control: one trait's two rows are two processes");
     }
 
@@ -1621,16 +1621,17 @@
     fn instance_record_of_route_per_and_endpoint_traits() {
         let one = crate::process_result::RUNTIME_SINGLETON;
         assert_instance_records(&declared(), &[
+            // EXEC-CONC-15 (owner 2026-12-31): every keyed trait on `Job` steps a row in its one process, which `Routed` names.
             // EXEC-DIST-9 (owner 2026-12-27): a route page's `per` row is one process per key, shared by sessions.
             ("Routed", "k1", Some("ana"), ProcessId::row("Routed", "k1")),
             ("Routed", "k1", None, ProcessId::row("Routed", "k1")),
             ("Routed", one, Some("ana"), ProcessId::Program),
             // A route page and an endpoint page: not endpoint only, so as the route one.
-            ("Both", "k1", Some("ana"), ProcessId::row("Both", "k1")),
+            ("Both", "k1", Some("ana"), ProcessId::row("Routed", "k1")),
             ("Poll", one, Some("ana"), ProcessId::part("ana", "Poll")),
             ("Poll", one, None, ProcessId::Program),
-            ("Hook", "k1", Some("ana"), ProcessId::row("Hook", "k1")),
-            ("Hook", "k1", None, ProcessId::row("Hook", "k1")),
+            ("Hook", "k1", Some("ana"), ProcessId::row("Routed", "k1")),
+            ("Hook", "k1", None, ProcessId::row("Routed", "k1")),
         ]);
     }
 
@@ -1639,12 +1640,12 @@
         let one = crate::process_result::RUNTIME_SINGLETON;
         assert_instance_records(&declared(), &[
             ("Owned", one, Some("ana"), ProcessId::Program),
-            ("OwnedKeyed", "k1", Some("ana"), ProcessId::row("OwnedKeyed", "k1")),
+            ("OwnedKeyed", "k1", Some("ana"), ProcessId::row("Routed", "k1")),
             ("OwnedKeyed", one, Some("ana"), ProcessId::Program),
             ("Viewed", one, Some("ana"), ProcessId::part("ana", "Viewed")),
             ("Viewed", one, None, ProcessId::Program),
-            ("ViewedKeyed", "k1", Some("ana"), ProcessId::row("ViewedKeyed", "k1")),
-            ("ViewedKeyed", one, Some("ana"), ProcessId::part("ana", "ViewedKeyed")),
+            ("ViewedKeyed", "k1", Some("ana"), ProcessId::row("Routed", "k1")),
+            ("ViewedKeyed", one, Some("ana"), ProcessId::part("ana", "Routed")),
             ("Rowed", one, Some("ana"), ProcessId::Program),
         ]);
     }
@@ -3009,4 +3010,118 @@
         let site = crate::resumable::CallSite { orbital: None, trait_name: "Driver".into(), follow_on: false, entity_id: "other".to_string(), emit: Default::default() };
         let context = crate::kernel::viewer_dispatch::RunContext::at_boundary(None);
         assert_ne!(retired_frame().completion_receiver_for(Some(&site), None, &context), ProcessId::store_call("other"));
+    }
+
+    /// Two traits on one entity, `First` before `Second`, and `Alone` on another: each hears `Desk.WORK` and `Desk.DONE` per key.
+    fn two_on_one_entity() -> serde_json::Value {
+        let keyed = |name: &str, entity: &str| {
+            let listen = |event: &str| json!({ "event": event, "triggers": event, "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Front", "trait": "Desk" } });
+            json!({ "name": name, "linkedEntity": entity, "listens": [listen("WORK"), listen("DONE")],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "got" }], "transitions": [
+                    { "from": "idle", "to": "got", "event": "WORK", "effects": [] },
+                    { "from": "got", "to": "idle", "event": "DONE", "effects": [] }] } })
+        };
+        let entity = |name: &str| json!({ "name": name, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "val", "type": "number", "default": 0 }] });
+        let said = |event: &str| json!({ "event": event, "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] });
+        json!({ "name": "pair", "typeContractVersion": 1, "orbitals": [
+            { "name": "Front", "entity": entity("Order"),
+              "traits": [{ "name": "Desk", "linkedEntity": "Order", "emits": [said("WORK"), said("DONE")],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "SAY_WORK", "effects": [["emit", "WORK", { "key": "@payload.key" }]] }] } }],
+              "pages": [{ "name": "FrontBoot", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }] }] },
+            { "name": "Work", "entity": entity("Piece"), "traits": [keyed("First", "Piece"), keyed("Second", "Piece")],
+              "pages": [{ "name": "WorkBoot", "path": "", "protocol": "boot", "traits": [{ "ref": "First" }, { "ref": "Second" }] }] },
+            { "name": "Other", "entity": entity("Lone"), "traits": [keyed("Alone", "Lone")],
+              "pages": [{ "name": "OtherBoot", "path": "", "protocol": "boot", "traits": [{ "ref": "Alone" }] }] },
+            { "name": "Guard", "entity": entity("Post"),
+              "traits": [{ "name": "Watch", "linkedEntity": "Post", "listens": [{ "event": "$PROC_DOWN", "triggers": "DOWN", "key": "@payload.id" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "heard" }], "transitions": [
+                      { "from": "idle", "to": "heard", "event": "DOWN", "guard": ["=", "@payload.id", "Second#k1"], "effects": [] }] } }],
+              "pages": [{ "name": "GuardBoot", "path": "", "protocol": "boot", "traits": [{ "ref": "Watch" }] }] }] })
+    }
+
+    /// Post `event` to `trait_name`'s row as a program does, by the address `<trait>#<row>`.
+    fn post_to_row(kernel: &Arc<RuntimeKernel>, trait_name: &str, row: &str, event: &str) {
+        let _ = kernel.proc_command(&ProcCommand::Create { kind: "row".into(), key: format!("{trait_name}#{row}") }, &ProcessId::Program);
+        let post = json!({ "post": { "id": format!("{trait_name}#{row}"), "trait": trait_name, "message": { "event": event, "payload": { "key": row } } } });
+        let (command, _) = ProcCommand::read(&from_json_value(&post).unwrap()).unwrap();
+        kernel.proc_command(&command, &ProcessId::Program).unwrap_or_else(|refused| panic!("{trait_name}#{row} refused {event}: {refused:?}"));
+    }
+
+    /// `Desk` tells both traits on `Piece` at once, with nobody waiting for either: each delivery is mailed to its owner.
+    fn desk_says_work(kernel: &Arc<RuntimeKernel>, row: &str) {
+        kernel.detached_turn().dispatch("Desk", None, "SAY_WORK", from_json_value(&json!({ "key": row })).unwrap()).expect("Desk speaks");
+    }
+
+    fn state_of(kernel: &Arc<RuntimeKernel>, trait_name: &str, row: &str) -> Option<String> {
+        kernel.program_turn().get_state(trait_name, Some(row)).map(|state| state.current_state)
+    }
+
+    #[test]
+    fn a_keyed_row_two_traits_share_has_one_owner() {
+        let kernel = served_with(two_on_one_entity());
+        let first = kernel.owner_of_instance("First", "k1", None);
+        assert_eq!(kernel.owner_of_instance("Second", "k1", None), first, "two processes own one row of Piece");
+        assert_eq!(first, ProcessId::row("First", "k1"), "the first of its traits names it");
+        assert_eq!(kernel.owner_of_instance("Second", "k1", Some("ana")), first);
+    }
+
+    #[test]
+    fn control_rows_of_two_keys_or_two_entities_have_owners_of_their_own() {
+        let kernel = served_with(two_on_one_entity());
+        assert_ne!(kernel.owner_of_instance("First", "k1", None), kernel.owner_of_instance("Second", "k2", None));
+        assert_eq!(kernel.owner_of_instance("Alone", "k1", None), ProcessId::row("Alone", "k1"));
+    }
+
+    #[test]
+    fn two_traits_reaching_an_unmade_row_at_once_both_step_it() {
+        let kernel = served_with(two_on_one_entity());
+        let keys: Vec<String> = (0..50).map(|n| format!("k{n}")).collect();
+        for key in &keys {
+            desk_says_work(&kernel, key);
+        }
+        let lost = || -> Vec<String> {
+            let missed = |name: &&str, key: &str| state_of(&kernel, name, key).as_deref() != Some("got");
+            keys.iter().flat_map(|key| ["First", "Second"].iter().filter(|name| missed(name, key)).map(|name| format!("{name}#{key}")).collect::<Vec<_>>()).collect()
+        };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !lost().is_empty() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(lost(), Vec::<String>::new(), "deliveries lost of 100");
+    }
+
+    #[test]
+    fn a_shared_rows_process_ends_with_the_last_trait_on_it() {
+        let kernel = served_with(two_on_one_entity());
+        let owner = kernel.owner_of_instance("First", "k1", None);
+        desk_says_work(&kernel, "k1");
+        for name in ["First", "Second"] {
+            until("the row to be worked on", || state_of(&kernel, name, "k1").as_deref() == Some("got"));
+        }
+        kernel.proc_command(&ProcCommand::Monitor { id: owner.clone() }, &ProcessId::row("Alone", "w")).expect("monitored");
+        let monitors = || kernel.owners.procs.with(&owner, |proc| proc.monitors.len()).unwrap_or(0);
+        post_to_row(&kernel, "First", "k1", "DONE");
+        until("First to go", || state_of(&kernel, "First", "k1").is_none());
+        assert_eq!(state_of(&kernel, "Second", "k1").as_deref(), Some("got"));
+        assert_eq!(monitors(), 1, "told that a process ended whose row Second still works on");
+        post_to_row(&kernel, "Second", "k1", "DONE");
+        until("Second to go", || state_of(&kernel, "Second", "k1").is_none());
+        until("the monitor to be told", || monitors() == 0);
+    }
+
+    #[test]
+    fn a_monitor_hears_the_address_it_named() {
+        let kernel = served_with(two_on_one_entity());
+        desk_says_work(&kernel, "k1");
+        for name in ["First", "Second"] {
+            until("the row to be worked on", || state_of(&kernel, name, "k1").as_deref() == Some("got"));
+        }
+        kernel.proc_command(&ProcCommand::Create { kind: "row".into(), key: "Watch#w1".into() }, &ProcessId::Program).expect("made");
+        kernel.proc_command(&ProcCommand::Monitor { id: ProcessId::row("Second", "k1") }, &ProcessId::row("Watch", "w1")).expect("monitored");
+        for name in ["First", "Second"] {
+            post_to_row(&kernel, name, "k1", "DONE");
+            until("the trait to go", || state_of(&kernel, name, "k1").is_none());
+        }
+        until("Watch to hear Second#k1", || state_of(&kernel, "Watch", "w1").as_deref() == Some("heard"));
     }

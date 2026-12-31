@@ -1174,10 +1174,15 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: A4.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-775** [architectural] — A keyed entity row held by two traits has two processes, so its deletion is not decided by one of them. The proven half is fixed (one trait's drop no longer deletes a row another trait holds: tests `a_quiet_traits_drop_keeps_the_row_another_trait_still_holds` and its control). Left, by reading: two processes going quiet together can both keep the row, or one deletes it while the other makes it; a non-keyed trait that is the last holder never deletes it (`session_life.rs` 278). Owner: orbital-core runtime. No app met it. Two owner questions before a design: is the process of a keyed row (entity, row) for every entity, and may a session's end delete a row a persist line made. Prevention rung: (3) a two-holder test.
+- **G-ORBITAL-CORE-775** [architectural] — An entity row whose last holder is a trait without a `per` key is never deleted. The rest of this entry is fixed: a keyed row has one owner process for every keyed trait on its entity, which alone makes and drops it (EXEC-CONC-15; tests `a_keyed_row_two_traits_share_has_one_owner`, `two_traits_reaching_an_unmade_row_at_once_both_step_it`, `a_shared_rows_process_ends_with_the_last_trait_on_it`). Left, by reading: a non-keyed trait that is the last holder deletes nothing (`session_life.rs` 278). Owner: orbital-core runtime. Symptom: a `[runtime]` row stays in memory after its session. No app met it. Owner question before a design: may a session's end delete a row a persist line made. Prevention rung: (3) a two-holder test.
   Pillar: 1. Severity: medium.
   Root cause: one-off.
   Evidence: latent.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-816** [architectural] — A `per` listener whose `when` is false still makes the row and runs its `INIT`. Owner: orbital-core runtime (`kernel/dispatch_run/units.rs`: the row is made before `step_unit` judges the listen's guard; a request's posted `when` is judged first and makes none, EXEC-STEP-1a). Symptom: in a Trait Wars battle all 43 machine traits on one entity ran `INIT` for one unit's event; an `INIT` with effects does work nobody asked for. Reproduction: the program in G-ORB-743; seen there by the Trait Wars session, read in the code here. Decide with it: a `when` that reads `@entity` or `@state` of a row not made yet. Prevention rung: (3) a kernel test that counts `INIT` steps for a refused `when`, with an admitted control.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
   Validate-preventable: no.
 - **G-ORBITAL-CORE-776** [mechanical] — A guard refused by a remote owner still steps the composed ancestors. Owner: orbital-core runtime (row and owner calls, `kernel/dispatch_run`). By reading in the unlanded driver copy; whether main does the same is not checked. No app met it. Reproduction: none run. Prevention rung: (3) a kernel test with a refusing owner and an admitting control.
   Pillar: 1. Severity: low.
@@ -1290,7 +1295,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: latent.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-816` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
+Next code: `G-ORBITAL-CORE-817` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
 
 - **G-ORBITAL-CORE-814** [architectural] — A store driver that waits only on its own timer loses the call. Owner: orbital-core runtime (`kernel/store_park.rs` `leave_settled`; `book` is called from `host/os_host/completion.rs` alone). A parked store call ends with no reply once no booked host ask is open, and an armed deadline tick (`std-delay`) of the driver's frame is not booked, so the call ends the moment the wait starts and the tick never fires. Seen 2026-12-29 in the launchpad's Analytics tab: the driver got 202 from db-explore, armed 400 ms, and the ask ended "store driver AnalyticsRows sent no reply" 0.15 ms later. Drivers that arm a timer beside an open host ask (`std-row-store-postgres`, its reply timeout beside `os/recv`) are not hit. Worked around in the analytics board, which now asks the box outside a store read (std-analytics-stats `readBy: composer`). Reproduce: a driver that answers ROW_LIST only from `Delay.ELAPSED`. Fix: an armed deadline of a store call's frame is work of that call until it fires or is cancelled, and its firing steps that frame; say so in EXEC-STORE-4. Prevention rung: (3) a runtime test and a parity script with a driver that waits on a timer alone; none exists. Left with it: the unused `AnalyticsRows` orbital of `std-analytics-board` (composed by std-launchpad, almadar-review-launchpad and review-launchpad-fixture) is to be deleted.
   Pillar: 2. Severity: medium. Evidence: observed. Validate-preventable: no. Root cause: one-off.

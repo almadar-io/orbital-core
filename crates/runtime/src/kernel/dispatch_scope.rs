@@ -1180,6 +1180,11 @@ impl ProcessRecords {
         })
     }
 
+    /// Whether the process `process` names holds `row` for a trait other than `trait_name`: it outlives that one's drop.
+    pub(super) fn held_by_another_trait(&self, process: ProcessRef<'_>, trait_name: &str, row: &str) -> bool {
+        self.read_at(process, |record| record.states.instances().any(|held| held.trait_name != trait_name && held.entity_id.as_deref() == Some(row))).unwrap_or(false)
+    }
+
     /// Removes `trait_name`'s instance `row` from the process `process` names; a keyed row's record goes when that
     /// leaves it holding nothing.
     pub(super) fn remove_state(&self, process: ProcessRef<'_>, trait_name: &str, row: &str) {

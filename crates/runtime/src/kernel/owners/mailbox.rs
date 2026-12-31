@@ -569,7 +569,7 @@ pub(super) struct Proc {
     /// Made by a `proc/submit` create: the process stays until a drop, though nothing is queued.
     pub(super) created: bool,
     /// The processes a `proc/submit` monitor registered to hear of this one ending.
-    pub(super) monitors: Vec<ProcessId>,
+    pub(super) monitors: Vec<super::proc_submit::Monitor>,
     /// The holds of `held` that a `proc/submit` hold took and its release has not given back.
     pub(super) holds_made: usize,
     /// How many times a wake has visited this mailbox, running or not: facts read off its lock are stale once it moves.

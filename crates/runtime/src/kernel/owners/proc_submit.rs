@@ -25,6 +25,13 @@ impl ProcFailure {
     }
 }
 
+/// Who hears of a process's end, and the address it named the process by, which is the one it is told.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::kernel) struct Monitor {
+    by: ProcessId,
+    named: ProcessId,
+}
+
 /// Whether anything but the submit holds keeps `proc` (the turn in hand is the caller's to judge).
 fn has_work(proc: &Proc) -> bool {
     !proc.queue.is_empty() || proc.asking > 0 || proc.starting > 0 || !proc.instances.is_empty() || proc.held > proc.holds_made || proc.host_parks.iter().any(|park| !park.ended) || proc.traits_at_work()
@@ -35,7 +42,7 @@ fn in_flight(id: &ProcessId) -> ProcFailure {
 }
 
 /// Give back `proc`'s submit holds and unmake it; answers who monitored it, and the mailboxes its last hold kept waiting.
-fn release_for_drop(id: &ProcessId, proc: &mut Proc) -> Result<(Vec<ProcessId>, Vec<ProcessId>), ProcFailure> {
+fn release_for_drop(id: &ProcessId, proc: &mut Proc) -> Result<(Vec<Monitor>, Vec<ProcessId>), ProcFailure> {
     if has_work(proc) {
         return Err(in_flight(id));
     }
@@ -67,6 +74,14 @@ pub(super) fn process(spelled: &str) -> Result<ProcessId, String> {
 }
 
 impl ProcCommand {
+    /// The process the command names; a `create` names the one it makes by its key.
+    fn names(&self) -> Option<&ProcessId> {
+        match self {
+            ProcCommand::Create { .. } => None,
+            ProcCommand::Post { id, .. } | ProcCommand::Take { id, .. } | ProcCommand::Hold { id } | ProcCommand::Release { id } | ProcCommand::Monitor { id } => Some(id),
+        }
+    }
+
     /// The proc kind the command needs a grant for.
     pub(crate) fn kind(&self) -> ProcKind {
         match self {
@@ -142,26 +157,27 @@ impl RuntimeKernel {
     pub(crate) fn notify_proc_down(&self, id: &ProcessId, reason: &str, error: Option<&str>) {
         let monitors = self.owners.procs.with(id, |proc| std::mem::take(&mut proc.monitors)).unwrap_or_default();
         self.owners.rest(id);
-        self.deliver_proc_down(id, monitors, reason, error);
+        self.deliver_proc_down(monitors, reason, error);
     }
 
-    fn deliver_proc_down(&self, id: &ProcessId, monitors: Vec<ProcessId>, reason: &str, error: Option<&str>) {
-        if monitors.is_empty() {
-            return;
-        }
-        let mut fields = vec![("id", Value::string(id.spelled().as_str())), ("reason", Value::string(reason))];
-        if let Some(error) = error {
-            fields.push(("error", Value::string(error)));
-        }
-        let payload = Value::object(fields.into_iter().map(|(key, value)| (key.into(), value)).collect::<ValueMap>());
-        let mut heard = Vec::new();
-        self.program_turn().collect_listener_targets(&BusEventSource::default(), "", orbital_core_base::bus_event::PROC_DOWN_EVENT, &payload, &[], &mut heard);
-        let op = if heard.is_empty() { None } else { self.root_op() };
-        for monitor in monitors {
+    fn deliver_proc_down(&self, monitors: Vec<Monitor>, reason: &str, error: Option<&str>) {
+        for Monitor { by: monitor, named } in monitors {
+            let mut fields = vec![("id", Value::string(named.spelled().as_str())), ("reason", Value::string(reason))];
+            if let Some(error) = error {
+                fields.push(("error", Value::string(error)));
+            }
+            let payload = Value::object(fields.into_iter().map(|(key, value)| (key.into(), value)).collect::<ValueMap>());
+            let mut heard = Vec::new();
+            self.program_turn().collect_listener_targets(&BusEventSource::default(), "", orbital_core_base::bus_event::PROC_DOWN_EVENT, &payload, &[], &mut heard);
+            let op = if heard.is_empty() { None } else { self.root_op() };
             for item in &heard {
                 let trait_name = item.trait_name.as_str();
                 let (at, context, to) = match &monitor {
-                    ProcessId::Row(owner, row) if self.row_owner(trait_name) == *owner => {
+                    // Of a row several traits step, only one that is on it hears.
+                    ProcessId::Row(owner, row)
+                        if self.row_owner(trait_name) == *owner
+                            && (self.records.holds_state(monitor.borrowed(), trait_name, row) || !self.records.held_by_another_trait(monitor.borrowed(), trait_name, row)) =>
+                    {
                         (Some(Box::new((item.trait_name.clone(), row.to_string()))), Arc::new(crate::kernel::viewer_dispatch::RunContext::detached().with_op(op)), monitor.clone())
                     }
                     ProcessId::Program if self.program_wide(trait_name) => (None, Arc::new(crate::kernel::viewer_dispatch::RunContext::detached().with_op(op)), monitor.clone()),
@@ -227,6 +243,14 @@ impl RuntimeKernel {
         }
     }
 
+    /// The process a program's address `<trait>#<row>` reaches: the row's one owner, whichever of its traits it names.
+    pub(super) fn addressed(&self, id: &ProcessId) -> ProcessId {
+        match id {
+            ProcessId::Row(name, row) => ProcessId::Row(self.row_owner(name), Arc::clone(row)),
+            own => own.clone(),
+        }
+    }
+
     fn may_drop(&self, id: &ProcessId) -> Result<(), ProcFailure> {
         if matches!(id, ProcessId::Program) {
             return Err(ProcFailure::new("invalid", "the program's process lives as long as the program"));
@@ -239,6 +263,7 @@ impl RuntimeKernel {
 
     /// Refuses at once what a drop refuses; else queues it as the process's last message. `done` hears either, once.
     pub(crate) fn begin_drop(&self, id: &ProcessId, done: Box<dyn FnOnce(Result<(), ProcFailure>) + Send>) {
+        let id = &self.addressed(id);
         if let Err(refused) = self.may_drop(id) {
             return done(Err(refused));
         }
@@ -273,15 +298,15 @@ impl RuntimeKernel {
     }
 
     /// A session is ended as any session's end ends it (EXEC-METAL-8); another process loses its guests and its record.
-    fn dropped(self: &Arc<Self>, id: &ProcessId, monitors: Vec<ProcessId>, done: Box<dyn FnOnce(Result<(), ProcFailure>) + Send>) {
+    fn dropped(self: &Arc<Self>, id: &ProcessId, monitors: Vec<Monitor>, done: Box<dyn FnOnce(Result<(), ProcFailure>) + Send>) {
         match id {
             ProcessId::Session(session) => {
                 self.bind_session_ends();
-                let (kernel, ended) = (Arc::clone(self), id.clone());
+                let kernel = Arc::clone(self);
                 self.session_lives.end_here(
                     session,
                     Some(Box::new(move || {
-                        kernel.deliver_proc_down(&ended, monitors, "ended", None);
+                        kernel.deliver_proc_down(monitors, "ended", None);
                         done(Ok(()));
                     })),
                 );
@@ -289,7 +314,7 @@ impl RuntimeKernel {
             _ => {
                 self.session_lives.close_guests_of(id.borrowed());
                 self.records.drop_process(id.borrowed());
-                self.deliver_proc_down(id, monitors, "ended", None);
+                self.deliver_proc_down(monitors, "ended", None);
                 done(Ok(()));
             }
         }
@@ -298,6 +323,7 @@ impl RuntimeKernel {
     /// Run one `proc/submit` command on this kernel's processes for `asker`. Grants are the caller's to check.
     pub(crate) fn proc_command(&self, command: &ProcCommand, asker: &ProcessId) -> Result<Value, ProcFailure> {
         let pool = &self.owners;
+        let id = &command.names().map_or(ProcessId::Program, |id| self.addressed(id));
         match command {
             ProcCommand::Create { kind, key } => {
                 let id = match kind.as_str() {
@@ -306,7 +332,7 @@ impl RuntimeKernel {
                         ProcessId::viewer(key)
                     }
                     "row" => match ProcessId::parse(key) {
-                        Some(id @ ProcessId::Row(..)) => id,
+                        Some(id @ ProcessId::Row(..)) => self.addressed(&id),
                         _ => return Err(ProcFailure::new("invalid", format!("a row's key is <trait>#<row>, not `{key}`"))),
                     },
                     "store-call" if !key.is_empty() => ProcessId::store_call(key),
@@ -318,7 +344,7 @@ impl RuntimeKernel {
                 pool.procs.with_or_new(&id, |proc| proc.created = true);
                 Ok(Value::record([("id", Value::string(id.spelled().as_str()))]))
             }
-            ProcCommand::Post { id, trait_name, event, payload, poster, op } => {
+            ProcCommand::Post { id: named, trait_name, event, payload, poster, op } => {
                 self.proc_missing(id)?;
                 // The receiver steps as itself: the sender is data, never its `@user`. Its work is part of the poster's
                 // operation, untraced where the poster's is; a post no step made begins one.
@@ -328,11 +354,16 @@ impl RuntimeKernel {
                 let declared = |name: &str| if self.program().trait_definitions.contains_key(name) { Ok(()) } else { Err(ProcFailure::new("invalid", format!("post: `{name}` is no trait of this program"))) };
                 let sent = match id {
                     ProcessId::Row(owner, row) => {
-                        if trait_name.as_ref().is_some_and(|given| given.as_str() != &**owner) {
+                        let addressed = match named {
+                            ProcessId::Row(name, _) => name,
+                            _ => owner,
+                        };
+                        let name = trait_name.as_deref().unwrap_or(addressed);
+                        if self.row_owner(name) != *owner {
                             return Err(ProcFailure::new("invalid", format!("post: {} is a row of `{owner}`, not of `{}`", id.spelled(), trait_name.as_deref().unwrap_or_default())));
                         }
                         let delivery = crate::effects::response::delivery_record_value(event, payload, poster);
-                        SentUnit::posted_to(owner, Some(row), event, payload.clone(), delivery, detached())
+                        SentUnit::posted_to(name, Some(row), event, payload.clone(), delivery, detached())
                     }
                     ProcessId::Program => {
                         let name = need_trait()?;
@@ -361,7 +392,7 @@ impl RuntimeKernel {
                 }
                 Ok(Value::object(ValueMap::default()))
             }
-            ProcCommand::Take { id, kind, except } => {
+            ProcCommand::Take { kind, except, .. } => {
                 if let Some(kind) = kind {
                     return Err(ProcFailure::new("invalid", format!("take: a `{kind}` message is the kernel's own work, and taking it would strand its caller; only an event is taken")));
                 }
@@ -371,7 +402,7 @@ impl RuntimeKernel {
                     Some((event, payload)) => Value::record([("event", Value::string(event.as_str())), ("payload", payload)]),
                 })
             }
-            ProcCommand::Hold { id } => {
+            ProcCommand::Hold { .. } => {
                 self.proc_missing(id)?;
                 pool.procs.with_or_new(id, |proc| {
                     proc.hold_up();
@@ -379,7 +410,7 @@ impl RuntimeKernel {
                 });
                 Ok(Value::object(ValueMap::default()))
             }
-            ProcCommand::Release { id } => {
+            ProcCommand::Release { .. } => {
                 self.proc_missing(id)?;
                 let released = pool.procs.with(id, |proc| {
                     if proc.holds_made == 0 {
@@ -398,11 +429,12 @@ impl RuntimeKernel {
             ProcCommand::Monitor { id: id @ ProcessId::Part(session, _) } => {
                 Err(ProcFailure::new("invalid", format!("{} ends with its session: monitor session:{session}", id.spelled())))
             }
-            ProcCommand::Monitor { id } => {
+            ProcCommand::Monitor { id: named } => {
                 self.proc_missing(id)?;
                 pool.procs.with_or_new(id, |proc| {
-                    if !proc.monitors.contains(asker) {
-                        proc.monitors.push(asker.clone());
+                    let monitor = Monitor { by: asker.clone(), named: named.clone() };
+                    if !proc.monitors.contains(&monitor) {
+                        proc.monitors.push(monitor);
                     }
                 });
                 Ok(Value::object(ValueMap::default()))

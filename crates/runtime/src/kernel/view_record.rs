@@ -1129,11 +1129,11 @@ pub(super) fn saved_update(result: &crate::kernel::EffectResult) -> Option<(&str
 }
 
 impl RuntimeKernel {
-    /// Whether `sibling`'s row is a process other than the one `writer`'s step on `row` runs in, so it hears of a save by
-    /// message.
+    /// Whether `sibling` hears of `writer`'s save on `row` by message: its instance is a row process's and keeps a frame of
+    /// its own, in the writer's process or another. Traits of a `[shared]` entity step one frame, which has the save.
     pub(super) fn told_by_notice(&self, writer: &str, sibling: &str, row: &str) -> bool {
-        // The writer first: comparing its owner with itself would allocate on every save.
-        sibling != writer && self.a_scheduled_row(sibling, row) && !(self.a_scheduled_row(writer, row) && self.row_owner(writer) == self.row_owner(sibling))
+        let one_frame = || self.a_scheduled_row(writer, row) && self.linked_entity_of(sibling).is_some_and(|entity| self.entity_is_shared(&entity));
+        sibling != writer && self.a_scheduled_row(sibling, row) && !one_frame()
     }
 }
 
