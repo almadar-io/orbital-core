@@ -41,11 +41,26 @@ impl std::fmt::Debug for EnvSnapshot {
 
 impl EnvSnapshot {
     #[cfg(feature = "std")]
-    /// Every variable of this process whose name and value are UTF-8.
+    /// Every variable of this process whose name and value are UTF-8; on Windows `HOME` is `USERPROFILE` when it is not set.
     pub fn of_process() -> Self {
-        Self::from_pairs(
+        let read = Self::from_pairs(
             std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
-        )
+        );
+        #[cfg(windows)]
+        let read = read.with_profile_as_home();
+        read
+    }
+
+    /// Windows names the home directory `USERPROFILE`; a `HOME` the person set stands.
+    #[cfg(any(windows, test))]
+    pub(super) fn with_profile_as_home(self) -> Self {
+        if self.get("HOME").is_some_and(|home| !home.is_empty()) {
+            return self;
+        }
+        match self.get("USERPROFILE").filter(|profile| !profile.is_empty()).map(str::to_string) {
+            Some(profile) => self.overlaid(&[("HOME".to_string(), Some(profile))]),
+            None => self,
+        }
     }
 
     pub fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {

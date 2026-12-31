@@ -1146,6 +1146,16 @@ mod posix {
     }
 }
 
+/// The machine name Windows gives a program of this architecture.
+#[cfg(any(windows, test))]
+fn windows_machine(arch: &str) -> Option<&'static str> {
+    match arch {
+        "x86_64" => Some("AMD64"),
+        "aarch64" => Some("ARM64"),
+        _ => None,
+    }
+}
+
 #[cfg(not(unix))]
 mod posix {
     use super::*;
@@ -1178,8 +1188,39 @@ mod posix {
         Err(none(op))
     }
 
+    #[cfg(not(windows))]
     pub(super) fn uname(op: OsOp) -> Result<[String; 5], OsError> {
         Err(none(op))
+    }
+
+    /// Windows's own name, computer name, release and build, and the machine this program is built for, as `uname` spells them there.
+    #[cfg(windows)]
+    pub(super) fn uname(op: OsOp) -> Result<[String; 5], OsError> {
+        use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
+        use windows_sys::Win32::System::SystemInformation::{ComputerNamePhysicalDnsHostname, GetComputerNameExW, OSVERSIONINFOW};
+        let machine = windows_machine(std::env::consts::ARCH)
+            .ok_or_else(|| unsupported(op, format!("Windows on {} has no machine name here", std::env::consts::ARCH)))?;
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        // SAFETY: the buffer and its length are this frame's own; the call writes at most `len` units and sets it to what it wrote.
+        if unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, name.as_mut_ptr(), &mut len) } == 0 {
+            return Err(io_error(op, &std::io::Error::last_os_error()));
+        }
+        // SAFETY: OSVERSIONINFOW is plain integers, valid when zeroed; its size field is set before the call reads it.
+        let mut info: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+        info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+        // SAFETY: `info` is a live, exclusively borrowed OSVERSIONINFOW of the size it states.
+        let status = unsafe { RtlGetVersion(&mut info) };
+        if status != 0 {
+            return Err(err(op, OsErrorKind::Io, format!("RtlGetVersion answered {status:#x}")));
+        }
+        Ok([
+            "Windows_NT".to_string(),
+            String::from_utf16_lossy(&name[..len as usize]),
+            format!("{}.{}", info.dwMajorVersion, info.dwMinorVersion),
+            info.dwBuildNumber.to_string(),
+            machine.to_string(),
+        ])
     }
 
     pub(super) fn disk_space(op: OsOp, _path: &str) -> Result<(f64, f64, f64), OsError> {

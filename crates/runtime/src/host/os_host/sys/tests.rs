@@ -778,3 +778,23 @@ fn a_windows_file_time_is_read_as_seconds_since_1970_and_a_span_as_seconds() {
     assert_eq!(filetime_seconds(25_000_000), 2.5);
     assert_eq!(filetime_seconds(0), 0.0);
 }
+
+#[test]
+fn windows_names_the_machines_orb_is_built_for() {
+    assert_eq!(windows_machine("x86_64"), Some("AMD64"));
+    assert_eq!(windows_machine("aarch64"), Some("ARM64"));
+}
+
+#[test]
+fn control_an_architecture_windows_does_not_name_is_not_guessed() {
+    assert_eq!(windows_machine("s390x"), None);
+}
+
+/// `orb update` picks its Windows packages by these two names (std-orb-packages `orbPlatforms`).
+#[cfg(windows)]
+#[test]
+fn uname_answers_the_names_the_package_client_reads() {
+    let [sysname, nodename, release, version, machine] = posix::uname(OsOp::Uname).unwrap();
+    assert_eq!((sysname.as_str(), machine.as_str()), ("Windows_NT", "AMD64"));
+    assert!(!nodename.is_empty() && release.contains('.') && version.parse::<u32>().is_ok());
+}

@@ -3229,3 +3229,22 @@ fn is_empty_answers_without_cloning_and_agrees_per_family() {
     let gated = ConfigGatedUse { need: apply("math/add"), knobs: vec!["k".into()] };
     assert!(OsGrants { config_gated: vec![gated], ..none() }.is_empty(), "a gated use grants nothing");
 }
+
+fn env_of(pairs: &[(&str, &str)]) -> EnvSnapshot {
+    EnvSnapshot::from_pairs(pairs.iter().map(|(name, value)| (name.to_string(), value.to_string())))
+}
+
+#[test]
+fn a_windows_profile_is_the_home_a_program_reads() {
+    let env = env_of(&[("USERPROFILE", r"C:\Users\ana")]).with_profile_as_home();
+    assert_eq!(env.get("HOME"), Some(r"C:\Users\ana"));
+    let empty = env_of(&[("HOME", ""), ("USERPROFILE", r"C:\Users\ana")]).with_profile_as_home();
+    assert_eq!(empty.get("HOME"), Some(r"C:\Users\ana"));
+}
+
+#[test]
+fn control_a_home_the_person_set_stands_and_none_is_made_up() {
+    let set = env_of(&[("HOME", r"D:\home"), ("USERPROFILE", r"C:\Users\ana")]).with_profile_as_home();
+    assert_eq!(set.get("HOME"), Some(r"D:\home"));
+    assert_eq!(env_of(&[("PATH", r"C:\bin")]).with_profile_as_home().get("HOME"), None);
+}
