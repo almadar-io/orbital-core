@@ -62,10 +62,24 @@ pub enum DesktopRequest {
 
 /// A capture surface: `width` × `height` physical pixels at device pixel ratio `scale`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CaptureViewport {
     pub width: u32,
     pub height: u32,
     pub scale: f32,
+    /// Pixels nothing painted stay transparent; otherwise they are white.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transparent: bool,
+    /// The capture fails, naming them, when a picture or model it asked for could not be fetched.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_assets: bool,
+}
+
+impl CaptureViewport {
+    /// An opaque capture that tolerates a missing picture.
+    pub fn new(width: u32, height: u32, scale: f32) -> Self {
+        Self { width, height, scale, transparent: false, needs_assets: false }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,7 +263,11 @@ mod tests {
         let with: DesktopRequest =
             from_json_str(&format!(r#"{base},"viewport":{{"width":1080,"height":2400,"scale":2.625}}}}"#)).unwrap();
         let DesktopRequest::Screenshot { viewport, .. } = with else { panic!("screenshot") };
-        assert_eq!(viewport, Some(CaptureViewport { width: 1080, height: 2400, scale: 2.625 }));
+        assert_eq!(viewport, Some(CaptureViewport::new(1080, 2400, 2.625)));
+        let clear: DesktopRequest =
+            from_json_str(&format!(r#"{base},"viewport":{{"width":8,"height":8,"scale":1,"transparent":true,"needsAssets":true}}}}"#)).unwrap();
+        let DesktopRequest::Screenshot { viewport, .. } = clear else { panic!("screenshot") };
+        assert_eq!(viewport, Some(CaptureViewport { transparent: true, needs_assets: true, ..CaptureViewport::new(8, 8, 1.0) }));
         let without: DesktopRequest = from_json_str(&format!("{base}}}")).unwrap();
         let DesktopRequest::Screenshot { viewport, .. } = without else { panic!("screenshot") };
         assert_eq!(viewport, None, "control: an envelope without a viewport keeps the default window");
