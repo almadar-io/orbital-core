@@ -37,6 +37,7 @@ mod packed_map;
 mod packed_prob_signal;
 mod quasiquote;
 mod quote_eval;
+mod kept_results;
 mod render_map_memo;
 mod step_census;
 mod step_runner;

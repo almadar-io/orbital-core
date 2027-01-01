@@ -85,6 +85,16 @@ pub(crate) struct Reads {
     locale: bool,
 }
 
+impl Reads {
+    pub(super) fn tokens(&self) -> &[Shared<String>] {
+        &self.tokens
+    }
+
+    pub(super) fn locale(&self) -> bool {
+        self.locale
+    }
+}
+
 #[derive(Debug)]
 struct KeptResult {
     /// Held so the allocation the result is keyed by stays this one.
@@ -272,7 +282,7 @@ impl CallToRun {
     }
 }
 
-fn allocation(expr: &SExpression) -> Option<usize> {
+pub(super) fn allocation(expr: &SExpression) -> Option<usize> {
     match expr {
         SExpression::Array(items) => Some(Shared::as_ptr(items) as usize),
         SExpression::Object(fields) => Some(Shared::as_ptr(fields) as usize),
@@ -290,13 +300,14 @@ fn element_allocation(value: &Value) -> Option<usize> {
 
 /// What `body` reads besides `params`; `None` when it calls an operator the table does not declare `pure` or
 /// `readsLocale`.
-fn reads(params: &[&Shared<String>], body: &SExpression) -> Option<Reads> {
+pub(super) fn reads(params: &[&Shared<String>], body: &SExpression) -> Option<Reads> {
     fn walk(expr: &SExpression, params: &[&Shared<String>], reads: &mut Reads) -> Option<()> {
         match expr {
             SExpression::String(text) => {
                 if let Some(path) = text.strip_prefix('@') {
                     let root = path.split(['.', '[']).next().unwrap_or(path);
-                    if !params.iter().any(|param| param.as_str() == root) && !reads.tokens.contains(text) {
+                    let given = params.iter().any(|param| param.as_str() == root) && !super::context::names_a_root(root);
+                    if !given && !reads.tokens.contains(text) {
                         reads.tokens.push(text.clone());
                     }
                 }

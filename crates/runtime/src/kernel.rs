@@ -990,6 +990,7 @@ impl RuntimeKernel {
             Arc::clone(&ended_sessions),
             Arc::clone(&self_ref),
         ));
+        let program_memo = orbital_core_eval::evaluator::literal_list::ProgramMemo::keeping(config.kept_results.clone());
         Self {
             config,
             machine: StateMachineCore::new(),
@@ -1001,7 +1002,7 @@ impl RuntimeKernel {
             settings,
             reply_waiters: Arc::default(),
             trace_steps: orbital_core_base::sync::Mutex::default(),
-            program_memo: orbital_core_eval::evaluator::literal_list::ProgramMemo::new(),
+            program_memo,
             memo_fronts: scheduler::memo_fronts(),
             answer_context: Arc::new(viewer_scope::RunContext::answering_host()),
             own_islands: rare::Rare::default(),

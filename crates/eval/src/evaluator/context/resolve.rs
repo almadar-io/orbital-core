@@ -24,6 +24,11 @@ enum Root {
     Local,
 }
 
+/// Whether `@name` reads the context, whatever locals or parameters are called.
+pub(crate) fn names_a_root(name: &str) -> bool {
+    Root::of(name) != Root::Local
+}
+
 impl Root {
     fn of(name: &str) -> Self {
         match name {

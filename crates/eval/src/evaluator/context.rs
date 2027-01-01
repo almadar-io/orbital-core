@@ -255,6 +255,8 @@ pub struct BindingContext {
     islands: Option<super::islands::RunIslands>,
     /// The walker alone evaluates in this context, whatever islands it carries.
     walk_only: bool,
+    /// How many kept elements this evaluation is inside of (EXEC-EVAL-15).
+    kept_depth: u8,
     /// The trace this evaluation records into; `None` outside [`super::trace::evaluate_traced`].
     trace: Option<Arc<super::trace::Collector>>,
 }
@@ -381,6 +383,7 @@ impl Default for BindingContext {
             step_meter: None,
             islands: None,
             walk_only: false,
+            kept_depth: 0,
             trace: None,
         }
     }
@@ -864,6 +867,7 @@ impl BindingContext {
             step_meter: self.step_meter.clone(),
             islands: self.islands.clone(),
             walk_only: self.walk_only,
+            kept_depth: self.kept_depth,
             trace: self.trace.clone(),
         }
     }
@@ -882,6 +886,21 @@ impl BindingContext {
     pub fn set_map_memo(&mut self, memo: super::map_memo::SharedMapMemo) -> &mut Self {
         self.map_memo = Some(memo);
         self
+    }
+
+    pub(crate) fn kept_results(&self) -> Option<&Arc<super::kept_results::KeptResults>> {
+        self.program_memo.get()?.kept().filter(|_| !self.viewer_unread())
+    }
+
+    pub(crate) fn kept_depth(&self) -> u8 {
+        self.kept_depth
+    }
+
+    /// A child for evaluating a kept element.
+    pub(crate) fn kept_child(&self) -> Self {
+        let mut ctx = self.child();
+        ctx.kept_depth += 1;
+        ctx
     }
 
     /// Evaluate under the program's per-list memo.
@@ -1101,7 +1120,7 @@ use super::operators;
 
 mod builder;
 mod resolve;
-pub(crate) use resolve::BindingPath;
+pub(crate) use resolve::{names_a_root, BindingPath};
 pub use resolve::binding_may_hold_rows;
 pub use builder::{BindingContextBuilder, StepFacts};
 

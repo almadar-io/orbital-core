@@ -70,6 +70,12 @@ pub struct ProgramMemo {
     declared: RwLock<ByAllocation<Vec<SExpression>, Verdict>>,
     paths: RwLock<ByAllocation<String, Arc<super::context::BindingPath>>>,
     shapes: RwLock<DeclaredShapes>,
+    /// What the program's pure callbacks made in its last run (EXEC-EVAL-15); `None` where no host keeps it.
+    kept: Option<Arc<super::kept_results::KeptResults>>,
+    /// The callbacks met while `kept` is held, each `None` where its results are not kept.
+    callbacks: RwLock<ByAllocation<Vec<SExpression>, Option<Arc<super::kept_results::Known>>>>,
+    /// The fronts of the threads a parallel map spreads its elements over, by thread.
+    workers: Mutex<Vec<Option<Arc<ProgramMemo>>>>,
 }
 
 /// A list's plan, shared by every front, under a reference count of the one front that hands it out.
@@ -93,10 +99,45 @@ impl ProgramMemo {
         Arc::new(Self::default())
     }
 
+    /// The memo of a program whose host hands in what its callbacks made before.
+    pub fn keeping(kept: Option<Arc<super::kept_results::KeptResults>>) -> Arc<Self> {
+        Arc::new(Self { kept, ..Self::default() })
+    }
+
+    pub(crate) fn kept(&self) -> Option<&Arc<super::kept_results::KeptResults>> {
+        self.kept.as_ref()
+    }
+
     /// A front of `program`'s memo for one reader: what it finds is the program's, found again without touching a word
     /// another front writes.
     pub fn front_of(program: &Arc<Self>) -> Arc<Self> {
-        Arc::new(Self { behind: Some(Arc::clone(program)), ..Self::default() })
+        Arc::new(Self { behind: Some(Arc::clone(program)), kept: program.kept.clone(), ..Self::default() })
+    }
+
+    /// What `known` says of the callback list `items`, asked once per list.
+    pub(crate) fn kept_callback(
+        &self,
+        items: &Shared<Vec<SExpression>>,
+        known: impl FnOnce() -> Option<Arc<super::kept_results::Known>>,
+    ) -> Option<Arc<super::kept_results::Known>> {
+        if let Some(held) = self.callbacks.read().unwrap_or_else(|poisoned| poisoned.into_inner()).get(items) {
+            return held.clone();
+        }
+        let made = known();
+        self.callbacks.write().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(items, made.clone());
+        made
+    }
+
+    /// The front parallel worker `thread` reads through: this front's own, kept for its next section. `None` for the
+    /// program's own memo, which would hold itself through it.
+    #[cfg_attr(not(all(feature = "parallel", not(target_arch = "wasm32"))), allow(dead_code))]
+    pub(crate) fn worker_front(&self, thread: usize) -> Option<Arc<Self>> {
+        let program = self.behind.as_ref()?;
+        let mut workers = self.workers.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if workers.len() <= thread {
+            workers.resize(thread + 1, None);
+        }
+        Some(Arc::clone(workers[thread].get_or_insert_with(|| Self::front_of(program))))
     }
 
     /// The program's own memo: what is declared of a list, and a type's shape, is kept once.
@@ -107,6 +148,8 @@ impl ProgramMemo {
     /// Drops every kept plan: the program the lists belonged to was replaced.
     pub fn forget_plans(&self) {
         self.plans.write().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+        self.callbacks.write().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+        self.workers.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
     }
 
     /// Declares the result kind of each callback list; the store holds no strong reference, so a list's entry dies with it.
@@ -493,6 +536,17 @@ mod tests {
 
     // Nothing shared is written to find a list's plan: however often one front reads a list, the plan every front
     // shares is counted once for that front, so two slots evaluating one program never write the same word.
+    #[test]
+    fn a_parallel_worker_keeps_its_front_until_the_plans_are_forgotten() {
+        let program = ProgramMemo::new();
+        assert!(program.worker_front(0).is_none(), "the program's own memo is read as it is");
+        let front = ProgramMemo::front_of(&program);
+        let (one, other) = (front.worker_front(3).unwrap(), front.worker_front(0).unwrap());
+        assert!(Arc::ptr_eq(&one, &front.worker_front(3).unwrap()) && !Arc::ptr_eq(&one, &other));
+        front.forget_plans();
+        assert!(!Arc::ptr_eq(&one, &front.worker_front(3).unwrap()), "a replaced program leaves no worker its plans");
+    }
+
     #[test]
     fn a_fronts_reads_leave_the_shared_plans_count_alone() {
         let program = ProgramMemo::new();

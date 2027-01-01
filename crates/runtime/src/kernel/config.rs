@@ -54,6 +54,10 @@ pub struct KernelConfig {
     /// (EXEC-DIST-9, G-ORBITAL-CORE-291); past it they are dropped and the client reseeds.
     pub live_reconnect_window_ms: u64,
 
+    /// What this program's pure callbacks made in its last run, handed in by a host that keeps it between runs
+    /// (EXEC-EVAL-15); `None` (the default) keeps nothing.
+    pub kept_results: Option<Arc<orbital_core_eval::evaluator::kept_results::KeptResults>>,
+
     /// Whether another kernel runs the other half of this program, stated by the host that creates the kernel
     /// (EXEC-TICK-3); the kernel looks it up and never works it out from who asked.
     pub halves: ProgramHalves,
@@ -123,6 +127,7 @@ impl std::fmt::Debug for KernelConfig {
             .field("load_check", &self.load_check)
             .field("test_hosts", &self.test_hosts)
             .field("live_reconnect_window_ms", &self.live_reconnect_window_ms)
+            .field("kept_results", &self.kept_results.is_some())
             .field("halves", &self.halves)
             .field("scheduler", &self.scheduler)
             .finish()
@@ -145,6 +150,7 @@ impl KernelConfig {
             load_check: LoadCheck::default(),
             test_hosts: false,
             live_reconnect_window_ms: 30_000,
+            kept_results: None,
             halves: ProgramHalves::default(),
             scheduler,
         }

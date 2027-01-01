@@ -303,6 +303,29 @@ pub(crate) fn once<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether `value` written as JSON takes at most `max` bytes, every shared part as often as it is written; writing stops
+/// at the first byte past it.
+pub fn written_within<T: serde::Serialize + ?Sized>(value: &T, max: usize) -> bool {
+    #[cfg(feature = "std")]
+    {
+        struct Room(usize);
+        impl std::io::Write for Room {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.checked_sub(bytes.len()).ok_or(std::io::ErrorKind::WriteZero)?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        serde_json::to_writer(Room(max), value).is_ok()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= max)
+    }
+}
+
 /// How many bytes `value` takes written as JSON with each expression list or record it holds in several places counted
 /// once: what it holds, whatever else holds its parts for the moment. Counted with no copy of the text.
 pub fn len_once<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<u64> {

@@ -541,6 +541,11 @@ fn map_each(array: Shared<ArrayData>, callback: &Callback, ctx: &BindingContext)
         let results: Result<Vec<Value>, _> = array.view().iter().enumerate().map(|(i, item)| kept.answer(i, item.as_ref(), callback, ctx)).collect();
         return Ok(Value::array(results?));
     }
+    if let Some(walk) = super::super::kept_results::KeptWalk::open(callback, &array, ctx) {
+        let inner = ctx.kept_child();
+        let results: Result<Vec<Value>, _> = array.view().iter().enumerate().map(|(i, item)| walk.answer(i, item.as_ref(), callback, &inner)).collect();
+        return Ok(Value::array(results?));
+    }
     let kind = callback.kind(ctx);
     let mut each = callback.each(ctx);
     let mut array = array;
@@ -1740,6 +1745,9 @@ fn worker_of(ctx: &BindingContext, shared: &Option<crate::evaluator::steps::Shar
     if let Some(worker) = &worker {
         scope.set_step_meter(Arc::clone(worker.meter()));
     }
+    if let Some(front) = rayon::current_thread_index().and_then(|thread| ctx.program_memo().worker_front(thread)) {
+        scope.set_program_memo(front);
+    }
     (scope, worker)
 }
 
@@ -1829,10 +1837,11 @@ impl Operator for ArrayPmapOp {
 
 fn each_in_parallel(items: &ArrayData, callback: &Callback, ctx: &BindingContext) -> EvalResult {
     let view = items.view();
-    let results = indexed_with(view.len(), ctx, |scope| callback.each(scope), |each, i| match view.get(i) {
-        Some(item) => each.apply_indexed(item.into_owned(), i),
-        None => unreachable!("an index under the list's length"),
-    })?;
+    let at = |i| view.get(i).unwrap_or_else(|| unreachable!("an index under the list's length"));
+    let results = match super::super::kept_results::KeptWalk::open(callback, items, ctx) {
+        Some(walk) => indexed_with(view.len(), ctx, BindingContext::kept_child, |inner, i| walk.answer(i, at(i).as_ref(), callback, inner))?,
+        None => indexed_with(view.len(), ctx, |scope| callback.each(scope), |each, i| each.apply_indexed(at(i).into_owned(), i))?,
+    };
     let Some(kind) = callback.kind(ctx) else {
         return Ok(Value::array(results));
     };

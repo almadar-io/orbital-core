@@ -38,12 +38,18 @@ impl Pool {
     }
 }
 
+/// See [`Scope::drawn`].
+const UNKNOWN: u64 = u64::MAX;
+
 struct Scope {
     budget: u64,
     /// The unit's names are `names[depth]`: buffers reused by every unit at that nesting depth, so entering a unit
     /// allocates nothing once its meter has held names that long.
-    depth: usize,
+    depth: u32,
     pool: Option<Arc<Pool>>,
+    /// What a worker's meter took from its pool so far; [`UNKNOWN`] once a section nested in it mixed its steps with
+    /// those of other threads.
+    drawn: u64,
     /// Whether the meter's own `left` is the steps of one thread (a worker's draws are kept there) rather than shared by
     /// every thread of a parallel section, which draw exactly what they need.
     chunked: bool,
@@ -150,6 +156,9 @@ impl StepMeter {
             if scope.chunked {
                 let drawn = pool.draw(need.saturating_add(DRAW));
                 if drawn >= need {
+                    if scope.drawn != UNKNOWN {
+                        scope.drawn += drawn;
+                    }
                     self.left.store(drawn - need, Ordering::Relaxed);
                     return Ok(());
                 }
@@ -159,18 +168,31 @@ impl StepMeter {
             pool.exceeded.store(true, Ordering::Relaxed);
         }
         scope.exceeded = true;
-        let (trait_name, event) = names.get(scope.depth).cloned().unwrap_or_default();
+        let (trait_name, event) = names.get(scope.depth as usize).cloned().unwrap_or_default();
         Err(EvalError::StepBudgetExceeded { trait_name, event, budget: scope.budget }.into())
+    }
+
+    /// The steps this thread took so far, for the difference of two readings; `None` outside a unit and where other
+    /// threads' steps are mixed in.
+    pub(crate) fn taken(&self) -> Option<u64> {
+        let state = self.state.lock();
+        let scope = state.scope.as_ref()?;
+        let from = match (&scope.pool, scope.chunked) {
+            (None, _) => scope.budget,
+            (Some(_), true) if scope.drawn != UNKNOWN => scope.drawn,
+            (Some(_), _) => return None,
+        };
+        from.checked_sub(self.left())
     }
 
     /// Start a unit of `budget` steps: the step of `trait_name` handling `event`, or a render it names.
     pub fn enter(self: &Arc<Self>, budget: u64, trait_name: &str, event: &str) -> UnitSteps {
         let depth = self.state.lock().name_unit(trait_name, event);
-        self.install(Scope { budget, depth, pool: None, chunked: false, exceeded: false }, budget)
+        self.install(Scope { budget, depth: depth as u32, pool: None, drawn: 0, chunked: false, exceeded: false }, budget)
     }
 
     fn install(self: &Arc<Self>, scope: Scope, left: u64) -> UnitSteps {
-        let (budget, depth) = (scope.budget, scope.depth);
+        let (budget, depth) = (scope.budget, scope.depth as usize);
         let outer = self.state.lock().scope.replace(scope);
         let outer_left = self.left.swap(left, Ordering::Relaxed);
         UnitSteps { meter: Arc::clone(self), budget, depth, outer, outer_left }
@@ -187,6 +209,7 @@ impl StepMeter {
         let (pool, owned) = match &scope.pool {
             Some(pool) => {
                 pool.left.fetch_add(left, Ordering::Relaxed);
+                scope.drawn = UNKNOWN;
                 (Arc::clone(pool), false)
             }
             None => {
@@ -195,7 +218,7 @@ impl StepMeter {
                 (pool, true)
             }
         };
-        let (trait_name, event) = names.get(scope.depth).cloned().unwrap_or_default();
+        let (trait_name, event) = names.get(scope.depth as usize).cloned().unwrap_or_default();
         Shared(Some(Section { pool, unit: Arc::new(UnitName { trait_name, event }), budget: scope.budget, owned, was_chunked }))
     }
 
@@ -273,7 +296,7 @@ impl Shared {
     pub(crate) fn worker(&self) -> Option<Worker> {
         let section = self.0.as_ref()?;
         let state = State {
-            scope: Some(Scope { budget: section.budget, depth: 0, pool: Some(Arc::clone(&section.pool)), chunked: true, exceeded: false }),
+            scope: Some(Scope { budget: section.budget, depth: 0, pool: Some(Arc::clone(&section.pool)), drawn: 0, chunked: true, exceeded: false }),
             depth: 1,
             names: vec![(section.unit.trait_name.clone(), section.unit.event.clone())],
         };
