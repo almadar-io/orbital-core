@@ -952,24 +952,20 @@ impl OwningOperator for ArrayUniqueOp {
             }
             return Ok(packed_floats(kept));
         }
-        // Remove duplicates while preserving order
-        let mut seen: Vec<Value> = Vec::new();
-        let mut result = Vec::new();
-        for item in array.into_inner() {
-            let mut is_dup = false;
-            for v in seen.iter() {
-                if *v == item {
-                    is_dup = true;
-                    break;
-                }
-            }
-            if !is_dup {
-                seen.push(item.clone());
-                result.push(item);
+        let items = array.into_inner();
+        if items.len() < 2 {
+            return Ok(Value::array(items));
+        }
+        let mut kept: Vec<Value> = Vec::new();
+        let mut at: std::collections::HashMap<u64, Vec<usize>> = Default::default();
+        for item in items {
+            let alike = at.entry(item.equal_hash()).or_default();
+            if !alike.iter().any(|i| kept[*i] == item) {
+                alike.push(kept.len());
+                kept.push(item);
             }
         }
-
-        Ok(Value::array(result))
+        Ok(Value::array(kept))
     }
 }
 
@@ -2805,6 +2801,57 @@ mod strict_tests {
             json!([1, "1"]),
             "control: another kind is not equal"
         );
+    }
+
+    use super::{ArrayUniqueOp, BindingContext, OwningOperator, Value};
+
+    /// The answer `array/unique` is defined by: each item no earlier kept item equals.
+    fn unique_by_pairs(items: &[Value]) -> Vec<Value> {
+        let mut kept: Vec<Value> = Vec::new();
+        for item in items {
+            if !kept.contains(item) {
+                kept.push(item.clone());
+            }
+        }
+        kept
+    }
+
+    fn unique(items: Vec<Value>) -> Vec<Value> {
+        let answer = ArrayUniqueOp.apply_owned(&mut [Value::array(items)], &BindingContext::default()).unwrap();
+        match answer {
+            Value::Array(items) => items.view().iter().map(|item| item.into_owned()).collect(),
+            other => panic!("a list: {other:?}"),
+        }
+    }
+
+    fn plain(json: serde_json::Value) -> Value {
+        orbital_core_base::json_value::from_json_value(&json).unwrap()
+    }
+
+    #[test]
+    fn unique_answers_what_comparing_every_pair_answers() {
+        let text = [
+            json!(null), json!(0), json!(-0.0), json!(0.0), json!(1), json!(1.0), json!(1.5), json!("1"), json!(true), json!(false), json!(""),
+            json!(9007199254740993i64), json!(9007199254740992.0), json!(9223372036854775807i64), json!(9223372036854775808.0),
+            json!([]), json!([1, 2]), json!([1.0, 2.0]), json!([2, 1]), json!([1, "a"]), json!([1.0, "a"]), json!({}),
+            json!({"a": 1, "b": [1, null]}), json!({"b": [1.0, null], "a": 1.0}), json!({"a": 1}), json!({"a": null}), json!({"b": 1}),
+        ];
+        let mut items: Vec<Value> = text.iter().map(|item| plain(item.clone())).collect();
+        items.push(Value::Number(f64::NAN));
+        items.push(Value::Bytes(vec![1u8].into()));
+        items.extend(items.clone());
+        items.extend(items.iter().rev().cloned().collect::<Vec<_>>());
+        let (found, expected) = (unique(items.clone()), unique_by_pairs(&items));
+        assert_eq!(format!("{found:?}"), format!("{expected:?}"), "the same items, each as first met");
+        assert!(expected.len() < items.len() / 2, "control: the list holds duplicates");
+    }
+
+    #[test]
+    fn unique_of_a_long_list_does_not_compare_every_pair() {
+        let items: Vec<Value> = (0..100_000).map(|i| plain(json!(format!("TraitNumber{}.EVENT", i % 50_000)))).collect();
+        let began = std::time::Instant::now();
+        assert_eq!(unique(items).len(), 50_000);
+        assert!(began.elapsed() < std::time::Duration::from_secs(8), "comparing every pair is billions of comparisons: {:?}", began.elapsed());
     }
 
     #[test]

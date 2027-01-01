@@ -651,6 +651,47 @@ fn cmp_int_float(i: i64, f: f64) -> Option<std::cmp::Ordering> {
     }
 }
 
+impl Value {
+    /// One number for every value equal to this one.
+    pub fn equal_hash(&self) -> u64 {
+        use std::hash::BuildHasher;
+        let mut state = foldhash::fast::FixedState::default().build_hasher();
+        self.hash_as_equal(&mut state);
+        std::hash::Hasher::finish(&state)
+    }
+
+    /// Feeds `state` so that two equal values feed it alike: a number by its value whether int or float, a record
+    /// whatever the order of its fields. Values that differ may feed it alike; a lookup by this hash still compares.
+    fn hash_as_equal(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        match self {
+            Value::Null => state.write_u8(0),
+            Value::Bool(b) => (1u8, *b).hash(state),
+            Value::Int(i) => (2u8, *i).hash(state),
+            Value::Number(f) if cmp_int_float(*f as i64, *f) == Some(std::cmp::Ordering::Equal) => (2u8, *f as i64).hash(state),
+            Value::Number(f) => (3u8, f.to_bits()).hash(state),
+            Value::String(text) => (4u8, text.as_str()).hash(state),
+            Value::Bytes(bytes) => (5u8, bytes.as_slice()).hash(state),
+            Value::Array(items) => {
+                (6u8, items.len()).hash(state);
+                items.view().iter().for_each(|item| item.hash_as_equal(state));
+            }
+            Value::Object(fields) => {
+                let sum = fields.iter().fold(0u64, |sum, (key, value)| {
+                    let mut field = std::hash::BuildHasher::build_hasher(&foldhash::fast::FixedState::default());
+                    key.as_str().hash(&mut field);
+                    value.hash_as_equal(&mut field);
+                    sum.wrapping_add(std::hash::Hasher::finish(&field))
+                });
+                (7u8, fields.len(), sum).hash(state);
+            }
+            Value::Blob(blob) => (8u8, blob.id()).hash(state),
+            Value::Lambda(_) => state.write_u8(9),
+            Value::Sealed(_) => state.write_u8(10),
+        }
+    }
+}
+
 impl PartialEq for Value {
     fn eq(&self, other: &Value) -> bool {
         match (self, other) {
