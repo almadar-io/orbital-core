@@ -44,7 +44,9 @@ pub struct KeptResults {
     known_before: HashSet<Key>,
     made: Mutex<HashMap<Key, Made>>,
     /// The content of values already read, by allocation; each is held, so its allocation stays this one.
-    contents: Mutex<HashMap<usize, (Value, Option<Key>)>>,
+    contents: Mutex<HashMap<usize, (Value, Content)>>,
+    /// The content of the parts those values share, which `contents` holds with them.
+    nodes: Arc<orbital_core_base::def_refs::NodeDigests>,
     reused: AtomicUsize,
     computed: AtomicUsize,
 }
@@ -94,6 +96,13 @@ struct Before {
     used: AtomicBool,
 }
 
+/// What is known of a held value's content: a thread that meets one being read reads it too.
+#[derive(Debug)]
+enum Content {
+    BeingRead,
+    Known(Option<Key>),
+}
+
 #[derive(Debug)]
 struct Made {
     callback: Key,
@@ -127,12 +136,17 @@ fn unhex(text: &str) -> Option<Key> {
 /// Whether `value` written as JSON is read back as itself: no byte string, no blob, no lambda, no sealed record, no
 /// number JSON cannot write, and no deeper than [`MAX_DEPTH`].
 fn is_plain(value: &Value) -> bool {
-    fn walk(value: &Value, depth: usize, seen: &mut HashSet<usize>) -> bool {
+    is_plain_but(value, &|_| false)
+}
+
+/// [`is_plain`] that does not walk the parts at addresses `known` answers for: they were found plain before.
+fn is_plain_but(value: &Value, known: &dyn Fn(usize) -> bool) -> bool {
+    fn walk(value: &Value, depth: usize, seen: &mut HashSet<usize>, known: &dyn Fn(usize) -> bool) -> bool {
         if depth > MAX_DEPTH {
             return false;
         }
         if let Some((at, true)) = container(value) {
-            if !seen.insert(at) {
+            if !seen.insert(at) || known(at) {
                 return true;
             }
         }
@@ -140,14 +154,14 @@ fn is_plain(value: &Value) -> bool {
             Value::Null | Value::Bool(_) | Value::Int(_) | Value::String(_) => true,
             Value::Number(n) => n.is_finite(),
             Value::Array(items) => match items.as_boxed() {
-                Some(items) => items.iter().all(|item| walk(item, depth + 1, seen)),
-                None => items.view().iter().all(|item| walk(&item, depth + 1, seen)),
+                Some(items) => items.iter().all(|item| walk(item, depth + 1, seen, known)),
+                None => items.view().iter().all(|item| walk(&item, depth + 1, seen, known)),
             },
-            Value::Object(fields) => fields.iter().all(|(_, value)| walk(value, depth + 1, seen)),
+            Value::Object(fields) => fields.iter().all(|(_, value)| walk(value, depth + 1, seen, known)),
             Value::Bytes(_) | Value::Blob(_) | Value::Lambda(_) | Value::Sealed(_) => false,
         }
     }
-    walk(value, 0, &mut HashSet::new())
+    walk(value, 0, &mut HashSet::new(), known)
 }
 
 fn container(value: &Value) -> Option<(usize, bool)> {
@@ -158,7 +172,7 @@ fn container(value: &Value) -> Option<(usize, bool)> {
     }
 }
 
-fn content_of<T: serde::Serialize + ?Sized>(value: &T) -> Option<Key> {
+fn content_of(value: &SExpression) -> Option<Key> {
     orbital_core_base::def_refs::digest_scope(|| orbital_core_base::def_refs::sha256_of(value)).ok()
 }
 
@@ -202,18 +216,17 @@ impl KeptResults {
     }
 
     fn content(&self, value: &Value) -> Option<Key> {
-        let Some((at, shared)) = container(value) else {
-            return is_plain(value).then(|| content_of(value)).flatten();
+        use orbital_core_base::def_refs::{digest_scope, digest_scope_with, sha256_of};
+        let Some((at, _)) = container(value) else {
+            return is_plain(value).then(|| digest_scope(|| sha256_of(value)).ok()).flatten();
         };
-        if shared {
-            if let Some((_, held)) = self.contents.lock().get(&at) {
-                return *held;
-            }
+        if let Some((_, Content::Known(held))) = self.contents.lock().get(&at) {
+            return *held;
         }
-        let content = is_plain(value).then(|| content_of(value)).flatten();
-        if shared {
-            self.contents.lock().insert(at, (value.clone(), content));
-        }
+        // Held before its parts are hashed: no address in `nodes` is given to another value.
+        self.contents.lock().insert(at, (value.clone(), Content::BeingRead));
+        let content = is_plain_but(value, &|at| self.nodes.holds(at)).then(|| digest_scope_with(&self.nodes, || sha256_of(value)).ok()).flatten();
+        self.contents.lock().insert(at, (value.clone(), Content::Known(content)));
         content
     }
 

@@ -228,6 +228,31 @@ pub(crate) fn decide(at: usize, shared: bool) -> DefWrite {
 /// once however many places hold it (G-ORBITAL-CORE-375).
 struct DigestScope {
     shared: HashMap<usize, [u8; 32]>,
+    known: Option<std::sync::Arc<NodeDigests>>,
+}
+
+/// The hashes of shared nodes, kept from one digest to the next and for every thread. A node is known by its address, so
+/// whoever digests with this holds each value it digested for as long as it lives.
+#[derive(Debug, Default)]
+pub struct NodeDigests([crate::sync::Mutex<HashMap<usize, [u8; 32]>>; 16]);
+
+impl NodeDigests {
+    fn shard(&self, at: usize) -> crate::sync::MutexGuard<'_, HashMap<usize, [u8; 32]>> {
+        self.0[(at >> 6) % self.0.len()].lock()
+    }
+
+    pub fn holds(&self, at: usize) -> bool {
+        self.shard(at).contains_key(&at)
+    }
+
+    /// How many nodes are known.
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|shard| shard.lock().len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 thread_local! {
@@ -236,7 +261,16 @@ thread_local! {
 
 /// Runs `run` with expression nodes written as their hashes; a nested call joins the outer digest scope.
 pub fn digest_scope<R>(run: impl FnOnce() -> R) -> R {
-    let _scoped = (!digesting()).then(|| Scoped::enter(Scratch { digest: Some(DigestScope { shared: HashMap::new() }), ..Scratch::default() }));
+    digest_scope_in(None, run)
+}
+
+/// [`digest_scope`] that finds the nodes `known` holds and leaves the ones it hashes there.
+pub fn digest_scope_with<R>(known: &std::sync::Arc<NodeDigests>, run: impl FnOnce() -> R) -> R {
+    digest_scope_in(Some(std::sync::Arc::clone(known)), run)
+}
+
+fn digest_scope_in<R>(known: Option<std::sync::Arc<NodeDigests>>, run: impl FnOnce() -> R) -> R {
+    let _scoped = (!digesting()).then(|| Scoped::enter(Scratch { digest: Some(DigestScope { shared: HashMap::new(), known }), ..Scratch::default() }));
     run()
 }
 
@@ -247,7 +281,12 @@ pub(crate) fn digesting() -> bool {
 /// The hash of the node at `at`: the one already taken for a shared node, else `hash()`, kept when the node is shared.
 pub(crate) fn node_digest<E>(at: usize, shared: bool, hash: impl FnOnce() -> Result<[u8; 32], E>) -> Result<[u8; 32], E> {
     if shared {
-        if let Some(held) = DIGESTING.with(|d| d.borrow().as_ref().and_then(|scope| scope.shared.get(&at).copied())) {
+        let held = DIGESTING.with(|d| {
+            let scope = d.borrow();
+            let scope = scope.as_ref()?;
+            scope.shared.get(&at).copied().or_else(|| scope.known.as_ref()?.shard(at).get(&at).copied())
+        });
+        if let Some(held) = held {
             return Ok(held);
         }
     }
@@ -256,6 +295,9 @@ pub(crate) fn node_digest<E>(at: usize, shared: bool, hash: impl FnOnce() -> Res
         DIGESTING.with(|d| {
             if let Some(scope) = d.borrow_mut().as_mut() {
                 scope.shared.insert(at, digest);
+                if let Some(known) = &scope.known {
+                    known.shard(at).insert(at, digest);
+                }
             }
         });
     }
@@ -635,5 +677,20 @@ mod tests {
         let apart = crate::value::Value::Array(crate::value::Shared::new((0..64).map(|_| record("a config default many traits hold")).collect()));
         assert_eq!(digest_scope(|| sha256_of(&apart).unwrap()), digest, "control: equal values held apart hash the same");
         assert_ne!(digest_scope(|| sha256_of(&crate::value::Value::Array(crate::value::Shared::from(vec![record("another"); 64]))).unwrap()), digest);
+    }
+
+    #[test]
+    fn a_node_shared_by_two_values_is_hashed_once_for_both() {
+        use crate::value::{Shared, Value};
+        let part = Value::Array(Shared::from(vec![Value::from("one"), Value::from("two")]));
+        let of = |name: &str| Value::Array(Shared::from(vec![Value::from(name), part.clone()]));
+        let (a, b) = (of("a"), of("b"));
+        let known = std::sync::Arc::new(NodeDigests::default());
+        let with = |value: &Value| digest_scope_with(&known, || sha256_of(value).unwrap());
+        assert_eq!(with(&a), digest_scope(|| sha256_of(&a).unwrap()), "the same hash as without");
+        let after_one = known.len();
+        assert!(after_one >= 1);
+        assert_eq!(with(&b), digest_scope(|| sha256_of(&b).unwrap()));
+        assert_eq!(known.len(), after_one, "the part was found, not hashed again");
     }
 }
