@@ -326,6 +326,12 @@ pub trait SubstrateHandler: Send + Sync {
         Err(SubstrateFailure { message: format!("program/open: this host's program port reads no program, so not {path}"), errors: Vec::new() })
     }
 
+    /// Whether this handler itself records what answering `op` reads; an op no handler follows makes what rests on it
+    /// unrepeatable.
+    fn follows_reads(&self, _op: &str) -> bool {
+        false
+    }
+
     /// This handler as the step `step` names it sees the host ([`PersistenceHandler::in_step`]).
     fn in_step(&self, _step: &dyn StepLedgerRef) -> Option<Arc<dyn SubstrateHandler>> {
         None

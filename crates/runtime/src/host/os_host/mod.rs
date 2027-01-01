@@ -91,6 +91,8 @@ pub struct OsHandles {
     pub anchors: OsAnchors,
     /// The `kv/` stores of this program instance.
     pub kv: crate::kv_host::KvStores,
+    /// Where the embedding host records what this program reads, when it does.
+    pub reads: std::sync::OnceLock<orbital_core_base::read_set::ReadRecorder>,
 }
 
 impl Default for OsHandles {
@@ -105,11 +107,52 @@ impl Default for OsHandles {
             completions: Arc::default(),
             anchors: OsAnchors::of_process(),
             kv: crate::kv_host::KvStores::default(),
+            reads: std::sync::OnceLock::new(),
         }
     }
 }
 
 impl OsHandles {
+    /// Records what `request` reads: a file read or a folder listed in the state it has now, a path resolved by the links
+    /// on it, any other ask of the host as one no later check covers. `followed` says whether the handler of a substrate
+    /// op records its reads itself.
+    pub(crate) fn note_ask(&self, request: &IoRequest, followed: impl Fn(&str) -> bool) {
+        let Some(reads) = self.reads.get() else { return };
+        match request {
+            IoRequest::CancelCall { .. } => {}
+            IoRequest::Substrate { op, .. } if followed(op) => {}
+            IoRequest::Substrate { op, .. } => reads.note_unrepeatable(op),
+            IoRequest::Os { op, args, .. } => match self.path_read(*op, args) {
+                Some(path) => {
+                    if *op == OsOp::Realpath {
+                        reads.note_links(&path);
+                    }
+                    // Resolving a folder does not read what is in it.
+                    if *op != OsOp::Realpath || !path.is_dir() {
+                        reads.note(&path);
+                    }
+                }
+                None => reads.note_unrepeatable(op.name()),
+            },
+            _ => reads.note_unrepeatable("an ask of the host"),
+        }
+    }
+
+    /// The file or folder `op` reads, as the operator itself names it; `None` for an operator that reads something else,
+    /// or whose path rests on an environment variable.
+    fn path_read(&self, op: OsOp, args: &[Value]) -> Option<std::path::PathBuf> {
+        if !matches!(op, OsOp::ReadFile | OsOp::ListDir | OsOp::Realpath) || args.first().and_then(AnchoredPath::from_value).is_some_and(|at| matches!(at.anchor, GrantAnchor::Env(_))) {
+            return None;
+        }
+        match resolve_anchored_args(op, args, &self.anchors).as_deref() {
+            Ok([Value::String(path), ..]) => {
+                let named = fs::ops::named_path(&self.anchors, self.fs.cwd.lock().as_deref(), path.as_str()).ok()?;
+                fs::ops::lexical(&named)
+            }
+            _ => None,
+        }
+    }
+
     /// What this program instance reads for the environment variable `name`, `None` being unset.
     pub fn set_env(&self, name: &str, value: Option<String>) {
         self.process.env.lock().insert(name.to_string(), value);
@@ -423,6 +466,20 @@ pub(crate) fn answer_os_later(host: Option<&OsHost<'_>>, request: &IoRequest, do
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recorded_read_names_the_file_the_operator_opens() {
+        let home = tempfile::tempdir().unwrap();
+        let handles = OsHandles { anchors: OsAnchors { home: Some(home.path().to_path_buf()), ..OsAnchors::default() }, ..OsHandles::default() };
+        let named = |raw: &str| handles.path_read(OsOp::ReadFile, &[Value::string(raw.to_string())]);
+        assert_eq!(named("~/.orb/pack.json"), Some(home.path().join(".orb/pack.json")), "under the home folder, not a folder named ~");
+        assert_eq!(named("/etc/hosts"), Some("/etc/hosts".into()), "control: an absolute path is itself");
+        assert_eq!(named("/etc/ssh/../hosts"), Some("/etc/hosts".into()), "as the operator folds it, before any link is followed");
+        assert_eq!(named("pack.json"), None, "no working directory: the operator refuses it and nothing is named");
+        *handles.fs.cwd.lock() = Some(home.path().to_path_buf());
+        assert_eq!(named("pack.json"), Some(home.path().join("pack.json")), "under the directory os/chdir set");
+        assert_eq!(handles.path_read(OsOp::Getenv, &[Value::string("HOME".to_string())]), None, "control: not a file");
+    }
     use orbital_core_base::json_value::from_json_value;
 
     fn ask(op: OsOp) -> IoRequest {

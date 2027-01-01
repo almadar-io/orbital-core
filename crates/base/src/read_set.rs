@@ -17,6 +17,8 @@ pub struct ReadSet {
     paths: std::sync::Arc<BTreeMap<PathBuf, Option<String>>>,
     names: std::sync::Arc<BTreeMap<LookedUp, Option<PathBuf>>>,
     includes: Vec<ReadSet>,
+    /// What this work asked that no recorded state covers (a process run, a network answer): its result is never reused.
+    unrepeatable: Option<std::sync::Arc<str>>,
     id: u64,
 }
 
@@ -34,6 +36,8 @@ pub(crate) struct LookedUp {
 struct Stored {
     paths: BTreeMap<PathBuf, Option<String>>,
     names: Vec<(LookedUp, Option<PathBuf>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unrepeatable: Option<String>,
 }
 
 impl serde::Serialize for ReadSet {
@@ -44,6 +48,7 @@ impl serde::Serialize for ReadSet {
         Stored {
             paths: paths.into_iter().map(|(path, seen)| (path.clone(), seen.clone())).collect(),
             names: names.into_iter().map(|(name, found)| (name.clone(), found.clone())).collect(),
+            unrepeatable: self.unrepeatable().map(str::to_string),
         }
         .serialize(serializer)
     }
@@ -51,8 +56,8 @@ impl serde::Serialize for ReadSet {
 
 impl<'de> serde::Deserialize<'de> for ReadSet {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let Stored { paths, names } = Stored::deserialize(deserializer)?;
-        Ok(ReadSet { paths: std::sync::Arc::new(paths), names: std::sync::Arc::new(names.into_iter().collect()), includes: Vec::new(), id: 0 })
+        let Stored { paths, names, unrepeatable } = Stored::deserialize(deserializer)?;
+        Ok(ReadSet { paths: std::sync::Arc::new(paths), names: std::sync::Arc::new(names.into_iter().collect()), includes: Vec::new(), unrepeatable: unrepeatable.map(Into::into), id: 0 })
     }
 }
 
@@ -137,11 +142,23 @@ thread_local! {
 }
 
 /// The state of the file or directory at `path`: size, modification and change time, inode. A write, rename or
-/// replacement changes it; `None` when nothing exists there.
+/// replacement changes it; `None` when nothing exists there. A link's state is its own and that of the
+/// file or folder it leads to: what is read through it is the target.
 pub fn stamp(path: &Path) -> Option<String> {
     #[cfg(test)]
     STAMPS.with(|n| n.set(n.get() + 1));
     let meta = std::fs::symlink_metadata(path).ok()?;
+    let own = stamp_of(&meta)?;
+    if !meta.file_type().is_symlink() {
+        return Some(own);
+    }
+    match std::fs::metadata(path) {
+        Ok(target) => Some(format!("{own} > {}", stamp_of(&target)?)),
+        Err(_) => Some(own),
+    }
+}
+
+fn stamp_of(meta: &std::fs::Metadata) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -200,7 +217,8 @@ fn recorded_state(path: &Path) -> Option<String> {
     })
 }
 
-/// The SHA-256 of the regular file at `path`; `None` for a directory, a missing path or an unreadable file.
+/// The SHA-256 of the regular file at `path`; `None` for a directory, a missing path, an unreadable file, or a link: the
+/// same bytes behind a link that now leads elsewhere have other neighbours.
 fn content_hash(path: &Path) -> Option<String> {
     use sha2::{Digest, Sha256};
     if !std::fs::symlink_metadata(path).ok()?.is_file() {
@@ -242,6 +260,14 @@ impl ReadRecorder {
         }
     }
 
+    /// Counts every link on the way to `path` as read: what `path` names rests on where each leads.
+    pub fn note_links(&self, path: &Path) {
+        if self.lock().open.is_empty() {
+            return;
+        }
+        path.ancestors().filter(|on| on.is_symlink()).for_each(|link| self.note(link));
+    }
+
     /// The listing of `source`: inside an [`epoch`](Self::epoch) the one it began with, so a library that changes under a
     /// piece of work is not walked again at each lookup. A lookup in it is recorded ([`RegistryListing::find`]);
     /// a failure rests on the folders walked until then.
@@ -259,6 +285,13 @@ impl ReadRecorder {
             return Ok(listing);
         }
         Ok(std::sync::Arc::clone(state.epoch.listings.entry(key).or_insert(listing)))
+    }
+
+    /// Counts `asked` as read with no state a later check could compare: what rests on this recording is never reused.
+    pub fn note_unrepeatable(&self, asked: &str) {
+        for o in self.lock().open.iter_mut() {
+            o.reads.unrepeatable.get_or_insert_with(|| asked.into());
+        }
     }
 
     /// Counts the lookup of `name`, which led to `found`, as read.
@@ -291,6 +324,9 @@ impl ReadRecorder {
     pub fn replay(&self, reads: &ReadSet) {
         for o in self.lock().open.iter_mut() {
             if reads.id == 0 {
+                if let Some(asked) = reads.unrepeatable() {
+                    o.reads.unrepeatable.get_or_insert_with(|| asked.into());
+                }
                 let mut all = BTreeMap::new();
                 reads.collect(&mut all);
                 let own = std::sync::Arc::make_mut(&mut o.reads.paths);
@@ -367,7 +403,7 @@ impl ReadSet {
         if self.id != 0 && (skip(self.id) || !visited.insert(self.id)) {
             return true;
         }
-        let own = self.paths.iter().all(|(path, seen)| {
+        let own = self.unrepeatable.is_none() && self.paths.iter().all(|(path, seen)| {
             is_immutable(path) || {
                 if !stamps.contains_key(path) {
                     stamps.insert(path.clone(), stamp(path));
@@ -383,6 +419,16 @@ impl ReadSet {
             }
             listings[&key].leads_to(&name.name) == found.as_ref()
         }) && self.includes.iter().all(|included| included.verify(visited, skip, stamps, hashes, listings))
+    }
+
+    /// The first thing asked that no recorded state covers, in this set or one it includes; `None` when every read can be checked.
+    pub fn unrepeatable(&self) -> Option<&str> {
+        let mut asked = None;
+        self.each_set(&mut HashSet::new(), &mut |set| {
+            asked = set.unrepeatable.as_deref();
+            asked.is_none()
+        });
+        asked
     }
 
     /// Whether this set read `path` and it is still in the state it was read in; `false` for a path the set never read.
@@ -452,6 +498,91 @@ mod tests {
         assert!(rec.is_current(&reads));
         std::fs::write(&present, "changed").unwrap();
         assert!(!rec.is_current(&reads));
+    }
+
+    #[test]
+    fn a_set_holding_something_no_state_covers_is_never_current_and_says_so_wherever_it_goes() {
+        let rec = ReadRecorder::new();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        rec.begin();
+        rec.note(&file);
+        rec.note_unrepeatable("os/spawn");
+        let reads = rec.end();
+        assert_eq!(reads.unrepeatable(), Some("os/spawn"));
+        assert!(!rec.is_current(&reads), "no file changed, and the set is still not reusable");
+        let stored: ReadSet = from_json_str(&serde_json::to_string(&reads).unwrap()).unwrap();
+        for set in [&reads, &stored] {
+            rec.begin();
+            rec.replay(set);
+            let outer = rec.end();
+            assert_eq!(outer.unrepeatable(), Some("os/spawn"), "what includes it rests on it too");
+            assert!(!ReadRecorder::new().is_current(&outer));
+        }
+        rec.begin();
+        rec.note(&file);
+        let plain = rec.end();
+        assert!(plain.unrepeatable().is_none() && rec.is_current(&plain), "control: a set of files alone is reusable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_listed_through_a_link_is_changed_when_a_file_is_added_to_it() {
+        let rec = ReadRecorder::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, link) = (dir.path().join("packs"), dir.path().join("link"));
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        rec.begin();
+        rec.note(&link);
+        let reads = rec.end();
+        assert!(rec.is_current(&reads), "control: nothing changed");
+        std::fs::write(folder.join("new.json"), "{}").unwrap();
+        assert!(!rec.is_current(&reads), "the link is the same and the folder it leads to is not");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_read_through_a_link_is_changed_when_the_file_is() {
+        let rec = ReadRecorder::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (file, link) = (dir.path().join("a.txt"), dir.path().join("link.txt"));
+        std::fs::write(&file, "one").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        rec.begin();
+        rec.read_to_string(&link).unwrap();
+        let reads = rec.end();
+        assert!(rec.is_current(&reads), "control: nothing changed");
+        std::fs::write(&file, "two").unwrap();
+        assert!(!rec.is_current(&reads), "the link is the same and the file it leads to is not");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_elsewhere_is_changed_though_the_bytes_behind_it_are_the_same() {
+        let rec = ReadRecorder::new();
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["one", "two"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+            std::fs::write(dir.path().join(folder).join("main.txt"), "same").unwrap();
+        }
+        let (file, folder) = (dir.path().join("main.txt"), dir.path().join("current"));
+        std::os::unix::fs::symlink(dir.path().join("one/main.txt"), &file).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("one"), &folder).unwrap();
+        rec.begin();
+        rec.note(&file);
+        let by_file = rec.end();
+        rec.begin();
+        rec.note_links(&folder.join("main.txt"));
+        let by_folder = rec.end();
+        assert!(rec.is_current(&by_file) && rec.is_current(&by_folder), "control: nothing changed");
+        for (link, to) in [(&file, "two/main.txt"), (&folder, "two")] {
+            std::fs::remove_file(link).unwrap();
+            std::os::unix::fs::symlink(dir.path().join(to), link).unwrap();
+        }
+        assert!(!rec.is_current(&by_file), "the file's own link leads to another folder");
+        assert!(!rec.is_current(&by_folder), "a link on the way to the file leads to another folder");
     }
 
     #[test]

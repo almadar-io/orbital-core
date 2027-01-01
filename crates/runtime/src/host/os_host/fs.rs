@@ -82,7 +82,7 @@ enum PipeEnd {
 #[derive(Clone)]
 pub struct FsTable {
     pub(super) fds: Arc<HandleSlab<FdEntry>>,
-    cwd: Arc<Mutex<Option<PathBuf>>>,
+    pub(super) cwd: Arc<Mutex<Option<PathBuf>>>,
     /// Bytes a cancelled keyed pipe read had already consumed, in stream order, handed to the descriptor's next read.
     pub(super) kept: super::read_gate::KeptBytes,
     /// Each descriptor's reads in the order they were asked: a read starts only once the earlier ones have kept their bytes.

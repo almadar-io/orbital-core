@@ -89,6 +89,23 @@ fn root_of(path: &Path) -> Option<PathBuf> {
     drive.is_none().then(|| PathBuf::from("/"))
 }
 
+/// The absolute path `raw` names: as written, a `~/` or `./` form under its anchor, or a bare relative path under `cwd`,
+/// the working directory `os/chdir` set.
+pub(crate) fn named_path(anchors: &OsAnchors, cwd: Option<&Path>, raw: &str) -> Result<PathBuf, String> {
+    if let Some(anchored) = anchors.expand(raw)? {
+        return Ok(anchored);
+    }
+    let given = Path::new(raw);
+    #[cfg(windows)]
+    if let Some(named) = under_its_drive(given) {
+        return Ok(named);
+    }
+    if given.is_absolute() {
+        return Ok(given.to_path_buf());
+    }
+    cwd.map(|cwd| cwd.join(given)).ok_or_else(|| format!("{raw} is relative and no working directory is set (os/chdir)"))
+}
+
 /// The drive path a program spells under the root, as its grants do (`/C:/x`): `C:/x`.
 #[cfg(any(windows, test))]
 pub(super) fn under_its_drive(path: &Path) -> Option<PathBuf> {
@@ -439,27 +456,8 @@ impl<'a> Cx<'a> {
         self.io(Path::new("fd"), e)
     }
 
-    /// The absolute path `raw` names: as written, a `~/` or `./` form under its anchor, or a bare relative path
-    /// under the working directory `os/chdir` set.
     fn absolute(&self, raw: &str) -> Result<PathBuf, OsError> {
-        if let Some(anchored) = self.anchors.expand(raw).map_err(|m| self.err(OsErrorKind::Invalid, m))? {
-            return Ok(anchored);
-        }
-        let given = Path::new(raw);
-        #[cfg(windows)]
-        if let Some(named) = under_its_drive(given) {
-            return Ok(named);
-        }
-        if given.is_absolute() {
-            return Ok(given.to_path_buf());
-        }
-        match self.cwd.as_ref() {
-            Some(cwd) => Ok(cwd.join(given)),
-            None => Err(self.err(
-                OsErrorKind::Invalid,
-                format!("{raw} is relative and no working directory is set (os/chdir)"),
-            )),
-        }
+        named_path(self.anchors, self.cwd.as_deref(), raw).map_err(|m| self.err(OsErrorKind::Invalid, m))
     }
 
     fn allow(&self, path: &Path, mode: FsMode) -> Result<(), OsError> {

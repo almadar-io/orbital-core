@@ -284,6 +284,7 @@ impl NativeHost {
     /// Start an unkeyed `os/` read that is later work: the same grants and resolution as [`Self::answer`], the read
     /// itself off the calling thread.
     pub(crate) fn start_os_later(&self, request: &IoRequest, done: LaterDone) {
+        self.handles.note_ask(request, |_| false);
         let orbital = match request {
             IoRequest::Os { orbital, .. } => orbital.as_deref(),
             _ => None,
@@ -292,6 +293,7 @@ impl NativeHost {
     }
 
     pub fn answer(&self, ask: &crate::kernel::Answering, request: &IoRequest) -> IoAnswer {
+        self.handles.note_ask(request, |op| self.substrate.as_ref().is_some_and(|handler| handler.follows_reads(op)));
         if let Some(deferred) = self.defer_substrate(ask, request).or_else(|| self.defer_service(request)).or_else(|| self.answer_guest(ask, request)) {
             return deferred;
         }
