@@ -76,6 +76,8 @@ pub struct ProgramMemo {
     callbacks: RwLock<ByAllocation<Vec<SExpression>, Option<Arc<super::kept_results::Known>>>>,
     /// The fronts of the threads a parallel map spreads its elements over, by thread.
     workers: Mutex<Vec<Option<Arc<ProgramMemo>>>>,
+    /// Whether this is such a thread's front: a parallel map inside one of its elements makes no more of them.
+    of_worker: bool,
 }
 
 /// A list's plan, shared by every front, under a reference count of the one front that hands it out.
@@ -129,15 +131,17 @@ impl ProgramMemo {
     }
 
     /// The front parallel worker `thread` reads through: this front's own, kept for its next section. `None` for the
-    /// program's own memo, which would hold itself through it.
+    /// program's own memo, which would hold itself through it, and for a worker's front.
     #[cfg_attr(not(all(feature = "parallel", not(target_arch = "wasm32"))), allow(dead_code))]
     pub(crate) fn worker_front(&self, thread: usize) -> Option<Arc<Self>> {
-        let program = self.behind.as_ref()?;
+        let program = self.behind.as_ref().filter(|_| !self.of_worker)?;
         let mut workers = self.workers.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if workers.len() <= thread {
             workers.resize(thread + 1, None);
         }
-        Some(Arc::clone(workers[thread].get_or_insert_with(|| Self::front_of(program))))
+        Some(Arc::clone(workers[thread].get_or_insert_with(|| {
+            Arc::new(Self { behind: Some(Arc::clone(program)), kept: program.kept.clone(), of_worker: true, ..Self::default() })
+        })))
     }
 
     /// The program's own memo: what is declared of a list, and a type's shape, is kept once.
@@ -542,6 +546,7 @@ mod tests {
         assert!(program.worker_front(0).is_none(), "the program's own memo is read as it is");
         let front = ProgramMemo::front_of(&program);
         let (one, other) = (front.worker_front(3).unwrap(), front.worker_front(0).unwrap());
+        assert!(one.worker_front(3).is_none(), "a parallel map inside a parallel map makes no more fronts");
         assert!(Arc::ptr_eq(&one, &front.worker_front(3).unwrap()) && !Arc::ptr_eq(&one, &other));
         front.forget_plans();
         assert!(!Arc::ptr_eq(&one, &front.worker_front(3).unwrap()), "a replaced program leaves no worker its plans");

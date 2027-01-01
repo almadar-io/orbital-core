@@ -162,6 +162,17 @@ fn a_result_that_is_mostly_copied_text_is_not_kept() {
 }
 
 #[test]
+fn a_part_nested_too_deep_is_computed_and_costs_the_others_nothing() {
+    let deep = (0..300).fold(json!(1), |inner, _| json!([inner]));
+    let mut some = parts(&[1, 2], 0);
+    some["parts"][0]["deep"] = deep;
+    let expr = over_parts(work(json!(10)));
+    let first = run(&expr, &some, None);
+    let again = run(&expr, &some, Some(&first.stored));
+    assert_eq!((again.reused, again.computed), (1, 1));
+}
+
+#[test]
 fn a_callback_that_is_never_worth_keeping_is_soon_left_alone() {
     let many: Vec<i64> = (0..500).collect();
     let cheap = run(&over_parts(json!(["+", "@p.n", 1])), &parts(&many, 0), None);

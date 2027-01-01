@@ -28,6 +28,9 @@ const STEPS_PER_BYTE: u64 = 2;
 /// After this many elements a callback of which fewer than one in this many was worth keeping is no longer looked at.
 const TRIED: usize = 64;
 
+/// A value nested deeper than this is neither kept nor looked up.
+const MAX_DEPTH: usize = 256;
+
 /// How deep in one another mapped elements are kept: a part, and the parts in it.
 const DEPTH: u8 = 2;
 
@@ -122,9 +125,12 @@ fn unhex(text: &str) -> Option<Key> {
 }
 
 /// Whether `value` written as JSON is read back as itself: no byte string, no blob, no lambda, no sealed record, no
-/// number JSON cannot write.
+/// number JSON cannot write, and no deeper than [`MAX_DEPTH`].
 fn is_plain(value: &Value) -> bool {
-    fn walk(value: &Value, seen: &mut HashSet<usize>) -> bool {
+    fn walk(value: &Value, depth: usize, seen: &mut HashSet<usize>) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
         if let Some((at, true)) = container(value) {
             if !seen.insert(at) {
                 return true;
@@ -134,14 +140,14 @@ fn is_plain(value: &Value) -> bool {
             Value::Null | Value::Bool(_) | Value::Int(_) | Value::String(_) => true,
             Value::Number(n) => n.is_finite(),
             Value::Array(items) => match items.as_boxed() {
-                Some(items) => items.iter().all(|item| walk(item, seen)),
-                None => items.view().iter().all(|item| walk(&item, seen)),
+                Some(items) => items.iter().all(|item| walk(item, depth + 1, seen)),
+                None => items.view().iter().all(|item| walk(&item, depth + 1, seen)),
             },
-            Value::Object(fields) => fields.iter().all(|(_, value)| walk(value, seen)),
+            Value::Object(fields) => fields.iter().all(|(_, value)| walk(value, depth + 1, seen)),
             Value::Bytes(_) | Value::Blob(_) | Value::Lambda(_) | Value::Sealed(_) => false,
         }
     }
-    walk(value, &mut HashSet::new())
+    walk(value, 0, &mut HashSet::new())
 }
 
 fn container(value: &Value) -> Option<(usize, bool)> {
