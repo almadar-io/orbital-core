@@ -5,6 +5,7 @@
 
 use super::mem_table::{as_int64, closed, non_negative, refuse, sealed};
 use super::*;
+use orbital_core_base::gpu::DEVICE_LIMITS;
 use orbital_core_base::os::{family_of, OsFamily, OsOp};
 use orbital_core_base::os_grants::{gpu_target, GpuKind, OsRequirement};
 use orbital_core_base::sealed::{
@@ -1036,10 +1037,16 @@ impl crate::kernel::Turn<'_> {
                     args.first(),
                     "the device description",
                     &[],
-                    &["powerPreference", "features"],
+                    &["powerPreference", "features", "limits"],
                 )?;
                 optional_text(desc, "powerPreference", &["low-power", "high-performance"])?;
                 text_list(desc, "features")?;
+                if let Some(limits) = desc.get("limits").filter(|limits| !limits.is_null()) {
+                    let limits = record(Some(limits), "the device limits", &[], DEVICE_LIMITS)?;
+                    for (key, value) in limits.iter().filter(|(_, value)| !value.is_null()) {
+                        non_negative(Some(value), key.as_str())?;
+                    }
+                }
                 self.gpu_granted(orbital, GpuKind::Open)?;
                 let max_bytes = self.gpu_max_bytes(orbital)?;
                 Ok(Plan {

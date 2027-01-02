@@ -1295,7 +1295,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: latent.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-819` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
+Next code: `G-ORBITAL-CORE-821` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
 
 - **G-ORBITAL-CORE-817** [architectural] — The compiled tier hands an operator a record with its fields in another order than the program wrote. Owner: orbital-core base (`program/ir/step/island.rs`: `Machine::Record` says a value fits "only with exactly these keys in this order", `write` checks the count and looks each name up, never the order) and codegen (the layout's order). Symptom (by reading, 2027-01-01, not reproduced): once a call is hot, `object/keys`, `object/values` and `object/entries` of a record answer in the layout's order, the walker in the record's own, so a list drawn from a record can change its order while an app runs (EXEC-EVAL-14, EXEC-EVAL-11). `json/stringify` has the same fault as soon as it is marked `pure`, which is why it is not. Reproduction: an island twin test of `object/keys` over `{ b, a }` beside the walker. Prevention rung: a twin test per operator whose answer follows the field order; none in validate.
   Pillar: none. Severity: high. Root cause: one-off. Evidence: latent. Validate-preventable: no.
@@ -2113,6 +2113,18 @@ Next code: `G-ORBITAL-CORE-819` (748 to 751, 755 and 756 are taken by drafts tha
 - **G-ORBITAL-CORE-818** [mechanical] — Two requests of one page, seconds apart, can carry the same operation number, so the trace joins them and counts the pause between them as time of the operation. Owner: orbital-core runtime (the request door, `root_op`).
   Symptom: the launchpad's log and Traces page call `Rules.BALL_SEEN` of the football games slow (median 1.7 s) while each of its steps takes about 0.4 ms. Reproduction: play football-trial in the launchpad, read trace_ops.json: 103 of 289 kept server operations hold more than one `door` hop (2027-01-02).
   Prevention rung: a runtime test that two requests through the door never share an operation.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-819** [mechanical] — `orb validate` checks literal WGSL without the f16 and subgroup capabilities (`crates/base/src/host/gpu_wgsl.rs` `check_wgsl` passes `Capabilities::default()`), so a shader that enables them (`enable f16;`, subgroup builtins) is refused at validate even when its program states those features in `gpu/device-open`. Owner: orbital-core base, with the validate rule that calls it. Reproduction: by reading; a literal shader with `enable f16;` beside a `gpu/device-open` stating `shader-f16`. Prevention rung: (2) `orb validate`.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: yes (`orb validate` rule: check the shader with the capabilities the program's `gpu/device-open` states).
+
+- **G-ORBITAL-CORE-820** [architectural] — The type checker does not narrow an optional nested field: after `(= @plan.choice null)` is checked false in a guard or `if`, reading `@plan.choice.orbital` still fails with `ORB_X_OPERATOR_ARG_TYPE_MISMATCH` ("an initializer whose declared type is not proved"). Owner: orbital-core (`crates/eval/src/type_infer.rs`). Workaround: bind the value with `default` first. Seen during the poc47 `.lolo` port (P-104). Reproduction: a guard or `if` on `(= @plan.choice null)`, then read a field of `@plan.choice` in the false branch. Prevention rung: (1) the `.lolo` type system.
   Pillar: none. Severity: medium.
   Root cause: one-off.
   Evidence: observed.

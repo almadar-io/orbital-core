@@ -4475,6 +4475,20 @@ mod gpu_effects {
         assert!(granted.held("features").is_array(), "the rest of the answer is kept");
     }
 
+    #[test]
+    fn a_device_open_passes_the_stated_limits_to_the_host_and_refuses_a_malformed_record() {
+        let mut session = Session::new(64, &["open"]);
+        session.put("desc", j(json!({ "limits": { "maxBogus": 1 } })));
+        session.fails_with("OPEN", "invalid");
+        session.put("desc", j(json!({ "limits": { "maxBufferSize": -1 } })));
+        session.fails_with("OPEN", "invalid");
+        assert!(session.fake.asked.is_empty(), "a malformed description never reaches the host");
+        let desc = json!({ "features": ["shader-f16"], "limits": { "maxBufferSize": 1024 } });
+        session.put("desc", j(desc.clone()));
+        session.ok("OPEN");
+        assert_eq!(serde_json::to_value(&session.fake.asked[0].1[0]).unwrap(), desc);
+    }
+
     // EXEC-GPU-1: the family is answered through the one installed answerer, or unsupported.
     #[test]
     fn a_host_with_no_answerer_answers_unsupported_and_one_with_an_answerer_is_asked() {

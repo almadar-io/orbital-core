@@ -5,6 +5,19 @@ use std::prelude::v1::*;
 use crate::os::{OsError, OsOp};
 use crate::value::Value;
 
+/// The limit names `gpu/device-open`'s `limits` record may state.
+pub const DEVICE_LIMITS: &[&str] = &[
+    "maxStorageBuffersPerShaderStage",
+    "maxComputeWorkgroupStorageSize",
+    "maxStorageBufferBindingSize",
+    "maxBufferSize",
+    "maxComputeInvocationsPerWorkgroup",
+    "maxComputeWorkgroupSizeX",
+    "maxComputeWorkgroupSizeY",
+    "maxComputeWorkgroupSizeZ",
+    "maxComputeWorkgroupsPerDimension",
+];
+
 pub trait GpuAnswerer: Send + Sync {
     /// Answer one gpu/* ask. Handle arguments arrive as their plain ids (the kernel unwrapped them); bytes arrive as Value::Bytes.
     fn answer(&self, op: OsOp, args: &[Value]) -> Result<Value, OsError>;
