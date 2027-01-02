@@ -1,6 +1,8 @@
 use super::super::args::bytes_value;
 use super::super::{OsHandles, OsHost};
 use super::*;
+use crate::resumable::IoRequest;
+use orbital_core_base::read_set::{ReadRecorder, ReadSet};
 use orbital_core_base::os::OsErrorKind;
 use orbital_core_base::os_grants::{FsGrant, FsMode, OsGrants};
 use orbital_core_base::value::ValueMap;
@@ -765,6 +767,71 @@ fn glob_never_returns_ungranted_or_escaping_paths() {
         ),
         OsErrorKind::Denied
     );
+}
+
+/// `pattern` asked of `os/glob` as a native host asks it: what the ask read, recorded. EXEC-EVAL-16.
+fn glob_reads(fx: &Fx, recorder: &ReadRecorder, pattern: &str) -> ReadSet {
+    let args = vec![fx.s(pattern)];
+    let request = IoRequest::Os { op: OsOp::Glob, args: args.clone(), key: None, site: None, principal: None, orbital: None };
+    recorder.begin();
+    fx.handles.note_ask(&request, |_| false);
+    fx.ok(OsOp::Glob, args);
+    recorder.end()
+}
+
+#[test]
+fn a_glob_with_no_wildcard_records_the_path_it_names() {
+    let fx = Fx::new();
+    let recorder = ReadRecorder::new();
+    assert!(fx.handles.reads.set(recorder.clone()).is_ok());
+    let reads = glob_reads(&fx, &recorder, "one.txt");
+    assert_eq!(reads.unrepeatable(), None);
+    assert!(recorder.is_current(&reads));
+    write(&fx.p("one.txt"), b"");
+    assert!(!recorder.is_current(&reads), "the file the search did not find is there now");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_glob_over_a_folder_that_cannot_be_listed_is_unrepeatable() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    fs::create_dir_all(fx.p("a/shut")).expect("dirs");
+    let recorder = ReadRecorder::new();
+    assert!(fx.handles.reads.set(recorder.clone()).is_ok());
+    assert_eq!(glob_reads(&fx, &recorder, "a/**/*.txt").unrepeatable(), None, "control: every folder can be listed");
+    fs::set_permissions(fx.p("a/shut"), fs::Permissions::from_mode(0o000)).expect("shut");
+    let reads = glob_reads(&fx, &recorder, "a/**/*.txt");
+    fs::set_permissions(fx.p("a/shut"), fs::Permissions::from_mode(0o755)).expect("open");
+    assert_eq!(reads.unrepeatable(), Some("os/glob"));
+}
+
+#[test]
+fn a_glob_records_each_folder_it_walks() {
+    let fx = Fx::new();
+    fs::create_dir_all(fx.p("a/deep")).expect("dirs");
+    fs::create_dir(fx.p("b")).expect("dir");
+    write(&fx.p("a/one.txt"), b"");
+    let recorder = ReadRecorder::new();
+    assert!(fx.handles.reads.set(recorder.clone()).is_ok());
+
+    let reads = glob_reads(&fx, &recorder, "a/**/*.txt");
+    assert_eq!(reads.unrepeatable(), None);
+    assert!(recorder.is_current(&reads));
+    write(&fx.p("b/unrelated.txt"), b"");
+    assert!(recorder.is_current(&reads), "control: a folder the glob never walked");
+    write(&fx.p("a/two.txt"), b"");
+    assert!(!recorder.is_current(&reads), "a new file in the searched folder");
+
+    let reads = glob_reads(&fx, &recorder, "a/**/*.txt");
+    assert!(recorder.is_current(&reads));
+    write(&fx.p("a/deep/three.txt"), b"");
+    assert!(!recorder.is_current(&reads), "a new file in a folder below it");
+
+    let reads = glob_reads(&fx, &recorder, "a/later/*.txt");
+    assert!(recorder.is_current(&reads));
+    fs::create_dir(fx.p("a/later")).expect("dir");
+    assert!(!recorder.is_current(&reads), "edge: a searched folder that was missing appears");
 }
 
 #[test]

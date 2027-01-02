@@ -4,6 +4,7 @@
 pub use orbital_core_base::behavior_index;
 pub use orbital_core_base::behavior_packages;
 pub use orbital_core_base::collections;
+pub use orbital_core_base::machine_facts;
 pub use orbital_core_base::num_width;
 pub use orbital_core_base::read_set;
 pub use orbital_core_base::value_key;

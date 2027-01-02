@@ -847,6 +847,7 @@ impl RuntimeKernel {
 
     /// The monotonic `now` the clock's interval phases are read at: this host's own, where the kernel keeps one.
     pub(super) fn clock_monotonic_ms(&self) -> u64 {
+        orbital_core_base::machine_facts::note_taken();
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         return self.monotonic_ms();
         #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]

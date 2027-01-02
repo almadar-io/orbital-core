@@ -831,7 +831,11 @@ impl crate::kernel::Turn<'_> {
         #[cfg(feature = "std")]
         let env = {
             let own = self.kernel().os_anchors().env;
-            guest_env(|name| own.get(name).map(str::to_string), granted.as_ref(), env)
+            let of_this_machine = |name: &str| {
+                orbital_core_base::machine_facts::note_taken();
+                own.get(name).map(str::to_string)
+            };
+            guest_env(of_this_machine, granted.as_ref(), env)
         };
         let hosting = if local { None } else { self.kernel().guest_hosting() };
         check_guest_hosting(hosting.is_some(), asked_budget.is_some(), serve, split)?;

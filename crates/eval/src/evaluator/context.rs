@@ -677,8 +677,10 @@ impl BindingContext {
     }
 
     pub fn now_millis(&self) -> f64 {
-        self.now
-            .unwrap_or_else(orbital_core_base::time_util::now_millis_f64)
+        self.now.unwrap_or_else(|| {
+            orbital_core_base::machine_facts::note_taken();
+            orbital_core_base::time_util::now_millis_f64()
+        })
     }
 
     /// Create a context with entity data

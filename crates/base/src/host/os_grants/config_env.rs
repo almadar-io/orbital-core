@@ -121,6 +121,7 @@ pub fn resolve_config_env(schema: &mut OrbitalSchema, env: &EnvSnapshot) -> Resu
             match resolve_body(&body, env) {
                 Ok(None) => {}
                 Ok(Some(resolved)) => {
+                    crate::machine_facts::note_taken();
                     let rebuilt = serde_json::to_value(&resolved).and_then(|v| crate::json_value::from_json_value(&v)).map_err(unresolved)?;
                     *std::sync::Arc::make_mut(trait_def) = rebuilt;
                 }

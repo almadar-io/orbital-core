@@ -95,6 +95,27 @@ struct EpochState {
     listings: Listings,
 }
 
+impl Open {
+    /// Takes over what `reads` holds, the paths `counts` lets through with the state they were recorded in.
+    fn take(&mut self, reads: &ReadSet, counts: impl Fn(&Path) -> bool) {
+        if let Some(asked) = reads.unrepeatable() {
+            self.reads.unrepeatable.get_or_insert_with(|| asked.into());
+        }
+        let mut all = BTreeMap::new();
+        reads.collect(&mut all);
+        let own = std::sync::Arc::make_mut(&mut self.reads.paths);
+        for (path, seen) in all.into_iter().filter(|(path, _)| counts(path)) {
+            own.entry(path.clone()).or_insert_with(|| seen.clone());
+        }
+        let mut looked_up = BTreeMap::new();
+        reads.collect_names(&mut looked_up);
+        let own = std::sync::Arc::make_mut(&mut self.reads.names);
+        for (name, found) in looked_up {
+            own.entry(name.clone()).or_insert_with(|| found.clone());
+        }
+    }
+}
+
 /// Each registry folder's listing, by root and extension.
 type Listings = HashMap<(PathBuf, String), std::sync::Arc<RegistryListing>>;
 
@@ -319,26 +340,19 @@ impl ReadRecorder {
         std::fs::read_to_string(path)
     }
 
+    /// [`replay`](Self::replay) without what lies under `folder`: a scratch copy that is gone when the work ends.
+    pub fn replay_outside(&self, reads: &ReadSet, folder: &Path) {
+        for o in self.lock().open.iter_mut() {
+            o.take(reads, |path| !path.starts_with(folder));
+        }
+    }
+
     /// Counts every path of `reads` as read by the open recordings, with the state it was recorded in. A recording that
     /// already merged this set takes nothing again.
     pub fn replay(&self, reads: &ReadSet) {
         for o in self.lock().open.iter_mut() {
             if reads.id == 0 {
-                if let Some(asked) = reads.unrepeatable() {
-                    o.reads.unrepeatable.get_or_insert_with(|| asked.into());
-                }
-                let mut all = BTreeMap::new();
-                reads.collect(&mut all);
-                let own = std::sync::Arc::make_mut(&mut o.reads.paths);
-                for (path, seen) in all {
-                    own.entry(path.clone()).or_insert_with(|| seen.clone());
-                }
-                let mut looked_up = BTreeMap::new();
-                reads.collect_names(&mut looked_up);
-                let own = std::sync::Arc::make_mut(&mut o.reads.names);
-                for (name, found) in looked_up {
-                    own.entry(name.clone()).or_insert_with(|| found.clone());
-                }
+                o.take(reads, |_| true);
             } else if o.merged.insert(reads.id) {
                 o.reads.includes.push(reads.clone());
             }

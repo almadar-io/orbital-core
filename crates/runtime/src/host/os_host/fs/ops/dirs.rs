@@ -169,6 +169,9 @@ impl<'a> Cx<'a> {
             self.err(OsErrorKind::Denied, format!("{} is not a drive or `/`-rooted pattern", pattern.display()))
         })?;
         let mut found: Vec<String> = Vec::new();
+        if let Some(reads) = self.reads {
+            reads.note(&prefix);
+        }
         self.consider(&prefix, &matcher, &mut found);
         if wild {
             self.walk(
@@ -209,13 +212,28 @@ impl<'a> Cx<'a> {
         matcher: &OsGrants,
         out: &mut Vec<String>,
     ) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
+        if let Some(reads) = self.reads {
+            reads.note(dir);
+        }
+        // What could not be listed is left out of the answer, which then rests on more than what was read.
+        let unlisted = || {
+            if let Some(reads) = self.reads {
+                reads.note_unrepeatable(self.op.name());
+            }
+        };
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    unlisted();
+                }
+                return;
+            }
         };
         let mut children: Vec<(PathBuf, bool)> = entries
-            .flatten()
+            .filter_map(|entry| entry.map_err(|_| unlisted()).ok())
             .map(|e| {
-                let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+                let is_dir = e.file_type().map_err(|_| unlisted()).is_ok_and(|t| t.is_dir());
                 (e.path(), is_dir)
             })
             .collect();

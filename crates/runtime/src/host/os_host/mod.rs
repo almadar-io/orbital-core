@@ -112,6 +112,11 @@ impl Default for OsHandles {
     }
 }
 
+/// Whether the path an op is asked for rests on an environment variable.
+fn rests_on_env(args: &[Value]) -> bool {
+    args.first().and_then(AnchoredPath::from_value).is_some_and(|at| matches!(at.anchor, GrantAnchor::Env(_)))
+}
+
 impl OsHandles {
     /// Records what `request` reads: a file read or a folder listed in the state it has now, a path resolved by the links
     /// on it, any other ask of the host as one no later check covers. `followed` says whether the handler of a substrate
@@ -122,6 +127,8 @@ impl OsHandles {
             IoRequest::CancelCall { .. } => {}
             IoRequest::Substrate { op, .. } if followed(op) => {}
             IoRequest::Substrate { op, .. } => reads.note_unrepeatable(op),
+            // The search notes each folder as it lists it.
+            IoRequest::Os { op: OsOp::Glob, args, .. } if !rests_on_env(args) => {}
             IoRequest::Os { op, args, .. } => match self.path_read(*op, args) {
                 Some(path) => {
                     if *op == OsOp::Realpath {
@@ -141,7 +148,7 @@ impl OsHandles {
     /// The file or folder `op` reads, as the operator itself names it; `None` for an operator that reads something else,
     /// or whose path rests on an environment variable.
     fn path_read(&self, op: OsOp, args: &[Value]) -> Option<std::path::PathBuf> {
-        if !matches!(op, OsOp::ReadFile | OsOp::ListDir | OsOp::Realpath) || args.first().and_then(AnchoredPath::from_value).is_some_and(|at| matches!(at.anchor, GrantAnchor::Env(_))) {
+        if !matches!(op, OsOp::ReadFile | OsOp::ListDir | OsOp::Realpath) || rests_on_env(args) {
             return None;
         }
         match resolve_anchored_args(op, args, &self.anchors).as_deref() {

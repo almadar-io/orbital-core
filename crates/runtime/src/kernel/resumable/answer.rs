@@ -7,6 +7,7 @@ use super::hosts::unprovided;
 /// `crypto.getRandomValues` on wasm).
 #[cfg(feature = "std")]
 pub(super) fn os_random(bytes: u32) -> Result<Vec<u8>, String> {
+    orbital_core_base::machine_facts::note_taken();
     let mut buf = vec![0u8; bytes as usize];
     getrandom::getrandom(&mut buf).map_err(|e| format!("random: {e}"))?;
     Ok(buf)
@@ -20,6 +21,7 @@ pub(super) fn os_random(_bytes: u32) -> Result<Vec<u8>, String> {
 /// Thirty-two bytes of fresh operating-system entropy for a sealed operator. Drawn by the kernel, never journaled.
 #[cfg(feature = "std")]
 pub(crate) fn fresh_entropy() -> Result<[u8; 32], String> {
+    orbital_core_base::machine_facts::note_taken();
     let mut seed = [0u8; 32];
     getrandom::getrandom(&mut seed).map_err(|e| format!("entropy: {e}"))?;
     Ok(seed)
@@ -94,7 +96,10 @@ pub(super) fn answer_ports_at(host: Option<&PortHost<'_>>, clock: Option<&crate:
         }
         (IoRequest::Clock, _) => IoAnswer::Clock(Ok(match clock {
             Some(clock) => clock() as i64,
-            None => orbital_core_base::time_util::now_millis(),
+            None => {
+                orbital_core_base::machine_facts::note_taken();
+                orbital_core_base::time_util::now_millis()
+            }
         })),
         (IoRequest::Os { .. }, _) => answer_os_host(host, request),
         (IoRequest::CredentialStatus { name, principal }, Some(host)) => {

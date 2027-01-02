@@ -230,6 +230,8 @@ pub mod logging;
 pub mod messages;
 #[path = "util/str_utils.rs"]
 pub mod str_utils;
+#[path = "util/machine_facts.rs"]
+pub mod machine_facts;
 #[path = "util/time_util.rs"]
 pub mod time_util;
 #[cfg(feature = "std")]

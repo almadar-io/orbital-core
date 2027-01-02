@@ -408,9 +408,10 @@ pub(super) fn later(
     let (fs, net) = (host.handles.fs.clone(), host.handles.net.clone());
     let (grants, anchors) = (host.grants.clone(), host.handles.anchors.clone());
     let cwd = fs.cwd.lock().clone();
+    let reads = host.handles.reads.get().cloned();
     let args = args.to_vec();
     Completions::spawn_later(&host.handles.completions, key, site, move |_| {
-        let cx = Cx { op, grants: &grants, anchors: &anchors, fs: &fs, cwd };
+        let cx = Cx { op, grants: &grants, anchors: &anchors, fs: &fs, reads: reads.as_ref(), cwd };
         if op == OsOp::Open {
             FsCompletion::Open(cx.open(&args))
         } else {
@@ -435,13 +436,14 @@ struct Cx<'a> {
     grants: &'a OsGrants,
     anchors: &'a OsAnchors,
     fs: &'a FsTable,
+    reads: Option<&'a orbital_core_base::read_set::ReadRecorder>,
     cwd: Option<PathBuf>,
 }
 
 impl<'a> Cx<'a> {
     fn new(op: OsOp, host: &'a OsHost<'_>) -> Self {
         Self { op, grants: host.grants, anchors: &host.handles.anchors,
-            fs: &host.handles.fs, cwd: host.handles.fs.cwd.lock().clone() }
+            fs: &host.handles.fs, reads: host.handles.reads.get(), cwd: host.handles.fs.cwd.lock().clone() }
     }
 
     fn err(&self, kind: OsErrorKind, what: impl std::fmt::Display) -> OsError {

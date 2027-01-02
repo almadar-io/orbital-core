@@ -77,6 +77,7 @@ pub fn now_millis() -> i64 {
 /// read from the browser or the OS, never a zone database. A bare-metal host has no zone: UTC.
 #[cfg(target_arch = "wasm32")]
 pub fn local_offset_minutes(ms: i64) -> i32 {
+    crate::machine_facts::note_taken();
     let at = js_sys::Date::new_0();
     at.set_time(ms as f64);
     -(at.get_timezone_offset() as i32)
@@ -85,6 +86,7 @@ pub fn local_offset_minutes(ms: i64) -> i32 {
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub fn local_offset_minutes(ms: i64) -> i32 {
     use chrono::{Offset, TimeZone};
+    crate::machine_facts::note_taken();
     chrono::Local
         .timestamp_millis_opt(ms)
         .single()

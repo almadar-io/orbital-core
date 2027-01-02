@@ -42,7 +42,18 @@ impl StepClock {
     /// The kernel's `KernelConfig.clock`.
     pub fn dispatch_clock(&self) -> DispatchClock {
         let pin = Arc::clone(&self.0);
-        Arc::new(move || (*pin.lock()).unwrap_or_else(orbital_core_base::time_util::now_millis_f64))
+        Arc::new(move || {
+            let pinned = *pin.lock();
+            pinned.unwrap_or_else(|| {
+                orbital_core_base::machine_facts::note_taken();
+                orbital_core_base::time_util::now_millis_f64()
+            })
+        })
+    }
+
+    /// The program is loaded at the time its first step states.
+    pub fn start(&self, steps: &[serde_json::Value]) {
+        self.pin(steps.first().and_then(|step| step["now"].as_f64()));
     }
 
     fn pin(&self, now: Option<f64>) {
@@ -1063,6 +1074,8 @@ fn play_step(
             ))
         }
     };
+    // The starting state is entered, and everything until the next step happens, at the step's own time.
+    clock.pin(now);
     if step["from"].is_string() || seed.is_some() {
         let _program = program_state.then(|| turn.enter_program_session());
         let snapshot = seeded_snapshot(turn.snapshot_trait(trait_name, None), step["from"].as_str(), seed)?;
@@ -1071,7 +1084,6 @@ fn play_step(
             turn.seeded_past_lifecycle(trait_name);
         }
     }
-    clock.pin(now);
     let payload = match &step["payload"] {
         serde_json::Value::Null => Value::Null,
         p => to_value(p)?,
@@ -1095,7 +1107,6 @@ fn play_step(
     kernel.effect_executor().set_asks_viewer(false);
     credentials.hold(BTreeMap::new());
     drop(viewing);
-    clock.pin(None);
     let outcomes = match outcomes {
         Ok(outcomes) => outcomes,
         Err(refusal) => {
@@ -2170,6 +2181,26 @@ mod tests {
         assert_eq!(report["steps"][0]["outcomes"][0]["trait"], "Beater");
         assert_eq!(report["steps"][0]["outcomes"][0]["executed"], true);
         assert_eq!(report["steps"][0]["entityAfter"]["n"], 1);
+    }
+
+    const WAITING: &str = r#"{"name":"WaitApp","typeContractVersion":1,"orbitals":[{"name":"Waits","entity":{"name":"Hold","persistence":"runtime","fields":[{"name":"id","type":"string","required":true},{"name":"late","type":"number"}]},"traits":[{"name":"Waiter","linkedEntity":"Hold","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"waiting"}],"events":[{"key":"LOOK","name":"LOOK","payloadSchema":[]}],"transitions":[{"from":"waiting","to":"waiting","event":"LOOK"},{"from":"idle","to":"idle","event":"LOOK"}]},"ticks":[{"name":"look","interval":100,"effects":[["set","@entity.late",0]]},{"name":"expire","interval":100,"appliesTo":["waiting"],"afterEntryMs":60000,"effects":[["set","@entity.late",1]]}]}]}]}"#;
+
+    /// Whether the tick bound to a minute in the state ran `later` ms after a step stating its own time started in it (a tick
+    /// with no transition, so nothing but the start enters the state).
+    fn expired_after(later: i64) -> bool {
+        let report = play_on(WAITING, serde_json::json!([
+            { "trait": "Waiter", "from": "waiting", "tick": "look", "now": 1_000_000 },
+            { "trait": "Waiter", "tick": "expire", "now": 1_000_000 + later }
+        ])).expect("the steps play");
+        report["steps"][1].to_string().contains("\"late\":1")
+    }
+
+    // A step's stated time is the time its starting state is entered at, so a later step's time decides whether a bound of
+    // that state has passed, whatever day the replay runs on.
+    #[test]
+    fn a_state_a_step_starts_in_is_entered_at_the_steps_stated_time() {
+        assert!(expired_after(61_000), "a minute and a second later the bound has passed");
+        assert!(!expired_after(30_000), "control: half a minute later it has not");
     }
 
     #[test]
